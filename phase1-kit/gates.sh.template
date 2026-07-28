@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+#
+# gates.sh — the deterministic quality gates for this repo.
+#
+# One entry point for lint + typecheck + tests, used by:
+#   - agents, as the "am I done?" check (referenced in AGENTS.md)
+#   - Claude Code hooks (cmux notifications on failure)
+#   - the Phase 2 dispatch skill (post-agent checkpoint + retry decision)
+#
+# Exit code: 0 = all gates green, 1 = at least one gate failed.
+# Failure output is printed so it can be fed back to an agent as retry context.
+#
+# Configure the three commands for this repo. Set any to "" to skip.
+
+LINT_CMD=""       # e.g. "pnpm lint" / "ruff check ." / "make lint"
+TYPECHECK_CMD=""  # e.g. "pnpm typecheck" / "mypy ."
+TEST_CMD=""       # e.g. "pnpm test" / "pytest -q" / "go test ./..."
+
+# ── No edits needed below ──────────────────────────────────────────
+
+set -u
+FAILED=0
+SUMMARY=()
+
+run_gate() {
+    local name="$1" cmd="$2"
+    [[ -z "$cmd" ]] && return 0
+    echo "── gate: ${name} ──"
+    if output=$(eval "$cmd" 2>&1); then
+        echo "PASS"
+        SUMMARY+=("${name}: pass")
+    else
+        echo "FAIL"
+        echo "$output" | tail -n 60
+        SUMMARY+=("${name}: FAIL")
+        FAILED=1
+    fi
+}
+
+run_gate "lint"      "$LINT_CMD"
+run_gate "typecheck" "$TYPECHECK_CMD"
+run_gate "test"      "$TEST_CMD"
+
+echo ""
+echo "── gates summary ──"
+printf '%s\n' "${SUMMARY[@]:-no gates configured}"
+
+exit $FAILED

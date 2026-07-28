@@ -1,0 +1,38 @@
+{
+  "_comment": "Merge the 'hooks' block below into ~/.claude/settings.json (user-wide, recommended) or a repo's .claude/settings.json. Hook script path assumes user-wide install at ~/.claude/hooks/cmux-notify.sh — adjust if installing per-repo. 'async: true' keeps notifications from blocking the agent; all hooks exit 0 so they never alter agent behavior, they only signal.",
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.claude/hooks/cmux-notify.sh\" done",
+            "async": true
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.claude/hooks/cmux-notify.sh\" subagent-done",
+            "async": true
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$HOME/.claude/hooks/cmux-notify.sh\" attention",
+            "async": true
+          }
+        ]
+      }
+    ]
+  }
+}

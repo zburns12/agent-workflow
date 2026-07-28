@@ -1,0 +1,80 @@
+# AGENTS.md — Agent Context
+
+<!--
+  This is the canonical context file for ALL agent runtimes (Claude Code,
+  Codex, pi). CLAUDE.md is a symlink to this file — never edit CLAUDE.md
+  directly. One edit here updates every runtime.
+
+  Goal: an agent reading only this file should make a correct, idiomatic
+  change on the first shot without asking clarifying questions.
+-->
+
+## Repo Tier: [A | B | C]
+
+<!--
+  A = user-facing app with real users  → full pipeline, W3-full review
+  B = internal tool you depend on      → gates + W3-lite diff digest
+  C = one-off tool / experiment        → gates-only; experiment-lane eligible
+  The orchestrator reads this line to choose process and review level.
+-->
+
+## Project Overview
+
+- **What this is:** [One sentence.]
+- **Primary language/framework:** [e.g., TypeScript / Next.js 14 App Router]
+- **Package manager:** [e.g., pnpm]
+- **Monorepo?** [Yes/No; if yes, describe workspace layout briefly]
+
+## Directory Structure
+
+<!-- Only the directories that matter, with one-line purposes. -->
+
+```
+src/
+  app/        # ...
+  components/ # ...
+  lib/        # ...
+```
+
+## Commands
+
+All quality gates are consolidated in `./gates.sh` — run it before declaring
+any task done. Individual commands:
+
+| Purpose    | Command | Notes |
+|------------|---------|-------|
+| Lint       | []      | Must pass before finishing |
+| Type check | []      | |
+| Unit tests | []      | Run targeted tests with: [] |
+| Dev server | []      | |
+| Build      | []      | |
+
+## Canonical Patterns
+
+<!--
+  "Follow this example" references for your most common task types.
+  Highest-leverage context in the file.
+-->
+
+### [Adding a new X]
+
+See `[path/to/canonical/example]`. Pattern:
+1. []
+2. []
+
+## Environment & Setup
+
+- **Runtime version:** []
+- **Required local services:** []
+- **Env vars:** []
+
+## What NOT to Do
+
+<!-- Negative constraints prevent "looks right but is wrong" mistakes. -->
+
+- Do NOT []
+- Do NOT add new dependencies without flagging it prominently in the commit
+  message and final summary. (Dependency additions force full review.)
+- Do NOT modify files unrelated to the task.
+- Do NOT touch auth, session, payment, or data-migration code unless the
+  task explicitly asks for it. (These paths force full review.)

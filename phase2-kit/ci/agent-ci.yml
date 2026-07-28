@@ -1,0 +1,63 @@
+# agent-ci.yml — CI for agent-written branches.
+# Install at .github/workflows/agent-ci.yml per repo.
+# Tier A: keep all four jobs. Tier B: keep gates + secrets, delete the
+# rest. Tier C: don't install this at all.
+#
+# Runs on PRs (the orchestrator opens a draft PR at verify time) and on
+# pushes to main (post-merge safety net).
+
+name: agent-ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  gates:
+    name: Quality gates (clean-room)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Adjust setup per repo stack; examples for a Node repo:
+      # - uses: actions/setup-node@v4
+      #   with: { node-version: 20, cache: 'pnpm' }
+      # - run: corepack enable && pnpm install --frozen-lockfile
+      - name: Run gates
+        run: ./gates.sh
+
+  secrets:
+    name: Secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # scan full history, not just the diff
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  deps:
+    name: Dependency audit          # Tier A only
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Audit (fails on high+)
+        run: |
+          if [[ -f pnpm-lock.yaml ]]; then corepack enable && pnpm audit --audit-level=high
+          elif [[ -f package-lock.json ]]; then npm audit --audit-level=high
+          elif [[ -f requirements.txt ]]; then pipx run pip-audit -r requirements.txt
+          else echo "no supported lockfile; skipping"; fi
+
+  sast:
+    name: Semgrep security scan     # Tier A only
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Semgrep (security rules, fail on findings)
+        run: |
+          pipx install semgrep
+          semgrep scan --config p/security-audit --config p/secrets --error

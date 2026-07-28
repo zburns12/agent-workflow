@@ -1,0 +1,34 @@
+{
+  "_comment": "Worker permission envelope. Lives at .claude/settings.json in EACH repo (commit it). Generate the Bash() allow rules from the repo's actual gates.sh commands — replace the {PLACEHOLDER} rules below. Deny rules take precedence over allow and are the process-level backstop for the 'never deploy, never merge' hard gate. With this file present, workers launch with --permission-mode acceptEdits and run the whole normal path unattended; anything outside the envelope stalls and rings instead of silently proceeding.",
+  "permissions": {
+    "defaultMode": "acceptEdits",
+    "allow": [
+      "Read",
+      "Edit",
+      "Write",
+      "Glob",
+      "Grep",
+      "Bash(./gates.sh)",
+      "Bash({LINT_CMD})",
+      "Bash({TYPECHECK_CMD})",
+      "Bash({TEST_CMD}:*)",
+      "Bash({PKG_MANAGER} install)",
+      "Bash(git status)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(~/code/agent-workflow/phase2-kit/bin/announce-done.sh:*)"
+    ],
+    "deny": [
+      "Bash(git push:*)",
+      "Bash(git merge:*)",
+      "Bash(git rebase:*)",
+      "Bash(git checkout main:*)",
+      "Bash(git worktree:*)",
+      "Bash(rm -rf:*)",
+      "Bash(curl:*)",
+      "Bash(wget:*)"
+    ]
+  }
+}

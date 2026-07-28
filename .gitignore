@@ -1,0 +1,27 @@
+# macOS
+.DS_Store
+
+# node
+node_modules/
+
+# Local pre-edit backups of kit scripts — history lives in git now.
+*.bak-*
+
+# Ephemeral local cmux state (per-machine surface ids).
+.surface-ref
+
+# ── Client-confidential task INPUTS ─────────────────────────────────────────
+# Deliberately excluded, not forgotten. These are artifacts a client handed us
+# as input to a completed task, not pipeline code: an onboarding .docx, its
+# unzipped Word XML, screenshots of the client's app, and the parsed
+# derivatives — which carry an outside third party's contact details.
+#
+# The task's SPEC.md and SUMMARY.md are committed, so the pipeline history is
+# intact without shipping the client's document to a code host. Keep new client
+# source artifacts out of this repo the same way; park them in the task
+# worktree or the scratchpad instead.
+archive/bb/import-onboarding-checklist/source/
+archive/bb/import-onboarding-checklist/screenshots/
+archive/bb/import-onboarding-checklist/scratch/parsed.json
+archive/bb/import-onboarding-checklist/scratch/steps.json
+archive/bb/import-onboarding-checklist/scratch/seed_items.sql
