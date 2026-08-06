@@ -1,7 +1,7 @@
 {
-  "_comment": "Worker permission envelope. Lives at .claude/settings.json in EACH repo (commit it). Generate the Bash() allow rules from the repo's actual gates.sh commands — replace the {PLACEHOLDER} rules below. Deny rules take precedence over allow and are the process-level backstop for the 'never deploy, never merge' hard gate. With this file present, workers launch with --permission-mode acceptEdits and run the whole normal path unattended; anything outside the envelope stalls and rings instead of silently proceeding.",
+  "_comment": "Worker permission envelope. Lives at .claude/settings.json in EACH repo (commit it). Generate the Bash() allow rules from the repo's actual gates.sh commands — replace the {PLACEHOLDER} rules below. Deny rules take precedence over allow and are the process-level backstop for the 'never deploy, never merge' hard gate. With this file present, workers launch with --permission-mode auto and run the whole normal path unattended; anything outside the envelope goes to the classifier, and stalls and rings instead of silently proceeding. The allow list is what makes this deterministic — under 'auto' with no allow rules, every command is judged case-by-case and the normal path becomes a coin flip.",
   "permissions": {
-    "defaultMode": "acceptEdits",
+    "defaultMode": "auto",
     "allow": [
       "Read",
       "Edit",

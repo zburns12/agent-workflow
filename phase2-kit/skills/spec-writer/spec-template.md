@@ -18,9 +18,12 @@ user-visible outcome, not implementation steps.}
 - [ ] `.agent/SUMMARY.md` written: what changed, gate results, assumptions
       encountered beyond this spec{, drafted share-with-client message}
 - [ ] STOP at the branch. Do not merge, do not push to main, do not deploy.
-- [ ] Final step, after everything above: run
-      `~/code/agent-workflow/phase2-kit/bin/announce-done.sh {client-slug}/{task-slug} finished`
-      (or `gates-failed` if gates are still red after your one retry).
+- [ ] Final step, after everything above: **commit your work to the branch**, then
+      run `~/code/agent-workflow/phase2-kit/bin/announce-done.sh {client-slug}/{task-slug} finished`
+      (or `gates-failed` if gates are still red after your one retry). A branch
+      with uncommitted work is not done — there would be nothing to push. "Stop
+      at the branch" is satisfied by committing and stopping, not by leaving the
+      work in the working tree.
 
 ## Constraints
 

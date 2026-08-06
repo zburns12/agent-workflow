@@ -13,7 +13,20 @@ scripts so they cannot drift.
    on branch `agent/{client-slug}-{task-slug}` and prints the worktree
    path. It refuses to run if the worktree or branch already exists.
 
+   **First check the base is real:** `dispatch.sh` cuts from `origin/main`
+   by design, and Zach's repos routinely sit with unpushed commits on local
+   `main`. Run `git -C <repo_root> log --oneline origin/main..main`. If it
+   is non-empty, the worker gets a base that predates work the task may
+   depend on — LYS-468 would have been handed a tree with no `getLayerFields`
+   at all, making the task literally unimplementable, and nothing in the
+   pipeline flags it. Either get `main` pushed first, or base the branch on
+   local `main` and record it as a spec assumption plus a note that the PR
+   will carry those commits until he pushes.
+
 2. **Spec placement** — write the spec to `{worktree}/.agent/SPEC.md`.
+   `.agent/` must be gitignored in the target repo; if it is tracked, the
+   previous task's SPEC and SUMMARY ship in the PR and every later worktree
+   inherits a stale spec. `closeout.sh` archives them outside the repo.
 
 3. **Workspace** — create an ephemeral cmux workspace named
    `{client-slug}/{task-slug}` with its directory set to the worktree
@@ -24,10 +37,14 @@ scripts so they cannot drift.
 4. **Launch the worker** in the new workspace's pane, per assigned tier:
    - T2/T3 (Claude Code): launch claude with the spec as the one-shot
      prompt, non-interactive, model per tier, and
-     `--permission-mode acceptEdits`. NEVER `bypassPermissions` for
+     `--permission-mode auto`. NEVER `bypassPermissions` for
      Tier-A or Tier-B repos — the repo's committed `.claude/settings.json`
      allowlist (gates, test/lint commands, git add/commit; push and merge
-     denied) covers the entire normal path unattended. Pre-dispatch check:
+     denied) covers the entire normal path unattended, and `auto` sends
+     anything outside that envelope to the classifier instead of straight
+     through. Explicit allow/deny rules still win over the classifier, so
+     the allowlist is what keeps the normal path prompt-free — `auto`
+     without it means every command is a coin flip. Pre-dispatch check:
      if the repo lacks that file, generate it from
      `worker-permissions.settings.json` in this kit using the repo's
      gates.sh commands, and flag it for Zach to review and commit.
@@ -37,6 +54,10 @@ scripts so they cannot drift.
      not a failure: cmux flags it in the sidebar and on the phone; Zach
      approves or denies. If a stall reveals a legitimately needed command,
      propose adding it to that repo's allowlist at review time.
+   - A stalled pane and a finished pane are both idle. Never infer
+     completion from idleness — `cmux read-screen` the pane and read what
+     is actually on it. A pending permission prompt gets surfaced to Zach;
+     it is not a silent failure and it is not done.
    - T0/T1 (pi): export `PI_CMUX_ROLE=worker` and
      `PI_CMUX_AGENT_ID={client-slug}/{task-slug}` in the pane first, then
      launch pi with the assigned model and the spec as the prompt.
@@ -65,6 +86,17 @@ message asserts. (Zach may also nudge you manually — same procedure.)
    `$TMPDIR/pi-fleet`.
 2. Reproduce the gates yourself: run `./gates.sh` at the worktree's repo
    root. The worker's claim of green is a claim until you reproduce it.
+   Check `git status` too: a worker can write SUMMARY.md and announce done
+   with the work still uncommitted, and pushing then pushes nothing.
+2a. **If the change makes the system start writing data it previously
+   discarded, gates are not sufficient evidence.** Green gates prove the new
+   values are produced; they say nothing about whether the destination
+   accepts them. Diff the old and new behaviour over the real corpus before
+   calling it verified — the client's actual sheets, every row, old logic vs
+   new — and read what changes. LYS-468 restored 2,472 dropped values, passed
+   every gate, and emptied a client's layer because one newly-delivered value
+   overflowed an integer field. The equivalent sweep on LYS-471 took two
+   minutes and caught two further silently-corrupted pairs nobody knew about.
 3. Green → push the branch and open a DRAFT pull request (you, the
    orchestrator, push — workers remain push-denied). This triggers CI so
    scan results are ready by Zach's review; the merge itself remains his
@@ -84,12 +116,25 @@ message asserts. (Zach may also nudge you manually — same procedure.)
 ## Close-out procedure (ONLY after Zach approves the diff)
 
 1. Merge exactly as Zach instructed (he may do it himself).
-2. Run: `~/code/agent-workflow/phase2-kit/bin/closeout.sh <repo_root> <client-slug> <task-slug>`
+2. **Run `./gates.sh` on merged `main`.** Branch-green does not imply
+   merge-green: two branches that each pass alone can merge cleanly in git
+   and still break, because git merges text and not types. LYS-469 added a
+   fixture using a field LYS-470 deleted — both PRs verified green, `main`
+   landed with a failing `tsc --noEmit`, and it went unnoticed through two
+   close-outs. `next build` did not catch it (test files are outside the app
+   build graph), so a passing deploy is not evidence either. If red, fix
+   before closing out and say so.
+3. Verify the merge actually landed the content. With squash merges the
+   branch is not an ancestor of `main`, so `git branch -d`'s safety check
+   passes on the remote-tracking ref rather than on `main`. Confirm with
+   `git diff origin/main <branch>` (empty) before any teardown.
+4. Run: `~/code/agent-workflow/phase2-kit/bin/closeout.sh <repo_root> <client-slug> <task-slug>`
    — removes the worktree and deletes the branch if merged (it refuses to
    delete unmerged branches; pass --force only if Zach explicitly discards
    the work).
-3. Close the ephemeral cmux workspace.
-4. Move the Linear issue to Done.
+5. Delete the remote branch once it is merged.
+6. Close the ephemeral cmux workspace.
+7. Move the Linear issue to Done.
 
 Never close out a task Zach hasn't reviewed. An ephemeral workspace in the
 sidebar means in-flight work — that invariant is the whole organizational
