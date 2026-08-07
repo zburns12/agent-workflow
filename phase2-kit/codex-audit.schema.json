@@ -1,0 +1,68 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "_comment": "OpenAI structured-output strict mode requires EVERY key in properties to appear in `required`. An optional field is expressed as a nullable type, not by omission from `required` — leaving one out fails the request with invalid_json_schema before the model ever runs.",
+  "required": [
+    "verdict",
+    "criticality",
+    "findings",
+    "blind_spots_surfaced",
+    "clean_areas",
+    "disagrees_with_prior_review"
+  ],
+  "properties": {
+    "verdict": {
+      "type": "string",
+      "enum": ["pass", "concerns", "fail"],
+      "description": "pass = nothing substantive found. concerns = findings that should be addressed but do not block. fail = at least one finding that must be fixed before merge."
+    },
+    "criticality": {
+      "type": "string",
+      "enum": ["high", "medium", "low"],
+      "description": "Severity of the single worst finding."
+    },
+    "findings": {
+      "type": "array",
+      "description": "Only findings substantiated by a concrete failure scenario. An empty array is a valid and useful result — do not pad.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "category", "location", "issue", "scenario", "evidence"],
+        "properties": {
+          "severity": { "type": "string", "enum": ["critical", "major", "minor"] },
+          "category": {
+            "type": "string",
+            "description": "Short kebab-case slug, e.g. authorization-bypass, data-loss, correctness, race-condition, injection."
+          },
+          "location": {
+            "type": "string",
+            "description": "file:line, or several separated by '; '."
+          },
+          "issue": { "type": "string", "description": "One sentence stating the defect." },
+          "scenario": {
+            "type": "string",
+            "description": "Specific input or state -> specific wrong outcome. Not 'could be unsafe'."
+          },
+          "evidence": {
+            "type": "string",
+            "description": "What in the code proves it — the line, the missing check, the ordering."
+          }
+        }
+      }
+    },
+    "blind_spots_surfaced": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Things a same-vendor reviewer would plausibly have rationalized as fine. This is the reason the pass exists — leave empty rather than inventing."
+    },
+    "clean_areas": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Areas checked and found sound. One line each. A clean report is a useful result."
+    },
+    "disagrees_with_prior_review": {
+      "type": ["string", "null"],
+      "description": "If the caller supplied prior review conclusions, where you disagree and why. null if none supplied or you agree throughout."
+    }
+  }
+}

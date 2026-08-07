@@ -97,6 +97,39 @@ message asserts. (Zach may also nudge you manually — same procedure.)
    every gate, and emptied a client's layer because one newly-delivered value
    overflowed an integer field. The equivalent sweep on LYS-471 took two
    minutes and caught two further silently-corrupted pairs nobody knew about.
+2b. **Tier-A, or any diff touching auth / data / payments / migrations: run
+   the cross-vendor pass.**
+
+   ```
+   ~/code/agent-workflow/phase2-kit/bin/codex-audit.sh \
+       <worktree> <base-ref> --context <file> [--out <dir>]
+   ```
+
+   It runs GPT-5.5 via `codex exec` read-only over the diff and returns a
+   schema-enforced JSON verdict. Always pass `--context`: a file stating what
+   the change does, the invariant it is meant to hold, and **what you have
+   already verified**, so the pass spends its attention on new ground instead
+   of re-reporting your own findings.
+
+   Call the script directly. Do NOT route this through a persona subagent.
+   The `Forge` agent used to own this slot; its documented startup ran a helper
+   under `~/.claude/LIFEOS/`, that tree was removed in 2026-07, and the agent
+   then failed *silently* — each invocation independently chose whether to
+   improvise around the missing helper (a real pass) or to review the diff
+   itself and call that the audit (no cross-vendor value at all). Of five real
+   codex invocations in the 90 days to 2026-08-06, zero used the helper. A
+   degraded pass reads almost exactly like a real one, so nothing surfaced the
+   failure. The script either runs codex or exits non-zero.
+
+   Treat the verdict as evidence, not a ruling — same standing as a worker's
+   claim. Check every finding against the source yourself before relaying it:
+   on LYS-412 the pass returned one real defect alongside claims that did not
+   survive checking. Report what holds up and say what you rejected.
+
+   The slot is earned empirically. On LYS-412 it found a scope-validation gap
+   that the implementer, two `review.sh` passes and the orchestrator had all
+   missed. If it stops finding things Claude-family review does not, cut it.
+
 3. Green → push the branch and open a DRAFT pull request (you, the
    orchestrator, push — workers remain push-denied). This triggers CI so
    scan results are ready by Zach's review; the merge itself remains his
