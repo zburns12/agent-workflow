@@ -15,15 +15,23 @@ user-visible outcome, not implementation steps.}
 
 - [ ] {Concrete, verifiable outcomes — one per line}
 - [ ] `./gates.sh` passes in the worktree (monorepo: run from repo root)
-- [ ] `.agent/SUMMARY.md` written: what changed, gate results, assumptions
-      encountered beyond this spec{, drafted share-with-client message}
+- [ ] `{absolute-worktree-root}/.agent/SUMMARY.md` written: what changed, gate
+      results, assumptions encountered beyond this spec{, drafted
+      share-with-client message}. That path is the WORKTREE ROOT, spelled
+      absolutely on purpose — in a monorepo your working directory is the
+      module, and a relative `.agent/` lands there instead, where the
+      orchestrator's completion watch never sees it (LYS-493). Spec-writer:
+      substitute the real absolute path when instantiating this template.
 - [ ] STOP at the branch. Do not merge, do not push to main, do not deploy.
 - [ ] Final step, after everything above: **commit your work to the branch**, then
       run `~/code/agent-workflow/phase2-kit/bin/announce-done.sh {client-slug}/{task-slug} finished`
       (or `gates-failed` if gates are still red after your one retry). A branch
-      with uncommitted work is not done — there would be nothing to push. "Stop
-      at the branch" is satisfied by committing and stopping, not by leaving the
-      work in the working tree.
+      with uncommitted work is not done — there would be nothing to push (LYS-482:
+      a worker announced `finished` over an empty branch). "Stop at the branch"
+      is satisfied by committing and stopping, not by leaving the work in the
+      working tree. Before announcing, confirm both halves yourself:
+      `git log --oneline` shows your commit(s), and the SUMMARY.md path above
+      exists exactly as written.
 
 ## Constraints
 

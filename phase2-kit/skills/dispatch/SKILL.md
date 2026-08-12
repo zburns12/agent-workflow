@@ -28,6 +28,15 @@ scripts so they cannot drift.
    previous task's SPEC and SUMMARY ship in the PR and every later worktree
    inherits a stale spec. `closeout.sh` archives them outside the repo.
 
+   Every path the spec tells the worker to WRITE must be spelled absolute.
+   A monorepo worker's cwd is the module (`apps/outreach`), not the worktree
+   root, so a relative `.agent/SUMMARY.md` in the spec resolves to
+   `{module}/.agent/` — the worker follows the instruction faithfully, the
+   file lands where the completion watch isn't looking, and the hand-off
+   fails with both sides having done exactly what they were told (LYS-493).
+   The spec-template's SUMMARY line carries an `{absolute-worktree-root}`
+   placeholder for this; fill it with the real path, don't leave it relative.
+
 3. **Workspace** — create an ephemeral cmux workspace named
    `{client-slug}/{task-slug}` with its directory set to the worktree
    (monorepo: the module_path inside the worktree). Use the cmux CLI; if
@@ -82,12 +91,19 @@ in-flight list (ignore announcements for tasks you didn't dispatch), and
 verification is done against the file system, never against what the
 message asserts. (Zach may also nudge you manually — same procedure.)
 
-1. Read `{worktree}/.agent/SUMMARY.md`. For pi workers, status is also in
-   `$TMPDIR/pi-fleet`.
+1. Read `{worktree}/.agent/SUMMARY.md`. If it is missing, look in
+   `{worktree}/{module_path}/.agent/` before concluding the worker wrote
+   nothing — a worker whose spec said `.agent/SUMMARY.md` without an absolute
+   path writes it relative to its own cwd (LYS-493), and a completion watch
+   pointed only at the root path never fires. Relocate it to the root and
+   proceed. For pi workers, status is also in `$TMPDIR/pi-fleet`.
 2. Reproduce the gates yourself: run `./gates.sh` at the worktree's repo
    root. The worker's claim of green is a claim until you reproduce it.
-   Check `git status` too: a worker can write SUMMARY.md and announce done
-   with the work still uncommitted, and pushing then pushes nothing.
+   Check `git log origin/main..HEAD` and `git status` FIRST, before reading
+   any claim: a worker can write SUMMARY.md and announce `finished` with the
+   work still uncommitted (LYS-482 — the branch was empty; pushing it would
+   have pushed nothing), and both hand-off misses to date were caught by the
+   filesystem check, not by anything in the announcement.
 2a. **If the change makes the system start writing data it previously
    discarded, gates are not sufficient evidence.** Green gates prove the new
    values are produced; they say nothing about whether the destination
@@ -172,3 +188,22 @@ message asserts. (Zach may also nudge you manually — same procedure.)
 Never close out a task Zach hasn't reviewed. An ephemeral workspace in the
 sidebar means in-flight work — that invariant is the whole organizational
 scheme.
+
+## Maintaining this skill
+
+The copy under `~/code/agent-workflow/phase2-kit/skills/` is the source of
+truth; the copy under `~/.claude/skills/` is what sessions actually load.
+They are plain directories, not symlinks, and they drift: the
+commit-before-announce lesson was encoded in the kit after LYS-482 but never
+synced, so every spec written afterwards was generated from a template that
+didn't have it — the lesson existed and protected nothing. After ANY edit
+here, sync and verify in the same breath:
+
+```
+rsync -a --delete ~/code/agent-workflow/phase2-kit/skills/dispatch/ ~/.claude/skills/dispatch/
+rsync -a --delete ~/code/agent-workflow/phase2-kit/skills/spec-writer/ ~/.claude/skills/spec-writer/
+diff -r ~/code/agent-workflow/phase2-kit/skills/dispatch ~/.claude/skills/dispatch
+diff -r ~/code/agent-workflow/phase2-kit/skills/spec-writer ~/.claude/skills/spec-writer
+```
+
+A lesson that isn't in the loaded copy might as well not have been learned.
