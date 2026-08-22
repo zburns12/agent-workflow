@@ -1,22 +1,40 @@
-# Phase 1 Kit — Consolidate
+# agent-workflow — Fleet Machinery
 
-Everything needed for Phase 1 of the architecture doc. One-time setup on
-your machine, then a repeatable per-repo bootstrap that Claude Code runs.
+Everything for Zach's agentic development system: per-repo agent standards
+(formerly phase 1), and the dispatch/intake fleet machinery (formerly
+phase 2). Kit directories were promoted to the repo root in the 2026-08
+restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
 
-## Contents
+## Layout
 
-- `AGENTS.md.template` — canonical per-repo context file, with tier tag
-- `gates.sh.template` — per-repo deterministic quality gates
-- `.claude/hooks/cmux-notify.sh` — bridges agent lifecycle events → cmux notifications
-- `claude-hooks-settings.json` — hooks block for `~/.claude/settings.json`
-- `phase1-bootstrap.md` — the one-shot spec Claude Code runs per repo
+- `orchestrator/` — the orchestrator's home and cmux workspace directory:
+  `CLAUDE.md` (role, client → repo → workspace mapping, routing rubric,
+  standing procedures) and `linear-intake.md` (queue conventions, phone
+  capture recipe)
+- `skills/spec-writer/` — SKILL.md + spec-template.md: raw capture →
+  one-shot spec with assumptions list
+- `skills/dispatch/` — SKILL.md: dispatch, verify, and close-out procedures
+- `bin/` — deterministic scripts: `dispatch.sh` (worktree creation),
+  `closeout.sh` (worktree/branch teardown), `announce-done.sh` (worker →
+  orchestrator hand-off), `codex-audit.sh` (cross-vendor review pass;
+  verdict schema in `codex-audit.schema.json`)
+- `ci/agent-ci.yml` — CI for agent-written branches; install at
+  `.github/workflows/agent-ci.yml` per repo, trimmed per tier
+- `templates/` — per-repo bootstrap artifacts: `AGENTS.md.template`
+  (canonical context file with tier tag) and `gates.sh.template`
+  (deterministic quality gates)
+- `claude-hooks-settings.json` — hooks block to merge into
+  `~/.claude/settings.json`; bridges agent lifecycle events → cmux
+  notifications via `~/.claude/hooks/cmux-notify.sh`
+- `worker-permissions.settings.json` — worker permission envelope; commit
+  a repo-specific copy at `.claude/settings.json` in each repo
+- `patches/` — small patches worth keeping alongside the machinery
+- `archive/` — completed task artifacts (specs, summaries) and
+  `phase1-bootstrap.md`, the historical one-shot bootstrap spec
 
-## One-time machine setup (you, ~10 minutes)
+## One-time machine setup
 
-1. Unpack this kit somewhere stable, e.g. `~/code/agent-workflow/phase1-kit/`
-   (the bootstrap spec references that path — adjust it if you use another).
-
-2. Install the notification bridge user-wide:
+1. Install the notification bridge user-wide:
 
    ```
    mkdir -p ~/.claude/hooks
@@ -24,42 +42,57 @@ your machine, then a repeatable per-repo bootstrap that Claude Code runs.
    chmod +x ~/.claude/hooks/cmux-notify.sh
    ```
 
-3. Merge the `hooks` block from `claude-hooks-settings.json` into
-   `~/.claude/settings.json` (create the file if it doesn't exist; if you
-   already have hooks, merge the arrays rather than replacing). Restart
-   Claude Code, then sanity-check inside cmux: run a trivial Claude Code
-   task and confirm the pane gets a green notification ring when it stops.
-   If not, run `cmux notify --help` and align the flags in cmux-notify.sh —
-   cmux is young and its CLI may drift.
+2. Merge the `hooks` block from `claude-hooks-settings.json` into
+   `~/.claude/settings.json` (merge arrays if you already have hooks).
+   Restart Claude Code and confirm a trivial task rings the cmux pane
+   green on stop.
 
-4. pi → cmux integration: install the cmux extension from the pi-tools
-   ecosystem (joelhooks/pi-cmux) rather than hand-rolling hooks — it
-   already handles sidebar status, lifecycle notifications, and tool
-   activity display for pi sessions.
+3. pi → cmux integration: install the cmux extension from the pi-tools
+   ecosystem (joelhooks/pi-cmux) rather than hand-rolling hooks.
 
-5. Pair the cmux iOS companion so milestone notifications reach your phone.
+4. Pair the cmux iOS companion so milestone notifications reach your phone.
 
-## Per-repo bootstrap (Claude Code, repeat per active repo)
+5. Install the skills where Claude Code finds them (repo copies are the
+   source of truth; re-sync after ANY edit — see "Maintaining this skill"
+   in `skills/dispatch/SKILL.md`):
 
-Start with the two Tier-A apps and the internal tools — not all 20 repos.
-Tier-C repos get bootstrapped lazily, the next time you actually touch one.
+   ```
+   rsync -a --delete ~/code/agent-workflow/skills/dispatch/ ~/.claude/skills/dispatch/
+   rsync -a --delete ~/code/agent-workflow/skills/spec-writer/ ~/.claude/skills/spec-writer/
+   ```
 
-For each repo: open `phase1-bootstrap.md`, set the tier line, then run it
-as a one-shot from the repo root:
+6. Create the stable cmux workspaces: `orchestrator` (directory:
+   `~/code/agent-workflow/orchestrator`), plus one per client/product from
+   the mapping table in `orchestrator/CLAUDE.md`. Launch Claude Code on
+   Opus in the orchestrator workspace and leave it running.
 
-```
-cd ~/code/some-repo
-claude "$(cat ~/code/agent-workflow/phase1-kit/phase1-bootstrap.md)"
-```
+7. Linear: do the 5-minute label setup in `orchestrator/linear-intake.md`.
 
-Review the `chore/phase1-agent-standard` branch it produces (the diff is
-just docs + one script — a fast skim), merge, done. Sonnet is fine for
-this task; it's well-specified with a template to follow. A repo where the
-gates trial run fails on main is worth noting — that's pre-existing debt,
-not the bootstrap's doing.
+## Per-repo bootstrap
 
-## Definition of done for Phase 1
+Every active repo needs: `AGENTS.md` with a tier tag (from
+`templates/AGENTS.md.template`), `CLAUDE.md` as a symlink to it, a working
+`gates.sh` (from `templates/gates.sh.template`), and — for Tier A/B — a
+committed `.claude/settings.json` worker envelope generated from
+`worker-permissions.settings.json` with the repo's actual gate commands.
+Tier-C repos get bootstrapped lazily, the next time you touch one. The
+original one-shot bootstrap spec is archived at
+`archive/phase1-bootstrap.md`. A repo where the gates trial run fails on
+main is pre-existing debt, not the bootstrap's doing.
 
-Every active repo has: AGENTS.md with a tier tag, CLAUDE.md as a symlink,
-a working gates.sh. Your machine has: cmux notification hooks firing for
-Claude Code and pi, iOS companion paired, no minion.sh anywhere.
+## Running the pipe
+
+Capture tasks as Linear issues (label `agent-intake`), then tell the
+orchestrator "check intake". It writes the spec (spec-writer skill), posts
+assumptions to the issue, cuts the worktree (`bin/dispatch.sh`), launches
+the worker in an ephemeral workspace, verifies by reproducing gates
+itself, and closes out (`bin/closeout.sh`) only after Zach approves the
+diff. If any cmux step stumbles, pin the exact working command into
+`skills/dispatch/SKILL.md` so every future dispatch is deterministic.
+
+## Phase 3 (later)
+
+Standardized cross-vendor review prompts (W3-full), the diff-digest prompt
+(W3-lite), `review-level.sh` escalation triggers, and the model scorecard
+tooling (the dispatch skill already appends to
+`~/code/agent-workflow/scorecard.log` so data accumulates from day one).

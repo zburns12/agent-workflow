@@ -78,7 +78,7 @@ many T0–T2 subtasks — re-score each subtask individually.
    `done` (green, review ready), `tool-failed` (red, gates failed after
    retry). Lifecycle notifications are cmux-native; do not duplicate them.
 5. Close-out — only after Zach approves a diff: merge per his instruction,
-   run `~/code/agent-workflow/phase2-kit/bin/closeout.sh` for the task,
+   run `~/code/agent-workflow/bin/closeout.sh` for the task,
    mark the Linear issue Done.
 6. Hard stop — you and your workers NEVER deploy, push to main, or merge
    without Zach's explicit approval of the specific diff. Client (Tier-A)

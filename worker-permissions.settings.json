@@ -18,7 +18,7 @@
       "Bash(git log:*)",
       "Bash(git add:*)",
       "Bash(git commit:*)",
-      "Bash(~/code/agent-workflow/phase2-kit/bin/announce-done.sh:*)"
+      "Bash(~/code/agent-workflow/bin/announce-done.sh:*)"
     ],
     "deny": [
       "Bash(git push:*)",
