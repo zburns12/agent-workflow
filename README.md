@@ -28,6 +28,16 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   notifications via `~/.claude/hooks/cmux-notify.sh`
 - `worker-permissions.settings.json` — worker permission envelope; commit
   a repo-specific copy at `.claude/settings.json` in each repo
+- `t3/` — T3 Code control-plane machinery (Phase 0 of
+  `patches/t3-control-plane-migration.md`): `t3.env` (pinned t3 version,
+  shim pin, tier → provider/model pins — the single source of truth for
+  pins per §7.4), `ws-client.mjs` (direct WS client speaking the T3
+  contracts; the dispatch transport), `clients.map` (client → repo_root,
+  mirrors orchestrator/CLAUDE.md)
+- `bin/launch-worker.sh` — v2, the only permitted worker launch path;
+  control plane selected by `FLEET_CONTROL_PLANE=cmux|t3` (default cmux).
+  `bin/t3-serve.sh` runs the pinned T3 server with the §7 posture;
+  `bin/t3-smoke.sh` is the repeatable zero-provider-cost smoke test
 - `patches/` — small patches worth keeping alongside the machinery
 - `archive/` — completed task artifacts (specs, summaries) and
   `phase1-bootstrap.md`, the historical one-shot bootstrap spec

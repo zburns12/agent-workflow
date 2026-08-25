@@ -51,6 +51,8 @@ T3 Code has no first-party CLI for thread creation yet (upstream issue #2921, op
 
 Decision gate: try the shim first during probation. If it fails on >1 of the probation dispatches for shim-attributable reasons, switch to direct WS client before Phase B.
 
+> **Resolved at Phase 0 (2026-08-24):** the shim never reached probation — it fails at the auth handshake against the pinned server (contract drift). The direct WS client (`t3/ws-client.mjs`) is the transport. See Phase 0 findings in §8.
+
 ### 2.2 Interface (unchanged from v1 where possible)
 
 ```
@@ -171,10 +173,20 @@ Required posture:
 
 ## 8. Migration phases
 
-**Phase 0 — Prep (no fleet impact)**
-- [ ] Pin T3 version; configure server per §7; confirm mobile connects via T3 Connect.
-- [ ] Install/pin t3code-threads shim; smoke-test thread creation against a scratch repo.
-- [ ] Write `launch-worker.sh` v2 behind a flag (`FLEET_CONTROL_PLANE=t3|cmux`, default cmux).
+**Phase 0 — Prep (no fleet impact)** — executed 2026-08-24, see `t3/` and Phase 0 findings below
+- [x] Pin T3 version (`t3@0.0.33`, latest stable; recorded in `t3/t3.env` and README); server posture scripted in `bin/t3-serve.sh`.
+  - [ ] REMAINING (Zach, manual): confirm mobile connects via T3 Connect; toggle the desktop app's Network Access deliberately — it is currently bound to `*:3773` (all interfaces), which violates §7.1.
+- [x] Install/pin t3code-threads shim (v0.2.0, commit `be33d4d`, installed at `~/.local/bin/t3code-threads`) — **shim is broken against the pinned server** (see Phase 0 findings); smoke test rebuilt on the direct WS client (`bin/t3-smoke.sh`) and passing: pinned server + project + thread creation against a scratch repo, zero provider cost.
+- [x] Write `launch-worker.sh` v2 behind a flag (`FLEET_CONTROL_PLANE=t3|cmux`, default cmux) — `bin/launch-worker.sh`. cmux path verified (delegates to dispatch.sh, v1 semantics unchanged); t3 path verified live: thread created, model pinned per tier, T3-created worktree on the right branch/base, worktree path read back from the shell snapshot (never computed), SP-7 failure-layer triage (transport/server/provider) exercised on real failures.
+
+**Phase 0 findings (2026-08-24)**
+
+1. **§2.1 decision gate: answered — direct WS client.** The shim never reaches probation: its auth bootstrap POSTs `/api/auth/ws-token`, which upstream renamed to `/api/auth/websocket-ticket` (and `wsToken` → `wsTicket` on the WS URL), so every shim command fails at handshake against both `t3@0.0.33` and the desktop Alpha build. `t3/ws-client.mjs` speaks the contract directly and is the dispatch transport. The shim stays installed/pinned only so `t3-smoke.sh` can flag if a future release starts working again.
+2. **Worktree isolation is native and pre-execution.** `thread.turn.start` accepts `bootstrap.prepareWorktree {projectCwd, baseBranch, branch, startFromOrigin}` — the server creates the worktree (with `startFromOrigin` matching dispatch.sh's origin-based cut) BEFORE the provider harness starts. Verified live: when the provider errored at session start, the worktree already existed. Strong prior for P-4; still verify on real dispatches. (The shim, had it worked, hardcodes `worktreePath: null` — another reason it lost the gate.)
+3. **§7 corrections (verified against upstream source + live server):** `T3CODE_AUTH_TOKEN` and `T3CODE_STATE_DIR` do not exist. Real mechanisms: bearer tokens minted via `t3 auth session issue --token-only` (30-day scoped session; the shim/ws-client read it from `T3CODE_THREADS_TOKEN`), state dir via `--base-dir` / `T3CODE_HOME`. `--host` and `--tailscale-serve` exist as assumed.
+4. **Model pinning is recorded per-thread server-side** (`modelSelection {instanceId, model}` persisted on the thread and echoed in snapshots). Whether the provider CLI actually runs that model is still P-3 — verify from harness logs during probation.
+5. **Provider instances are server-configured, not auto-detected.** A fresh `t3 serve` has none: turns fail with "unknown provider instance 'claude-code'". Before Phase A, configure the claude-code and codex instances on the real server and confirm the instance slugs `launch-worker.sh` pins (`t3/t3.env`) match.
+6. **Readiness probe gotcha:** the SPA catch-all answers 200 on every GET path before the API router mounts — health checks must probe `/api/auth/session`, not `/`.
 
 **Phase A — Probation (parallel running)**
 - [ ] Run 3–5 real Tier-C dispatches through T3 (`FLEET_CONTROL_PLANE=t3`), scored against `t3-probation-checklist.md`.
@@ -197,8 +209,8 @@ Required posture:
 
 ## 9. Open questions (resolve during probation, answer inline here)
 
-1. Does per-thread model pinning pass through to the provider CLI? (P-3) → _____
+1. Does per-thread model pinning pass through to the provider CLI? (P-3) → _pin is persisted per-thread server-side (Phase 0); CLI pass-through still unverified — check harness logs during probation_
 2. Does T3 worktree cleanup survive untracked files? (P-5) → _____
-3. Shim vs direct WS client — which does Phase B use? (§2.1 decision gate) → _____
+3. Shim vs direct WS client — which does Phase B use? (§2.1 decision gate) → **direct WS client (`t3/ws-client.mjs`)** — shim v0.2.0 cannot complete its auth handshake against `t3@0.0.33` (ws-token → websocket-ticket rename); decided at Phase 0, see findings above
 4. Does T3's "settle" / inbox flow map usefully onto ledger finalization, or is it UI-only? → _____
 5. Quick-action for `gates.sh` per project — worth configuring, or noise? → _____

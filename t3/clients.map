@@ -1,0 +1,9 @@
+# client-slug -> repo_root, one per line, whitespace-separated.
+# Mirror of the client/repo table in orchestrator/CLAUDE.md — that table is the
+# source of truth; keep this file in sync when it changes.
+betterblend  ~/code/betterblend/platform
+abs          ~/code/abs/enrichmentPipeline
+outreach     ~/code/outreach-saas
+lysten       ~/code/lysten/commandcenter
+website      ~/code/lysten/website
+arcgis       ~/code/arcgis-sync
