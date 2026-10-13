@@ -3,7 +3,8 @@
 # launch-worker.sh v2 — the only permitted worker launch path (§2 of
 # patches/t3-control-plane-migration.md).
 #
-# Control plane is selected by FLEET_CONTROL_PLANE=cmux|t3 (default cmux).
+# Control plane is selected by FLEET_CONTROL_PLANE=t3|cmux (default t3 since the
+# 2026-10 cutover; cmux is the documented fallback until Phase C removes it).
 #   cmux — v1 behavior, unchanged: creates the worktree via dispatch.sh and
 #          hands back to the dispatch skill for workspace + pane launch.
 #   t3   — creates a T3 thread via the direct WS client (t3/ws-client.mjs),
@@ -33,7 +34,7 @@ KIT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=../t3/t3.env
 source "$KIT_ROOT/t3/t3.env"
 
-FLEET_CONTROL_PLANE="${FLEET_CONTROL_PLANE:-cmux}"
+FLEET_CONTROL_PLANE="${FLEET_CONTROL_PLANE:-t3}"
 
 CLIENT="" SLUG="" TIER="" SPEC="" REPO="" BASE=""
 while [[ $# -gt 0 ]]; do

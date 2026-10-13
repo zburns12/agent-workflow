@@ -8,6 +8,7 @@ Pattern mirrors `patches/pi-orchestrator-port.md`: probation before promotion, n
 
 | # | Client | Task slug | Tier | Linear issue | Date | Result |
 |---|--------|-----------|------|--------------|------|--------|
+| 0 | (scratch) | hello-fleet | T2 | — | 2026-10-12 | PASS: P-1 (launch via script, thread+worktree captured), P-3 (harness transcript ran `claude-sonnet-5-5`), P-4 (first `pwd` inside `~/.t3/worktrees/repo/agent-hello-fleet`), marker inbox hand-off, gates reproduced, closeout resolved the T3 worktree by branch. Not a real repo — does not count toward D1–D5. |
 | 1 | | | | | | |
 | 2 | | | | | | |
 | 3 | | | | | | |

@@ -6,7 +6,8 @@
 # Behavior:
 #   1. Archives the worktree's .agent/ artifacts (SPEC, SUMMARY) to
 #      ~/code/agent-workflow/archive/{client}/{slug}/ before teardown.
-#   2. Removes the worktree with --force ALWAYS — every worktree carries
+#   2. Locates the worktree via `git worktree list` (T3 or cmux path) and
+#      removes it with --force ALWAYS — every worktree carries
 #      untracked .agent/ scratch by design, so plain removal always fails.
 #   3. Deletes the branch with safe -d. Only --force uses -D, i.e. only
 #      when Zach explicitly discards unmerged work. The worktree flag and
@@ -19,8 +20,15 @@ CLIENT="${2:?missing client-slug}"
 SLUG="${3:?missing task-slug}"
 FORCE="${4:-}"
 
-WT_PATH="$HOME/code/.worktrees/${CLIENT}/${SLUG}"
 BRANCH="agent/${CLIENT}-${SLUG}"
+
+# Resolve the worktree from git itself, by branch — T3-created worktrees live
+# wherever T3 put them (~/.t3/worktrees/...), cmux-era ones under
+# ~/code/.worktrees/{client}/{slug}. Never compute the path from convention
+# when git can tell us the truth (§3.1 of the T3 migration patch).
+WT_PATH="$(git -C "$REPO_ROOT" worktree list --porcelain \
+    | awk -v b="branch refs/heads/${BRANCH}" '/^worktree /{wt=substr($0,10)} $0==b{print wt; exit}')"
+[[ -n "$WT_PATH" ]] || WT_PATH="$HOME/code/.worktrees/${CLIENT}/${SLUG}"
 ARCHIVE_DIR="$HOME/code/agent-workflow/archive/${CLIENT}/${SLUG}"
 
 if [[ -d "$WT_PATH/.agent" ]]; then

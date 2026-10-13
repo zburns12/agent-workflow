@@ -25,3 +25,7 @@ archive/bb/import-onboarding-checklist/screenshots/
 archive/bb/import-onboarding-checklist/scratch/parsed.json
 archive/bb/import-onboarding-checklist/scratch/steps.json
 archive/bb/import-onboarding-checklist/scratch/seed_items.sql
+
+# Orchestrator runtime state (worker completion markers, staged specs).
+orchestrator/inbox/
+orchestrator/specs/

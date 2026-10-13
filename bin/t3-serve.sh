@@ -6,8 +6,8 @@
 # Usage:
 #   t3-serve.sh serve [--local]   # start the server (default: bind Tailscale IP;
 #                                 #   --local binds 127.0.0.1 for smoke tests)
-#   t3-serve.sh token             # mint a scoped bearer token for headless clients
-#                                 #   (launch-worker.sh / t3code-threads shim)
+#   t3-serve.sh token [--store]   # mint a 30-day bearer token for headless clients
+#                                 #   (--store: save to keychain item fleet-t3-token)
 #   t3-serve.sh pair              # mint a one-time mobile pairing token (QR)
 #
 # Posture (patches/t3-control-plane-migration.md §7):
@@ -47,10 +47,19 @@ case "$CMD" in
             --no-browser
         ;;
     token)
-        # Scoped bearer for headless/remote clients — this is what the shim's
-        # bearerTokenEnv (T3CODE_THREADS_TOKEN) expects. Stdout is the token only.
-        exec npx -y "t3@${T3_VERSION}" auth session issue \
-            --base-dir "$T3CODE_HOME" --token-only
+        # Scoped bearer for headless clients (launch-worker.sh / ws-client.mjs).
+        # Stdout is the token only. With --store, the token goes into the macOS
+        # keychain (item fleet-t3-token) where t3/t3.env reads it, and nothing
+        # is printed.
+        TOKEN="$(npx -y "t3@${T3_VERSION}" auth session issue \
+            --base-dir "$T3CODE_HOME" --ttl 30d --label fleet-orchestrator --token-only)"
+        [[ -n "$TOKEN" ]] || { echo "error: empty token" >&2; exit 1; }
+        if [[ "${2:-}" == "--store" ]]; then
+            security add-generic-password -s fleet-t3-token -a "$USER" -w "$TOKEN" -U >/dev/null
+            echo "stored: keychain item fleet-t3-token (30-day TTL — re-run before it expires)" >&2
+        else
+            printf '%s\n' "$TOKEN"
+        fi
         ;;
     pair)
         # One-time mobile pairing credential. Pairing links are credentials —
@@ -58,7 +67,7 @@ case "$CMD" in
         exec npx -y "t3@${T3_VERSION}" pair --base-dir "$T3CODE_HOME"
         ;;
     *)
-        echo "usage: t3-serve.sh [serve [--local]|token|pair]" >&2
+        echo "usage: t3-serve.sh [serve [--local]|token [--store]|pair]" >&2
         exit 2
         ;;
 esac

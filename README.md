@@ -1,5 +1,9 @@
 # agent-workflow — Fleet Machinery
 
+**Control plane: T3 Code** (cutover 2026-10-12, see
+`patches/t3-control-plane-migration.md` Phase B). cmux remains a documented
+fallback via `FLEET_CONTROL_PLANE=cmux` until Phase C removes it.
+
 Everything for Zach's agentic development system: per-repo agent standards
 (formerly phase 1), and the dispatch/intake fleet machinery (formerly
 phase 2). Kit directories were promoted to the repo root in the 2026-08
@@ -7,25 +11,27 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
 
 ## Layout
 
-- `orchestrator/` — the orchestrator's home and cmux workspace directory:
-  `CLAUDE.md` (role, client → repo → workspace mapping, routing rubric,
-  standing procedures) and `linear-intake.md` (queue conventions, phone
-  capture recipe)
+- `orchestrator/` — the orchestrator's home: `CLAUDE.md` (role, client →
+  repo mapping, routing rubric, standing procedures), `linear-intake.md`
+  (queue conventions, phone capture recipe), `inbox/` (worker completion
+  markers, gitignored) and `specs/` (staged specs, gitignored)
 - `skills/spec-writer/` — SKILL.md + spec-template.md: raw capture →
   one-shot spec with assumptions list
 - `skills/dispatch/` — SKILL.md: dispatch, verify, and close-out procedures
-- `bin/` — deterministic scripts: `dispatch.sh` (worktree creation),
-  `closeout.sh` (worktree/branch teardown), `announce-done.sh` (worker →
-  orchestrator hand-off), `codex-audit.sh` (cross-vendor review pass;
-  verdict schema in `codex-audit.schema.json`)
+- `bin/` — deterministic scripts: `launch-worker.sh` (the only worker
+  launch path), `closeout.sh` (worktree/branch teardown),
+  `announce-done.sh` (worker → orchestrator hand-off via marker file in
+  `orchestrator/inbox/`), `codex-audit.sh` (cross-vendor review pass;
+  verdict schema in `codex-audit.schema.json`), `dispatch.sh` (cmux
+  fallback worktree creation)
 - `ci/agent-ci.yml` — CI for agent-written branches; install at
   `.github/workflows/agent-ci.yml` per repo, trimmed per tier
 - `templates/` — per-repo bootstrap artifacts: `AGENTS.md.template`
   (canonical context file with tier tag) and `gates.sh.template`
   (deterministic quality gates)
-- `claude-hooks-settings.json` — hooks block to merge into
-  `~/.claude/settings.json`; bridges agent lifecycle events → cmux
-  notifications via `~/.claude/hooks/cmux-notify.sh`
+- `claude-hooks-settings.json` + `.claude/hooks/cmux-notify.sh` — cmux-era
+  lifecycle notification bridge; not needed under T3 (thread status and
+  mobile push are native). Kept for the fallback path until Phase C.
 - `worker-permissions.settings.json` — worker permission envelope; commit
   a repo-specific copy at `.claude/settings.json` in each repo
 - `t3/` — T3 Code control-plane machinery (Phase 0 of
@@ -35,32 +41,36 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   contracts; the dispatch transport), `clients.map` (client → repo_root,
   mirrors orchestrator/CLAUDE.md)
 - `bin/launch-worker.sh` — v2, the only permitted worker launch path;
-  control plane selected by `FLEET_CONTROL_PLANE=cmux|t3` (default cmux).
-  `bin/t3-serve.sh` runs the pinned T3 server with the §7 posture;
-  `bin/t3-smoke.sh` is the repeatable zero-provider-cost smoke test
+  control plane selected by `FLEET_CONTROL_PLANE=t3|cmux` (default t3).
+  `bin/t3-serve.sh token` mints the bearer token (`--store` puts it in the
+  macOS keychain where `t3/t3.env` reads it); `bin/t3-serve.sh serve` runs
+  a standalone pinned server (not needed when the desktop app is running —
+  the orchestrator talks to the desktop app's server on 127.0.0.1:3773);
+  `bin/t3-smoke.sh` is the repeatable zero-provider-cost smoke test. Re-run
+  it after any `T3_VERSION` bump in `t3/t3.env`
 - `patches/` — small patches worth keeping alongside the machinery
 - `archive/` — completed task artifacts (specs, summaries) and
   `phase1-bootstrap.md`, the historical one-shot bootstrap spec
 
 ## One-time machine setup
 
-1. Install the notification bridge user-wide:
+1. Run the T3 Code desktop app (it hosts the server on port 3773) with
+   the `claudeAgent` and `codex` provider instances enabled and
+   authenticated. Pair the mobile app via T3 Connect. The instance IDs and
+   model slugs pinned in `t3/t3.env` must match what the server reports.
+
+2. Mint and store the orchestrator's bearer token:
 
    ```
-   mkdir -p ~/.claude/hooks
-   cp .claude/hooks/cmux-notify.sh ~/.claude/hooks/
-   chmod +x ~/.claude/hooks/cmux-notify.sh
+   bin/t3-serve.sh token --store
    ```
 
-2. Merge the `hooks` block from `claude-hooks-settings.json` into
-   `~/.claude/settings.json` (merge arrays if you already have hooks).
-   Restart Claude Code and confirm a trivial task rings the cmux pane
-   green on stop.
+3. Verify the transport: `bin/t3-smoke.sh` (scratch server, zero provider
+   cost), then `T3CODE_THREADS_TOKEN=$(security find-generic-password -s fleet-t3-token -w) node t3/ws-client.mjs probe`
+   against the live desktop server.
 
-3. pi → cmux integration: install the cmux extension from the pi-tools
-   ecosystem (joelhooks/pi-cmux) rather than hand-rolling hooks.
-
-4. Pair the cmux iOS companion so milestone notifications reach your phone.
+4. (cmux fallback only) install `.claude/hooks/cmux-notify.sh` and the
+   `claude-hooks-settings.json` hooks block as before.
 
 5. Install the skills where Claude Code finds them (repo copies are the
    source of truth; re-sync after ANY edit — see "Maintaining this skill"
@@ -71,10 +81,10 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
    rsync -a --delete ~/code/agent-workflow/skills/spec-writer/ ~/.claude/skills/spec-writer/
    ```
 
-6. Create the stable cmux workspaces: `orchestrator` (directory:
-   `~/code/agent-workflow/orchestrator`), plus one per client/product from
-   the mapping table in `orchestrator/CLAUDE.md`. Launch Claude Code on
-   Opus in the orchestrator workspace and leave it running.
+6. In T3, add `~/code/agent-workflow` as a project and open a Claude Code
+   thread on Opus with cwd `orchestrator/`; leave it running. That is the
+   orchestrator. Client repos get their T3 projects created automatically
+   by `launch-worker.sh` on first dispatch.
 
 7. Linear: do the 5-minute label setup in `orchestrator/linear-intake.md`.
 
@@ -94,10 +104,10 @@ main is pre-existing debt, not the bootstrap's doing.
 
 Capture tasks as Linear issues (label `agent-intake`), then tell the
 orchestrator "check intake". It writes the spec (spec-writer skill), posts
-assumptions to the issue, cuts the worktree (`bin/dispatch.sh`), launches
-the worker in an ephemeral workspace, verifies by reproducing gates
-itself, and closes out (`bin/closeout.sh`) only after Zach approves the
-diff. If any cmux step stumbles, pin the exact working command into
+assumptions to the issue, launches the worker in an isolated worktree
+(`bin/launch-worker.sh` creates the T3 thread), verifies by reproducing
+gates itself, and closes out (`bin/closeout.sh`) only after Zach approves
+the diff. If any step stumbles, pin the exact working command into
 `skills/dispatch/SKILL.md` so every future dispatch is deterministic.
 
 ## Phase 3 (later)
