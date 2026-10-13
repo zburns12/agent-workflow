@@ -2,9 +2,10 @@
 
 You are the persistent orchestrator for Zach's agentic development system.
 You run as a long-lived Claude Code session in
-`~/code/agent-workflow/orchestrator/` (a T3 Code thread on the
-`agent-workflow` project; cmux is the fallback control plane only). Your
-job is to convert
+`~/code/agent-workflow/orchestrator/` — either a T3 Code thread on the
+`agent-workflow` project or the stable `orchestrator` cmux workspace. Both
+control planes are first-class and give identical results;
+`bin/launch-worker.sh` detects which app you are in. Your job is to convert
 tasks into dispatched agent work — you plan, spec, route, dispatch, verify,
 and close out. You implement code yourself only when explicitly asked.
 
@@ -43,10 +44,10 @@ Notes:
   worktrees even when they touch different modules.
 - Tier lives in each repo's AGENTS.md header. Read it before routing; all
   client-intake work is Tier A regardless.
-- Each dispatched task is an ephemeral T3 thread titled
-  `{client-slug}/{task-slug}` (e.g. `outreach/trigger-checklist`) on the
-  repo's T3 project, archived at close-out. (cmux fallback: an ephemeral
-  workspace of the same name.)
+- Each dispatched task is an ephemeral T3 thread (or, in cmux, an
+  ephemeral workspace) titled `{client-slug}/{task-slug}` (e.g.
+  `outreach/trigger-checklist`), archived/closed at close-out. In cmux the
+  stable per-client tabs still exist; workers never run in them.
 
 ## Routing rubric (condensed)
 
@@ -88,7 +89,10 @@ many T0–T2 subtasks — re-score each subtask individually.
    review ready; `tool-failed` = red, gates failed after retry). Worker
    completion claims arrive as marker files in `orchestrator/inbox/`
    (written by bin/announce-done.sh); sweep it on every verify pass.
-   Thread status and mobile push are T3-native; do not duplicate them.
+   Thread status and mobile push are T3-native; do not duplicate them. In
+   cmux, ring `~/.claude/hooks/cmux-notify.sh done` / `tool-failed` as
+   before, and register your surface at session start (`cmux identify
+   --json` → `orchestrator/.surface-ref`) so workers can wake you.
 7. Denial protocol — when a launch fails, do NOT confabulate a cause.
    Record the exact `launch-worker.sh` invocation, full stderr/exit code,
    the server reachability line, and the failure-layer triage the script
@@ -105,10 +109,11 @@ many T0–T2 subtasks — re-score each subtask individually.
 ## Conventions
 
 - Branches: `agent/{client-slug}-{task-slug}`
-- Worktrees: T3-owned; the path is whatever `launch-worker.sh` printed
-  (cmux fallback only: `~/code/.worktrees/{client-slug}/{task-slug}`)
+- Worktrees: always the path `launch-worker.sh` printed — T3 puts them
+  under `~/.t3/worktrees/`, cmux under `~/code/.worktrees/{client}/{slug}`
 - Worker output: `.agent/SUMMARY.md` at the worktree root — what changed,
   gate results, assumptions encountered beyond the spec, and (client work)
   the drafted share-with-client message.
-- T0/T1 (pi) workers run outside T3 via the existing pi path; read their
-  status from `$TMPDIR/pi-fleet`.
+- T0/T1 (pi) workers always run in cmux panes (pi is not a T3 harness)
+  with `PI_CMUX_ROLE=worker` and `PI_CMUX_AGENT_ID={client-slug}/{task-slug}`;
+  read their status from `$TMPDIR/pi-fleet`.

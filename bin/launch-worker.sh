@@ -3,14 +3,22 @@
 # launch-worker.sh v2 — the only permitted worker launch path (§2 of
 # patches/t3-control-plane-migration.md).
 #
-# Control plane is selected by FLEET_CONTROL_PLANE=t3|cmux (default t3 since the
-# 2026-10 cutover; cmux is the documented fallback until Phase C removes it).
-#   cmux — v1 behavior, unchanged: creates the worktree via dispatch.sh and
-#          hands back to the dispatch skill for workspace + pane launch.
+# Control plane: both cmux and T3 Code are first-class and give the same
+# result (isolated worktree on agent/{client}-{slug}, pinned model per tier).
+# Selection, in order:
+#   1. explicit FLEET_CONTROL_PLANE=t3|cmux
+#   2. the app the orchestrator is running in — cmux env (CMUX_WORKSPACE_ID /
+#      CMUX_SURFACE_ID) -> cmux; T3 Code env (__CFBundleIdentifier
+#      com.t3tools.t3code) -> t3
+#   3. default t3
+#   cmux — creates the worktree via dispatch.sh and hands back to the dispatch
+#          skill for workspace + pane launch (prints the model pin to use).
 #   t3   — creates a T3 thread via the direct WS client (t3/ws-client.mjs),
 #          with T3-owned worktree isolation (bootstrap.prepareWorktree) and a
 #          hard model pin per tier. Emits thread ID + worktree path on stdout
 #          for the orchestrator's ledger.
+# --plan prints the resolved plane / repo / tier / model and exits 0 without
+# touching anything.
 #
 # Usage:
 #   launch-worker.sh \
@@ -34,7 +42,16 @@ KIT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=../t3/t3.env
 source "$KIT_ROOT/t3/t3.env"
 
-FLEET_CONTROL_PLANE="${FLEET_CONTROL_PLANE:-t3}"
+if [[ -n "${FLEET_CONTROL_PLANE:-}" ]]; then
+    PLANE_SOURCE="explicit FLEET_CONTROL_PLANE"
+elif [[ -n "${CMUX_WORKSPACE_ID:-}${CMUX_SURFACE_ID:-}" ]]; then
+    FLEET_CONTROL_PLANE=cmux; PLANE_SOURCE="detected cmux environment"
+elif [[ "${__CFBundleIdentifier:-}" == "com.t3tools.t3code" ]]; then
+    FLEET_CONTROL_PLANE=t3; PLANE_SOURCE="detected T3 Code environment"
+else
+    FLEET_CONTROL_PLANE=t3; PLANE_SOURCE="default (no cmux or T3 environment detected)"
+fi
+PLAN_ONLY=0
 
 CLIENT="" SLUG="" TIER="" SPEC="" REPO="" BASE=""
 while [[ $# -gt 0 ]]; do
@@ -45,6 +62,7 @@ while [[ $# -gt 0 ]]; do
         --spec)      SPEC="$2"; shift 2 ;;
         --repo)      REPO="$2"; shift 2 ;;
         --base)      BASE="$2"; shift 2 ;;
+        --plan)      PLAN_ONLY=1; shift ;;
         *) echo "error: unknown flag $1" >&2; exit 2 ;;
     esac
 done
@@ -67,6 +85,15 @@ case "$TIER" in
     X)  INSTANCE="$T3_TIER_X_INSTANCE";  MODEL="$T3_TIER_X_MODEL" ;;
     *)  echo "error: tier must be T2, T3, or X (T0/T1 stay on the pi path, outside this script)" >&2; exit 2 ;;
 esac
+
+if [[ "$PLAN_ONLY" == 1 ]]; then
+    echo "control-plane: $FLEET_CONTROL_PLANE ($PLANE_SOURCE)"
+    echo "repo: $REPO"
+    echo "tier: $TIER -> ${INSTANCE}/${MODEL}"
+    echo "branch: agent/${CLIENT}-${SLUG}"
+    echo "spec: $SPEC"
+    exit 0
+fi
 [[ -n "$INSTANCE" && -n "$MODEL" ]] || { echo "error: unresolved provider/model pin for tier $TIER" >&2; exit 1; }
 
 BRANCH="agent/${CLIENT}-${SLUG}"
@@ -77,10 +104,11 @@ cmux)
     # pane launch remain the dispatch skill's steps 3-4 (cmux CLI + provider
     # CLI with --model pin and the repo's committed permission envelope).
     WT_PATH="$("$KIT_ROOT/bin/dispatch.sh" "$REPO" "$CLIENT" "$SLUG")"
-    echo "control-plane: cmux"
+    echo "control-plane: cmux ($PLANE_SOURCE)"
     echo "worktree: $WT_PATH"
     echo "branch: $BRANCH"
-    echo "next: continue per the dispatch skill — spec to {worktree}/.agent/SPEC.md, cmux workspace ${CLIENT}/${SLUG}, launch $INSTANCE with model pin $MODEL"
+    echo "model: $MODEL (pinned — pass it explicitly to the harness CLI)"
+    echo "next: per the dispatch skill — copy $SPEC to $WT_PATH/.agent/SPEC.md; cmux workspace ${CLIENT}/${SLUG} at $WT_PATH; launch the tier's harness there with --model $MODEL"
     ;;
 t3)
     # No token, no launch (§7.2).
@@ -146,7 +174,7 @@ t3)
     SESSION_STATUS="$(echo "$RESULT_LINE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("sessionStatus") or "")')"
     SESSION_ERROR="$(echo "$RESULT_LINE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("sessionError") or "")')"
 
-    echo "control-plane: t3"
+    echo "control-plane: t3 ($PLANE_SOURCE)"
     echo "thread: $THREAD_ID"
     echo "branch: $BRANCH"
     echo "base: $BASE (startFromOrigin)"

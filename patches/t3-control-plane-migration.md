@@ -1,6 +1,6 @@
 # Patch: cmux → T3 Code Control-Plane Migration
 
-**Status:** Phase B cutover applied 2026-10-12 (default `FLEET_CONTROL_PLANE=t3`); probation runs against live dispatches, cmux fallback retained until Phase C
+**Status:** Phase B applied 2026-10-12. **Phase C cancelled the same day:** Zach works in both apps, so cmux is a peer control plane, not a fallback. `launch-worker.sh` auto-selects from the environment; neither path is removed.
 **Scope:** Control plane only. Linear intake, routing rubric, tier definitions, gates, and the vendor-diversity invariant are unchanged.
 **Non-goals:** Bugbot integration (separate patch), pi lane migration (explicitly out of scope — see §6).
 
@@ -198,7 +198,7 @@ Required posture:
 - [x] Apply §5 doc updates in one commit (orchestrator CLAUDE.md, SP-7 as standing procedure 7, dispatch skill, README).
 - [x] Notify retirement: `announce-done.sh` now writes a marker file to `orchestrator/inbox/` (ported from the fleet-starter-kit edition that ran clean on a second machine); `cmux-notify.sh` is no longer referenced by the T3 path.
 - [ ] closeout.sh v2 (slimmed) — deferred; v1 still works because T3 worktrees are ordinary git worktrees. Revisit if P-5 shows a cleanup gap.
-- [x] cmux path retained as documented fallback ("circuit-breaker" pattern, same as the direct-Anthropic-key stance on OpenRouter).
+- [x] cmux path retained — first as fallback, then (same day) promoted back to a peer control plane; see Phase C.
 
 **Phase B findings (2026-10-12)**
 
@@ -207,9 +207,9 @@ Required posture:
 3. **Token:** minted with `t3 auth session issue --base-dir ~/.t3` (the desktop app's data dir), stored in the macOS keychain as `fleet-t3-token`; `t3/t3.env` reads it when `T3CODE_THREADS_TOKEN` is unset. 30-day TTL.
 4. **Spec staging:** T3 creates the worktree at launch, so specs are staged at `orchestrator/specs/{client}--{slug}.md` and copied into `{worktree}/.agent/SPEC.md` after launch.
 
-**Phase C — Decommission**
-- [ ] After 2 clean weeks: remove cmux path from launch-worker.sh, archive cmux configs and `cmux-notify.sh` into `attic/` (don't delete — reference implementation value for client deliverables).
-- [ ] Close the loop in Linear: migration epic done, learnings comment written.
+**Phase C — Decommission** — CANCELLED 2026-10-12
+- Zach uses cmux and T3 Code interchangeably and wants identical functionality in both. The cmux path stays in `launch-worker.sh`; `announce-done.sh` serves both (marker file always, cmux wake-up when registered); the dispatch skill documents both as peer paths. Control plane is detected from the environment (`CMUX_WORKSPACE_ID` → cmux, `__CFBundleIdentifier=com.t3tools.t3code` → t3), explicit `FLEET_CONTROL_PLANE` wins.
+- The one asymmetry: pi (T0/T1) lanes only exist in cmux. On the t3 path, pi tasks still go through cmux.
 
 **Rollback:** at any point in A or B, `FLEET_CONTROL_PLANE=cmux` restores the v1 path with zero doc dependency (docs only change at B, and B's doc commit is a single revert).
 

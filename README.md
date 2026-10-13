@@ -1,8 +1,10 @@
 # agent-workflow — Fleet Machinery
 
-**Control plane: T3 Code** (cutover 2026-10-12, see
-`patches/t3-control-plane-migration.md` Phase B). cmux remains a documented
-fallback via `FLEET_CONTROL_PLANE=cmux` until Phase C removes it.
+**Control planes: T3 Code and cmux, both first-class.** `bin/launch-worker.sh`
+detects which app the orchestrator is running in (explicit
+`FLEET_CONTROL_PLANE=t3|cmux` overrides) and produces the same result on
+either: isolated worktree, pinned model, same skills, same gates, same
+close-out. History: `patches/t3-control-plane-migration.md`.
 
 Everything for Zach's agentic development system: per-repo agent standards
 (formerly phase 1), and the dispatch/intake fleet machinery (formerly
@@ -29,9 +31,9 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
 - `templates/` — per-repo bootstrap artifacts: `AGENTS.md.template`
   (canonical context file with tier tag) and `gates.sh.template`
   (deterministic quality gates)
-- `claude-hooks-settings.json` + `.claude/hooks/cmux-notify.sh` — cmux-era
-  lifecycle notification bridge; not needed under T3 (thread status and
-  mobile push are native). Kept for the fallback path until Phase C.
+- `claude-hooks-settings.json` + `.claude/hooks/cmux-notify.sh` — cmux
+  lifecycle notification bridge (T3 has thread status and mobile push
+  natively, so this is cmux-only)
 - `worker-permissions.settings.json` — worker permission envelope; commit
   a repo-specific copy at `.claude/settings.json` in each repo
 - `t3/` — T3 Code control-plane machinery (Phase 0 of
@@ -41,7 +43,8 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   contracts; the dispatch transport), `clients.map` (client → repo_root,
   mirrors orchestrator/CLAUDE.md)
 - `bin/launch-worker.sh` — v2, the only permitted worker launch path;
-  control plane selected by `FLEET_CONTROL_PLANE=t3|cmux` (default t3).
+  control plane auto-detected from the environment (`FLEET_CONTROL_PLANE`
+  overrides; `--plan` shows the resolution without launching).
   `bin/t3-serve.sh token` mints the bearer token (`--store` puts it in the
   macOS keychain where `t3/t3.env` reads it); `bin/t3-serve.sh serve` runs
   a standalone pinned server (not needed when the desktop app is running —
@@ -69,8 +72,10 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
    cost), then `T3CODE_THREADS_TOKEN=$(security find-generic-password -s fleet-t3-token -w) node t3/ws-client.mjs probe`
    against the live desktop server.
 
-4. (cmux fallback only) install `.claude/hooks/cmux-notify.sh` and the
-   `claude-hooks-settings.json` hooks block as before.
+4. For cmux: install `.claude/hooks/cmux-notify.sh` user-wide and merge the
+   `claude-hooks-settings.json` hooks block into `~/.claude/settings.json`;
+   install the pi-cmux extension (joelhooks/pi-cmux) for pi lanes; pair
+   the cmux iOS companion.
 
 5. Install the skills where Claude Code finds them (repo copies are the
    source of truth; re-sync after ANY edit — see "Maintaining this skill"
@@ -81,10 +86,12 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
    rsync -a --delete ~/code/agent-workflow/skills/spec-writer/ ~/.claude/skills/spec-writer/
    ```
 
-6. In T3, add `~/code/agent-workflow` as a project and open a Claude Code
-   thread on Opus with cwd `orchestrator/`; leave it running. That is the
-   orchestrator. Client repos get their T3 projects created automatically
-   by `launch-worker.sh` on first dispatch.
+6. The orchestrator is a Claude Code session on Opus with cwd
+   `orchestrator/`, left running. In T3: add `~/code/agent-workflow` as a
+   project and open a thread there (client repos get their T3 projects
+   created automatically by `launch-worker.sh` on first dispatch). In cmux:
+   the stable `orchestrator` workspace, plus one stable workspace per
+   client from the table in `orchestrator/CLAUDE.md`.
 
 7. Linear: do the 5-minute label setup in `orchestrator/linear-intake.md`.
 
