@@ -168,7 +168,8 @@ message asserts. (Zach may also nudge you manually — same procedure.)
        <worktree> <base-ref> --context <file> [--out <dir>]
    ```
 
-   It runs GPT-5.5 via `codex exec` read-only over the diff and returns a
+   It runs an OpenAI model (default `gpt-6-astra`; override with
+   `CODEX_AUDIT_MODEL`) via `codex exec` read-only over the diff and returns a
    schema-enforced JSON verdict. Always pass `--context`: a file stating what
    the change does, the invariant it is meant to hold, and **what you have
    already verified**, so the pass spends its attention on new ground instead
