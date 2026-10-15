@@ -2,7 +2,7 @@
 #
 # codex-audit.sh — the cross-vendor verification pass.
 #
-# Runs GPT-5.5 via `codex exec` read-only over a branch's diff and returns a
+# Runs an OpenAI model via `codex exec` read-only over a branch's diff and returns a
 # schema-enforced JSON verdict. This is the Tier-A review step in the dispatch
 # skill's verify procedure: the implementer and every prior review pass are
 # Anthropic-family, so their blind spots correlate. A different vendor reading
@@ -85,7 +85,7 @@ PROMPT_FILE="$OUT_DIR/prompt.txt"
     cat <<EOF
 CROSS-VENDOR CODE AUDIT — read-only. Do not modify, create, or delete any file.
 
-You are GPT-5.5 auditing a change written by Claude (Anthropic) and already
+You are an OpenAI model auditing a change written by Claude (Anthropic) and already
 reviewed by other Anthropic-family models. Your value here is precisely that you
 are a different model: the implementer and the prior reviewers share a training
 distribution and therefore share blind spots. Hunt for what they would have
@@ -130,10 +130,19 @@ EOF
 
 # ── Run ──────────────────────────────────────────────────────────────────────
 VERDICT="$OUT_DIR/verdict.json"
-echo "codex-audit: auditing $DIFF_FILES changed file(s) against $BASE_REF …" >&2
+echo "codex-audit: auditing $DIFF_FILES changed file(s) against $BASE_REF with ${CODEX_AUDIT_MODEL:-gpt-6-astra} …" >&2
+
+# Model: override with CODEX_AUDIT_MODEL. gpt-5.5 was hardcoded here until
+# 2026-10-15 and the ChatGPT-backed account rejected it ("not supported when
+# using Codex with a ChatGPT account"), so every Tier-A verify silently had no
+# audit at all — the script exited 1, but nothing re-ran it. gpt-6-astra is the
+# account default (~/.codex/config.toml) and found real defects on LYS-576 and
+# LYS-577; gpt-6.1-sol and gpt-5.6-sol are also accepted. Verified with a
+# one-line `codex exec --model <m>` probe; re-probe before changing the default.
+CODEX_AUDIT_MODEL="${CODEX_AUDIT_MODEL:-gpt-6-astra}"
 
 codex exec \
-    --model gpt-5.5 \
+    --model "$CODEX_AUDIT_MODEL" \
     -c model_reasoning_effort=high \
     --sandbox read-only \
     --ephemeral \
