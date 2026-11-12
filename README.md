@@ -29,7 +29,9 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   verdict schema in `codex-audit.schema.json`), `dispatch.sh` (cmux
   fallback worktree creation), `fleet-ctl.sh` (state / output / prompt /
   kill on a launched worker, by handle), `fleet-selftest.sh` (mock-backend
-  proof of the driver seam; run by `gates.sh`)
+  proof of the driver seam, the t3code state mapping, and the t3code driver
+  against a stub WS client; run by `gates.sh`), `t3-bump.sh` (T3 pin drift
+  check and smoke-tested pin bump — see "T3 pin" below)
 - `drivers/` — one file per control-plane backend (`t3code.sh`, `cmux.sh`,
   `mock.sh`) behind the five-operation fleet driver contract defined in
   `drivers/_contract.sh` (spawn / prompt / state / output / kill, handle
@@ -47,10 +49,13 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   a repo-specific copy at `.claude/settings.json` in each repo
 - `t3/` — T3 Code control-plane machinery (Phase 0 of
   `patches/t3-control-plane-migration.md`): `t3.env` (pinned t3 version,
-  shim pin, tier → provider/model pins — the single source of truth for
-  pins per §7.4), `ws-client.mjs` (direct WS client speaking the T3
-  contracts; the dispatch transport), `clients.map` (client → repo_root,
-  mirrors orchestrator/CLAUDE.md)
+  tier → provider/model pins — the single source of truth for pins per
+  §7.4), `ws-client.mjs` (direct WS client speaking the T3 orchestration V2
+  contract, verified against t3@0.1.8; the dispatch transport),
+  `clients.map` (client → repo_root, mirrors orchestrator/CLAUDE.md)
+- `computers.md` — the fleet's hosts (role, Tailscale, SSH, specs, T3
+  server and version, default backend, tools), the T3 pin and its bump
+  cadence
 - `bin/launch-worker.sh` — v3, the only permitted worker launch path;
   backend auto-detected from the environment (`FLEET_BACKEND`, or legacy
   `FLEET_CONTROL_PLANE`, overrides; `--plan` shows the resolution without
@@ -59,11 +64,31 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   macOS keychain where `t3/t3.env` reads it); `bin/t3-serve.sh serve` runs
   a standalone pinned server (not needed when the desktop app is running —
   the orchestrator talks to the desktop app's server on 127.0.0.1:3773);
-  `bin/t3-smoke.sh` is the repeatable zero-provider-cost smoke test. Re-run
-  it after any `T3_VERSION` bump in `t3/t3.env`
+  `bin/t3-smoke.sh` is the repeatable zero-provider-cost smoke test (scratch
+  server on its own port, temp base-dir and T3CODE_HOME, real provider
+  instances disabled). Re-run it after any `T3_VERSION` bump in `t3/t3.env`
+  — `bin/t3-bump.sh to <version>` does that for you
 - `patches/` — small patches worth keeping alongside the machinery
 - `archive/` — completed task artifacts (specs, summaries) and
   `phase1-bootstrap.md`, the historical one-shot bootstrap spec
+
+## T3 pin (weekly)
+
+The T3 Code desktop app auto-updates; the WS contract is not stable across
+versions, so `t3/t3.env` pins `T3_VERSION` and follows the desktop app
+deliberately. Once a week (a habit — nothing is scheduled):
+
+```
+bin/t3-bump.sh check          # pin vs local server, npm latest, remote hosts
+bin/t3-bump.sh to <version>   # on a branch: rewrite pin, smoke, restore on red
+```
+
+`check` exits 0 when the pin matches the local server and 1 on drift (the
+last line says which way). After a green `to`, follow the steps it prints:
+re-mint the token (`bin/t3-serve.sh token --store` — tokens are only
+accepted by the t3 version that minted them), restart remote servers
+(`computers.md`), commit on the branch. Between bumps,
+`drivers/t3code.sh spawn` warns loudly on drift but never refuses.
 
 ## One-time machine setup
 
