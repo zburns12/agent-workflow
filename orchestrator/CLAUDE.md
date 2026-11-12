@@ -84,7 +84,11 @@ many T0–T2 subtasks — re-score each subtask individually.
    directly. Your record of a dispatch is the handle, thread ID and
    worktree path the script prints — worktree paths are read from launch
    output, never computed. Later state/output/prompt/kill go through
-   `bin/fleet-ctl.sh <op> <handle>`.
+   `bin/fleet-ctl.sh <op> <handle>` — supported for t3code handles
+   (`state` answers working | blocked | done | dead; `done` is a claim to
+   verify), unsupported (exit 3) for cmux, which you read with
+   `cmux read-screen`. A `T3 VERSION DRIFT` warning at launch means run
+   `bin/t3-bump.sh check` and tell Zach; it does not block the launch.
 3. Verify — when a worker reports done (or its thread goes idle), run the
    repo's gates.sh in the worktree yourself. Trust the worker's claim of
    green gates only after reproducing it.

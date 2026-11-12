@@ -15,7 +15,10 @@
 # selection order; --plan is side-effect free; spawn -> prompt -> state
 # (working / blocked / done / dead, plus unrecognised -> working) -> output ->
 # kill through launch-worker.sh + fleet-ctl.sh; direct-driver refusal;
-# fleet-ctl cannot spawn; unsupported exit code.
+# fleet-ctl cannot spawn; unsupported exit code; the t3code state-mapping
+# table (every t3 status + unknown/empty); drivers/t3code.sh's five operations
+# in a second sandbox whose t3/ws-client.mjs is a file-backed stub (no socket,
+# T3_WS_URL at the discard port).
 #
 # Usage: fleet-selftest.sh [--keep]   # --keep skips teardown for inspection
 
@@ -272,5 +275,156 @@ grep -qx 'unsupported: mock output — selftest' "$WORK/rc.err" || fail "unsuppo
 
 [[ ! -e "$WORK/TRIPPED" ]] || fail "a real driver (t3code/cmux) tripwire fired"
 ok "no real driver was invoked"
+
+echo "== 9. t3code state mapping (pure function, no socket)" >&2
+# Every OrchestrationV2ShellThreadStatus at the t3 pin ("idle" + RunStatus).
+T3_STATUSES="idle preparing queued starting running waiting completed interrupted failed cancelled rolled_back"
+# map ARGS... — t3code_map_state from the REAL driver, sourced in a subshell
+# (sourcing defines the function only; nothing runs).
+map() {
+    # shellcheck source=../drivers/t3code.sh
+    ( source "$KIT_ROOT/drivers/t3code.sh"; t3code_map_state "$@" )
+}
+expect_map() {   # expect_map WANT FOUND ARCHIVED DELETED STATUS BLOCKING AUTORESUME
+    local want="$1" got; shift
+    got="$(map "$@")"
+    [[ "$got" == "$want" ]] || fail "t3code_map_state $* -> '$got', expected '$want'"
+}
+for st in $T3_STATUSES; do
+    case "$st" in completed) want=done ;; failed) want=dead ;; *) want=working ;; esac
+    expect_map "$want" true false false "$st" false false
+    grep -qE "^#[[:space:]]+${st}[[:space:]]" "$KIT_ROOT/drivers/t3code.sh" \
+        || fail "drivers/t3code.sh mapping table comment does not list status '$st'"
+done
+ok "all 11 statuses: completed -> done, failed -> dead, the other 9 -> working; each listed in the driver's table"
+expect_map working true false false "" false false
+expect_map working true false false frobnicated false false
+ok "empty / unknown status -> working"
+expect_map blocked true false false running true false
+expect_map blocked true false false completed true false
+expect_map working true false false running false false
+ok "blocking pendingRuntimeRequest -> blocked (even over completed); non-blocking -> status"
+expect_map working true false false failed false true
+ok "failed with an auto-resuming usage-limit recovery -> working"
+expect_map dead false false false running false false
+expect_map dead true true false completed false false
+expect_map dead true false true running true false
+expect_map dead "" "" "" "" "" ""
+ok "missing / archived / deleted thread -> dead, whatever its status"
+
+echo "== 10. drivers/t3code.sh against a stub ws-client (sandbox, no socket)" >&2
+# Real launch-worker.sh / fleet-ctl.sh / t3code.sh; t3/ws-client.mjs replaced by
+# a stub that answers from files. T3_WS_URL points at the discard port so even
+# the failure-triage curl reaches nothing.
+SB3="$WORK/kit-t3stub"
+mkdir -p "$SB3/bin" "$SB3/drivers" "$SB3/t3"
+cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$SB3/bin/"
+cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/t3code.sh" "$SB3/drivers/"
+cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB3/t3/"
+STUB="$WORK/t3stub"
+mkdir -p "$STUB"
+cat > "$SB3/t3/ws-client.mjs" <<'STUBJS'
+// selftest stub: answers <sub>.json from T3STUB_DIR, exit code from <sub>.rc,
+// logs argv (and any --text-file body) to T3STUB_DIR/calls.
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
+const dir = process.env.T3STUB_DIR;
+const [sub, ...rest] = process.argv.slice(2);
+appendFileSync(`${dir}/calls`, `${sub} ${rest.join(" ")}\n`);
+const tf = rest.indexOf("--text-file");
+if (tf >= 0) appendFileSync(`${dir}/calls`, `text: ${readFileSync(rest[tf + 1], "utf8")}\n`);
+if (existsSync(`${dir}/${sub}.json`)) process.stdout.write(readFileSync(`${dir}/${sub}.json`, "utf8"));
+process.exit(existsSync(`${dir}/${sub}.rc`) ? Number(readFileSync(`${dir}/${sub}.rc`, "utf8")) : 0);
+STUBJS
+chmod +x "$SB3"/bin/*.sh "$SB3"/drivers/*.sh
+PIN="$(. "$SB3/t3/t3.env"; echo "$T3_VERSION")"
+t3run() { env T3STUB_DIR="$STUB" T3_WS_URL=http://127.0.0.1:9 T3CODE_HOME="$WORK/t3home-empty" "$@"; }
+stub() { printf '%s\n' "$2" > "$STUB/$1.json"; }
+REPO3="$WORK/scratch-repo-t3"
+make_scratch_repo "$REPO3"
+
+stub probe "{\"ok\":true,\"serverVersion\":\"$PIN\"}"
+stub start-turn '{"threadId":"thread-stub-1","worktreePath":"/stub/wt","status":null,"lastError":null}'
+SPAWN3="$(t3run env FLEET_BACKEND=t3code "$SB3/bin/launch-worker.sh" --client selftest --task-slug t3stub \
+    --tier T3 --spec "$SPEC" --repo "$REPO3" 2>"$WORK/t3spawn.err")" \
+    || fail "t3code spawn with no reported run status exited non-zero (the LYS-697 quirk): $(cat "$WORK/t3spawn.err")"
+grep -qx 'handle: t3code:thread-stub-1' <<<"$SPAWN3" || fail "spawn handle line: $SPAWN3"
+grep -qx 'worktree: /stub/wt' <<<"$SPAWN3" || fail "spawn worktree line: $SPAWN3"
+if grep -q '^session:' <<<"$SPAWN3"; then fail "spawn printed a session line with no status"; fi
+if grep -q 'T3 VERSION' "$WORK/t3spawn.err"; then fail "drift warning with matching versions"; fi
+grep -q -- '--start-from-origin' "$STUB/calls" || fail "spawn did not ask for startFromOrigin"
+ok "spawn with no run status exits 0 with handle + worktree (quirk fixed); no warning when versions match"
+
+stub start-turn '{"threadId":"thread-stub-2","worktreePath":"/stub/wt2","status":"running","lastError":null}'
+stub probe '{"ok":true,"serverVersion":"9.9.9-selftest"}'
+SPAWN3="$(t3run env FLEET_BACKEND=t3code "$SB3/bin/launch-worker.sh" --client selftest --task-slug t3drift \
+    --tier T3 --spec "$SPEC" --repo "$REPO3" 2>"$WORK/t3drift.err")" || fail "drifted spawn refused (must only warn)"
+grep -q "T3 VERSION DRIFT" "$WORK/t3drift.err" && grep -q "t3@9.9.9-selftest" "$WORK/t3drift.err" \
+    && grep -q "t3@$PIN" "$WORK/t3drift.err" && grep -q "bin/t3-bump.sh" "$WORK/t3drift.err" \
+    || fail "drift warning missing or incomplete: $(cat "$WORK/t3drift.err")"
+grep -qx 'session: running' <<<"$SPAWN3" || fail "session line: $SPAWN3"
+ok "version drift -> loud warning naming both versions + bin/t3-bump.sh, launch continues"
+
+echo 1 > "$STUB/probe.rc"; : > "$STUB/probe.json"
+t3run env FLEET_BACKEND=t3code "$SB3/bin/launch-worker.sh" --client selftest --task-slug t3unknown --tier T3 \
+    --spec "$SPEC" --repo "$REPO3" >/dev/null 2>"$WORK/t3unknown.err" || fail "spawn with unknown server version refused"
+grep -q "T3 VERSION UNKNOWN" "$WORK/t3unknown.err" || fail "no unknown-version warning: $(cat "$WORK/t3unknown.err")"
+rm -f "$STUB/probe.rc"
+ok "unreadable server version -> warning, launch continues"
+
+stub probe "{\"ok\":true,\"serverVersion\":\"$PIN\"}"
+stub start-turn '{"threadId":"thread-stub-3","worktreePath":"/stub/wt3","status":"failed","lastError":"provider exploded"}'
+rc=0; SPAWN3="$(t3run env FLEET_BACKEND=t3code "$SB3/bin/launch-worker.sh" --client selftest --task-slug t3fail \
+    --tier T3 --spec "$SPEC" --repo "$REPO3" 2>"$WORK/t3fail.err")" || rc=$?
+[[ $rc -eq 1 ]] || fail "failed-run spawn -> exit $rc, expected 1"
+grep -qx 'handle: t3code:thread-stub-3' <<<"$SPAWN3" || fail "degraded spawn did not record its handle: $SPAWN3"
+grep -q 'PROVIDER-layer — provider exploded' "$WORK/t3fail.err" || fail "no provider-layer triage: $(cat "$WORK/t3fail.err")"
+ok "spawn whose first run failed -> exit 1, handle still recorded, PROVIDER-layer triage"
+
+H3=t3code:thread-stub-1
+expect_t3state() {   # expect_t3state WANT DESCRIPTION THREAD-STATE-JSON
+    local got
+    stub thread-state "$3"
+    got="$(t3run "$SB3/bin/fleet-ctl.sh" state "$H3")" || fail "t3code state exited non-zero ($2)"
+    [[ "$got" == "$1" ]] || fail "t3code state '$got', expected '$1' ($2)"
+    ok "t3code state -> $1 ($2)"
+}
+expect_t3state working "running run" '{"found":true,"archived":false,"deleted":false,"status":"running","pendingRuntimeRequest":null}'
+expect_t3state working "waiting = post-turn capture, not a user wait" '{"found":true,"archived":false,"deleted":false,"status":"waiting","pendingRuntimeRequest":null}'
+expect_t3state blocked "approval request" '{"found":true,"archived":false,"deleted":false,"status":"running","pendingRuntimeRequest":{"kind":"command","blocking":true}}'
+expect_t3state blocked "user-input request, blocking absent (older server)" '{"found":true,"archived":false,"deleted":false,"status":"running","pendingRuntimeRequest":{"kind":"user_input"}}'
+expect_t3state working "non-blocking async question" '{"found":true,"archived":false,"deleted":false,"status":"running","pendingRuntimeRequest":{"kind":"user_input","blocking":false}}'
+expect_t3state done "completed run" '{"found":true,"archived":false,"deleted":false,"status":"completed","pendingRuntimeRequest":null}'
+expect_t3state dead "failed run" '{"found":true,"archived":false,"deleted":false,"status":"failed","pendingRuntimeRequest":null,"autoResumePending":false}'
+expect_t3state working "failed run, usage-limit auto-resume pending" '{"found":true,"archived":false,"deleted":false,"status":"failed","pendingRuntimeRequest":null,"autoResumePending":true}'
+expect_t3state dead "archived thread" '{"found":true,"archived":true,"deleted":false,"status":"completed","pendingRuntimeRequest":null}'
+expect_t3state dead "thread missing" '{"threadId":"thread-stub-1","found":false}'
+echo 1 > "$STUB/thread-state.rc"
+rc=0; t3run "$SB3/bin/fleet-ctl.sh" state "$H3" >/dev/null 2>&1 || rc=$?
+[[ $rc -eq 1 ]] || fail "t3code state with the backend call failing -> exit $rc, expected 1 (never a guessed state)"
+rm -f "$STUB/thread-state.rc"
+ok "t3code state when the backend call fails -> exit 1, no state word"
+
+: > "$STUB/calls"
+t3run "$SB3/bin/fleet-ctl.sh" prompt "$H3" "selftest t3 follow-up" || fail "t3code prompt failed"
+grep -q '^send-turn --thread-id thread-stub-1 --text-file ' "$STUB/calls" || fail "prompt did not call send-turn: $(cat "$STUB/calls")"
+grep -q '^text: selftest t3 follow-up$' "$STUB/calls" || fail "prompt text not delivered: $(cat "$STUB/calls")"
+echo 1 > "$STUB/send-turn.rc"
+rc=0; t3run "$SB3/bin/fleet-ctl.sh" prompt "$H3" "x" 2>/dev/null || rc=$?
+[[ $rc -eq 1 ]] || fail "t3code prompt failure -> exit $rc, expected 1"
+rm -f "$STUB/send-turn.rc"
+t3run "$SB3/bin/fleet-ctl.sh" kill "$H3" || fail "t3code kill failed"
+grep -q '^stop-thread --thread-id thread-stub-1 --archive$' "$STUB/calls" || fail "kill did not stop+archive: $(cat "$STUB/calls")"
+ok "prompt -> send-turn with the text (failure -> exit 1); kill -> stop-thread --archive"
+stub thread-output '{"threadId":"thread-stub-1","found":true,"title":"selftest/t3stub","runs":[{"ordinal":1,"status":"running"}],"items":[{"type":"user_message","status":"completed","text":"SPEC-MARKER-7f3a"},{"type":"reasoning","text":"HIDDEN-REASONING"},{"type":"assistant_message","status":"completed","text":"ASSISTANT-MARKER"},{"type":"command_execution","status":"completed","title":"Run tests","command":"npm test"},{"type":"user_message","status":"pending","text":"QUEUED-MARKER"}]}'
+OUT3="$(t3run "$SB3/bin/fleet-ctl.sh" output "$H3")" || fail "t3code output failed"
+grep -q 'SPEC-MARKER-7f3a' <<<"$OUT3" && grep -q 'ASSISTANT-MARKER' <<<"$OUT3" && grep -q 'npm test' <<<"$OUT3" \
+    && grep -q '^\[user (pending)\]$' <<<"$OUT3" || fail "output rendering: $OUT3"
+if grep -q 'HIDDEN-REASONING' <<<"$OUT3"; then fail "output includes reasoning bodies"; fi
+stub thread-output '{"threadId":"thread-stub-1","found":false}'
+rc=0; t3run "$SB3/bin/fleet-ctl.sh" output "$H3" >/dev/null 2>&1 || rc=$?
+[[ $rc -eq 1 ]] || fail "output of a missing thread -> exit $rc, expected 1"
+ok "output renders user/assistant/tool items and pending turns, hides reasoning; missing thread -> exit 1"
+expect_rc 2 "t3code handle with a malformed id" t3run "$SB3/bin/fleet-ctl.sh" state 't3code:bad id;rm'
+expect_rc 4 "t3code driver state invoked directly" env -u FLEET_DRIVER_CALLER "$SB3/drivers/t3code.sh" state "$H3"
 
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock backend) verified" >&2
