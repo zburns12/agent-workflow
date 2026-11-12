@@ -6,6 +6,12 @@
 
 set -euo pipefail
 
+KIT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../drivers/_contract.sh
+source "$KIT_ROOT/drivers/_contract.sh"
+# Inherited GIT_DIR / GIT_WORK_TREE must not redirect the worktree add below.
+isolate_git
+
 REPO_ROOT="${1:?usage: dispatch.sh <repo_root> <client-slug> <task-slug>}"
 CLIENT="${2:?missing client-slug}"
 SLUG="${3:?missing task-slug}"

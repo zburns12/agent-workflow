@@ -120,12 +120,17 @@ scripts so they cannot drift.
      `~/code/agent-workflow/bin/fleet-ctl.sh state <handle>` (also
      `output`, `prompt`, `kill`). It answers `working | blocked | done |
      dead`; `done` is only ever the backend's positive report, and is
-     still a claim you verify against the filesystem. Exit 3 means the
-     backend does not support that operation yet — read it by hand
-     instead: cmux `state` is unsupported, so `cmux read-screen` the pane
-     and read what is actually on it; t3code `state` is unsupported until
-     LYS-698, so open the thread. A pending permission prompt is not a
-     silent failure and it is not done.
+     still a claim you verify against the filesystem. t3code supports all
+     four: `blocked` = a pending approval / user-input request on the
+     thread; `done` = the latest run completed; `dead` = thread missing,
+     archived, or its run failed; anything else (including an interrupted
+     run) is `working` — the mapping table is in `drivers/t3code.sh`.
+     t3code `output` prints the thread's transcript; `kill` stops the run
+     and archives the thread (worktree kept). Exit 3 means the backend
+     does not support that operation yet — read it by hand instead: cmux
+     `state` is unsupported, so `cmux read-screen` the pane and read what
+     is actually on it. A pending permission prompt is not a silent
+     failure and it is not done.
    The worker's instructions (retry-once on gate failure, hard stop, write
    SUMMARY.md) are already inside the spec — do not repeat them in chat.
 
