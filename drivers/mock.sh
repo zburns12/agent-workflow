@@ -80,7 +80,11 @@ prompt)
     if [[ "$(cat "$WDIR/state" 2>/dev/null || true)" == "dead" ]]; then
         echo "error: mock worker is dead: $1" >&2; exit 1
     fi
-    printf '[prompt] %s\n' "$2" >> "$WDIR/transcript"
+    if [[ "$2" == "-" ]]; then
+        { printf '[prompt] '; cat; printf '\n'; } >> "$WDIR/transcript"   # stdin turn
+    else
+        printf '[prompt] %s\n' "$2" >> "$WDIR/transcript"
+    fi
     ;;
 state)
     WDIR="$(mock_worker_dir "${1:-}")"

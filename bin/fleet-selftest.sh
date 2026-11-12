@@ -33,7 +33,9 @@ PASSES=0
 fail() { echo "SELFTEST FAIL: $*" >&2; exit 1; }
 ok()   { PASSES=$((PASSES + 1)); echo "   ok: $*" >&2; }
 
+FAKE_PID=""
 cleanup() {
+    [[ -n "$FAKE_PID" ]] && kill "$FAKE_PID" 2>/dev/null
     if [[ "$KEEP" != "--keep" ]]; then rm -rf "$WORK"; else echo "kept: $WORK" >&2; fi
 }
 trap cleanup EXIT
@@ -480,5 +482,170 @@ tail -1 "$BIGOUT" | grep -qx 'BIG-END-MARKER' || fail "big transcript truncated"
 ok "output renders a ${BIG_BYTES}-byte transcript (control: the same JSON as argv fails with ARG_MAX)"
 expect_rc 2 "t3code handle with a malformed id" t3run "$SB3/bin/fleet-ctl.sh" state 't3code:bad id;rm'
 expect_rc 4 "t3code driver state invoked directly" env -u FLEET_DRIVER_CALLER "$SB3/drivers/t3code.sh" state "$H3"
+
+echo "== 11. prompt '-' streams stdin through fleet-ctl (no ARG_MAX)" >&2
+BIGP="$WORK/big-prompt.txt"
+python3 -c 'import sys; sys.stdout.write("p" * 1_600_000 + "\nBIG-PROMPT-END-MARKER")' > "$BIGP"
+SPAWN_BIG="$(FLEET_BACKEND=mock "$SB_LW" --client selftest --task-slug bigprompt --tier T3 --spec "$SPEC" --repo "$REPO")" \
+    || fail "mock spawn for the big-prompt check failed"
+HB="$(sed -n 's/^handle: //p' <<<"$SPAWN_BIG")"
+"$SB_CTL" prompt "$HB" - < "$BIGP" || fail "fleet-ctl prompt $HB - with a $(wc -c < "$BIGP" | tr -d ' ')-byte stdin failed"
+"$SB_CTL" output "$HB" | grep -q 'BIG-PROMPT-END-MARKER' || fail "big stdin prompt did not reach the transcript"
+"$SB_CTL" prompt "$HB" "literal turn still works" || fail "literal prompt argument broke"
+"$SB_CTL" output "$HB" | grep -q '^\[prompt\] literal turn still works$' || fail "literal prompt not in transcript"
+ok "fleet-ctl prompt mock:<id> - carries a 1.6 MB stdin prompt to the transcript; literal text still works"
+: > "$STUB/calls"
+t3run "$SB3/bin/fleet-ctl.sh" prompt "$H3" - < "$BIGP" || fail "t3code prompt from a big stdin failed"
+grep -q 'BIG-PROMPT-END-MARKER' "$STUB/calls" || fail "t3code prompt did not pass stdin into its text file"
+ok "t3code prompt '-' reads stdin straight into its temp file (1.6 MB)"
+[[ ! -e "$WORK/TRIPPED" ]] || fail "a real driver (t3code/cmux) tripwire fired"
+
+echo "== 12. t3code kill: real ws-client stop-thread against a fake T3 server" >&2
+# The fake server (node built-ins only) speaks just enough of the 0.1.8 wire
+# protocol — ticket, /ws upgrade with orchestrationProtocol=2, effect/rpc JSON
+# frames — and plays a scripted thread: `before`, then `afterStop` once it
+# receives thread.stop / run.interrupt, `afterForce` after forceStopThread;
+# archive moves the thread to the archived snapshot. It logs every command.
+# Loopback, ephemeral port: never the live server.
+SB4="$WORK/kit-t3fake"
+mkdir -p "$SB4/bin" "$SB4/drivers" "$SB4/t3"
+cp "$KIT_ROOT/bin/fleet-ctl.sh" "$SB4/bin/"
+cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/t3code.sh" "$SB4/drivers/"
+cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/ws-client.mjs" "$SB4/t3/"
+chmod +x "$SB4"/bin/*.sh "$SB4"/drivers/*.sh
+FAKE="$WORK/t3fake.mjs"
+cat > "$FAKE" <<'FAKEJS'
+import http from "node:http";
+import crypto from "node:crypto";
+import fs from "node:fs";
+const [scenarioFile, logFile, portFile] = process.argv.slice(2);
+let sc, thread, archived, seq = 0;
+const load = () => { sc = JSON.parse(fs.readFileSync(scenarioFile, "utf8")); thread = sc.before; archived = false; };
+load();
+process.on("SIGHUP", load);
+const log = (line) => fs.appendFileSync(logFile, line + "\n");
+const srv = http.createServer((req, res) => {
+  if (req.method === "POST" && req.url.startsWith("/api/auth/websocket-ticket")) {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ ticket: "fake-ticket", expiresAt: new Date(Date.now() + 60000).toISOString() }));
+    return;
+  }
+  res.statusCode = 404; res.end();
+});
+srv.on("upgrade", (req, sock) => {
+  const u = new URL(req.url, "http://x");
+  if (u.pathname !== "/ws" || u.searchParams.get("orchestrationProtocol") !== "2") {
+    sock.end("HTTP/1.1 426 Upgrade Required\r\n\r\n"); return;
+  }
+  const accept = crypto.createHash("sha1")
+    .update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+  sock.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+    + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  const send = (obj) => {
+    const p = Buffer.from(JSON.stringify(obj));
+    let h;
+    if (p.length < 126) h = Buffer.from([0x81, p.length]);
+    else if (p.length < 65536) { h = Buffer.alloc(4); h[0] = 0x81; h[1] = 126; h.writeUInt16BE(p.length, 2); }
+    else { h = Buffer.alloc(10); h[0] = 0x81; h[1] = 127; h.writeBigUInt64BE(BigInt(p.length), 2); }
+    sock.write(Buffer.concat([h, p]));
+  };
+  let buf = Buffer.alloc(0);
+  sock.on("data", (d) => {
+    buf = Buffer.concat([buf, d]);
+    for (;;) {
+      if (buf.length < 2) return;
+      const op = buf[0] & 0x0f;
+      let len = buf[1] & 0x7f, off = 2;
+      if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+      else if (len === 127) { if (buf.length < 10) return; len = Number(buf.readBigUInt64BE(2)); off = 10; }
+      const masked = (buf[1] & 0x80) !== 0, maskOff = off;
+      if (masked) off += 4;
+      if (buf.length < off + len) return;
+      let p = buf.subarray(off, off + len);
+      if (masked) { const m = buf.subarray(maskOff, maskOff + 4); p = Buffer.from(p.map((b, i) => b ^ m[i % 4])); }
+      buf = buf.subarray(off + len);
+      if (op === 8) { sock.end(); return; }
+      if (op === 1) handle(JSON.parse(p.toString()), send);
+    }
+  });
+  sock.on("error", () => {});
+});
+function handle(msg, send) {
+  if (msg._tag !== "Request") return;
+  const ok = (value) => send({ _tag: "Exit", requestId: msg.id, exit: { _tag: "Success", value } });
+  switch (msg.tag) {
+    case "server.getConfig":
+      return ok({ environment: { serverVersion: "0.1.8", capabilities: sc.caps } });
+    case "orchestration.subscribeShell":
+      return send({ _tag: "Chunk", requestId: msg.id, values: [{ kind: "snapshot", snapshot: {
+        schemaVersion: 2, snapshotSequence: seq, projects: [], archivedThreads: [],
+        threads: archived ? [] : [thread] } }] });
+    case "orchestration.getArchivedShellSnapshot":
+      return ok({ snapshotSequence: seq, projects: [],
+        threads: archived ? [{ ...thread, archivedAt: "2026-11-12T00:00:00.000Z" }] : [] });
+    case "orchestration.forceStopThread":
+      log("forceStopThread"); thread = { ...thread, ...(sc.afterForce ?? {}) };
+      return ok({ outcome: "released", sharedWithThreadIds: [] });
+    case "orchestration.dispatchCommand": {
+      const t = msg.payload.type;
+      log(t);
+      if (t === "thread.stop" || t === "run.interrupt") thread = { ...thread, ...(sc.afterStop ?? {}) };
+      if (t === "thread.archive") archived = true;
+      return ok({ sequence: ++seq });
+    }
+    default:
+      return send({ _tag: "Exit", requestId: msg.id, exit: { _tag: "Failure", cause: [{ _tag: "Fail", error: { message: `fake: unsupported ${msg.tag}` } }] } });
+  }
+}
+srv.listen(0, "127.0.0.1", () => fs.writeFileSync(portFile, String(srv.address().port)));
+FAKEJS
+FAKE_LOG="$WORK/fake.log"; FAKE_PORT_FILE="$WORK/fake.port"; SCEN="$WORK/scenario.json"
+# fake_thread JSON-FIELDS — a 0.1.8 shell row for thread-fake-1 with overrides.
+fake_thread() {
+    printf '{"id":"thread-fake-1","title":"fake","status":"completed","activeRunId":null,"activityRunStatus":null,"pendingRuntimeRequest":null,"pendingBackgroundTasks":[],"archivedAt":null,"deletedAt":null%s}' "${1:+,$1}"
+}
+start_fake() {   # start_fake SCENARIO-JSON
+    printf '%s\n' "$1" > "$SCEN"; : > "$FAKE_LOG"; rm -f "$FAKE_PORT_FILE"
+    [[ -n "$FAKE_PID" ]] && { kill "$FAKE_PID" 2>/dev/null; wait "$FAKE_PID" 2>/dev/null || true; }
+    node "$FAKE" "$SCEN" "$FAKE_LOG" "$FAKE_PORT_FILE" & FAKE_PID=$!
+    for _ in $(seq 1 50); do [[ -s "$FAKE_PORT_FILE" ]] && break; sleep 0.1; done
+    [[ -s "$FAKE_PORT_FILE" ]] || fail "fake T3 server did not start"
+    FAKE_URL="http://127.0.0.1:$(cat "$FAKE_PORT_FILE")"
+}
+fake_kill() { env T3_WS_URL="$FAKE_URL" T3CODE_HOME="$WORK/t3home-empty" "$SB4/bin/fleet-ctl.sh" kill t3code:thread-fake-1; }
+fake_state() { env T3_WS_URL="$FAKE_URL" T3CODE_HOME="$WORK/t3home-empty" "$SB4/bin/fleet-ctl.sh" state t3code:thread-fake-1; }
+CAPS='{"threadStop":true,"threadForceStop":true}'
+SUBAGENT='"pendingBackgroundTasks":[{"taskId":"review","kind":"subagent"}]'
+
+start_fake "{\"caps\":$CAPS,\"before\":$(fake_thread "$SUBAGENT"),\"afterStop\":{\"pendingBackgroundTasks\":[]}}"
+[[ "$(fake_state)" == "working" ]] || fail "fake: completed + running subagent did not read working before kill"
+fake_kill || fail "kill of a completed thread with a running subagent failed"
+[[ "$(tr '\n' ' ' < "$FAKE_LOG")" == "thread.stop thread.archive " ]] \
+    || fail "kill with a running subagent sent [$(tr '\n' ' ' < "$FAKE_LOG")], expected thread.stop then thread.archive"
+[[ "$(fake_state)" == "dead" ]] || fail "state after kill is not dead"
+ok "completed + running subagent: kill sends thread.stop BEFORE thread.archive (no force needed), then dead"
+: > "$FAKE_LOG"
+fake_kill || fail "second kill (archived thread) failed"
+if grep -q 'thread.archive' "$FAKE_LOG"; then fail "second kill archived again"; fi
+ok "second kill -> exit 0, no second archive"
+
+start_fake "{\"caps\":$CAPS,\"before\":$(fake_thread "")}"
+fake_kill || fail "kill of a plain completed thread failed"
+[[ "$(tr '\n' ' ' < "$FAKE_LOG")" == "thread.stop thread.archive " ]] \
+    || fail "plain completed kill sent [$(tr '\n' ' ' < "$FAKE_LOG")]"
+ok "plain completed thread: kill exits 0 (thread.stop is always sent, then archive)"
+
+start_fake "{\"caps\":$CAPS,\"before\":$(fake_thread "$SUBAGENT"),\"afterStop\":{},\"afterForce\":{\"pendingBackgroundTasks\":[]}}"
+fake_kill || fail "kill with background work that ignores stop failed"
+[[ "$(tr '\n' ' ' < "$FAKE_LOG")" == "thread.stop forceStopThread thread.archive " ]] \
+    || fail "ignored stop sent [$(tr '\n' ' ' < "$FAKE_LOG")], expected stop, forceStopThread, archive"
+ok "background work still live after the 10 s grace -> forceStopThread, then archive"
+
+start_fake "{\"caps\":{},\"before\":$(fake_thread "\"status\":\"running\",\"activeRunId\":\"run-1\""),\"afterStop\":{\"status\":\"interrupted\",\"activeRunId\":null}}"
+fake_kill || fail "kill on a server without threadStop failed"
+[[ "$(tr '\n' ' ' < "$FAKE_LOG")" == "run.interrupt thread.archive " ]] \
+    || fail "no-threadStop kill sent [$(tr '\n' ' ' < "$FAKE_LOG")]"
+ok "server without threadStop: run.interrupt on the active run, then archive"
+kill "$FAKE_PID" 2>/dev/null; wait "$FAKE_PID" 2>/dev/null || true; FAKE_PID=""
 
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock backend) verified" >&2

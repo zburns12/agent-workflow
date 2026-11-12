@@ -34,6 +34,10 @@
 #       stdout before exiting non-zero, so the orchestrator can record it.
 #   prompt <handle> <text>
 #       Deliver one more user turn to the worker. stdout: nothing required.
+#       TEXT `-` means "read the turn from stdin": bin/fleet-ctl.sh passes `-`
+#       through with stdin still attached (never the text itself as an
+#       argument — a large prompt would hit ARG_MAX), and the driver reads
+#       stdin. A literal one-character turn "-" cannot be sent this way.
 #   state  <handle>                       -> working | blocked | done | dead
 #       Exactly one of the four words on stdout, exit 0:
 #         working — the default. Anything uncertain or unrecognised maps here.

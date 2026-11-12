@@ -55,9 +55,9 @@ export FLEET_DRIVER_CALLER=fleet-ctl
 
 case "$OP" in
 prompt)
-    TEXT="$3"
-    [[ "$TEXT" == "-" ]] && TEXT="$(cat)"
-    exec "$DRIVER" prompt "$HANDLE" "$TEXT"
+    # `-` goes through as `-` with stdin attached; the driver reads it (a
+    # large prompt as one argv would hit ARG_MAX). Contract: drivers/_contract.sh.
+    exec "$DRIVER" prompt "$HANDLE" "$3"
     ;;
 state)
     # Enforce the four-word vocabulary: anything else is `working`.
