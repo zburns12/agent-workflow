@@ -21,6 +21,21 @@ KIT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=_contract.sh
 source "$KIT_ROOT/drivers/_contract.sh"
 
+# isolate_git — clear every repository-selection variable git honours, so
+# `git -C <dir>` really means <dir>. Inherited GIT_DIR / GIT_WORK_TREE (a git
+# hook, `git rebase --exec`, a user shell) would otherwise point init / add /
+# commit / worktree add at the LIVE repository; -C does not override them.
+isolate_git() {
+    local vars
+    vars="$(git rev-parse --local-env-vars 2>/dev/null || true)"
+    # shellcheck disable=SC2086
+    [[ -n "$vars" ]] && unset $vars
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+        GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE \
+        GIT_PREFIX GIT_CONFIG_PARAMETERS
+}
+isolate_git
+
 MOCK_DIR="${FLEET_MOCK_DIR:-${TMPDIR:-/tmp}/fleet-mock}"
 MOCK_DIR="${MOCK_DIR%/}"
 

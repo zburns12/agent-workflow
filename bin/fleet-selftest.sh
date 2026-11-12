@@ -39,6 +39,20 @@ trap cleanup EXIT
 # the caller's environment choose a backend.
 export T3CODE_THREADS_TOKEN=selftest-dummy-not-a-token
 unset FLEET_BACKEND FLEET_CONTROL_PLANE FLEET_DRIVER_CALLER
+# isolate_git — clear every repository-selection variable git honours, so
+# `git -C <dir>` really means <dir>. Inherited GIT_DIR / GIT_WORK_TREE (a git
+# hook, `git rebase --exec`, a user shell) would otherwise point init / add /
+# commit / worktree add at the LIVE repository; -C does not override them.
+isolate_git() {
+    local vars
+    vars="$(git rev-parse --local-env-vars 2>/dev/null || true)"
+    # shellcheck disable=SC2086
+    [[ -n "$vars" ]] && unset $vars
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+        GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE \
+        GIT_PREFIX GIT_CONFIG_PARAMETERS
+}
+isolate_git
 export FLEET_MOCK_DIR="$WORK/mock-state"
 
 echo "== 1. launch-worker.sh has no backend-specific call" >&2
@@ -72,11 +86,15 @@ SB_CTL="$SB/bin/fleet-ctl.sh"
 ok "sandbox at $SB"
 
 echo "== 3. scratch repo" >&2
+# make_scratch_repo DIR — a one-commit repo on main.
+make_scratch_repo() {
+    mkdir -p "$1"
+    git -C "$1" init -q -b main
+    echo "# scratch" > "$1/README.md"
+    git -C "$1" add . && git -C "$1" -c user.email=selftest@local -c user.name=selftest commit -qm init
+}
 REPO="$WORK/scratch-repo"
-mkdir -p "$REPO"
-git -C "$REPO" init -q -b main
-echo "# scratch" > "$REPO/README.md"
-git -C "$REPO" add . && git -C "$REPO" -c user.email=selftest@local -c user.name=selftest commit -qm init
+make_scratch_repo "$REPO"
 SPEC="$WORK/spec.md"
 printf '# selftest spec\nSPEC-MARKER-7f3a\n' > "$SPEC"
 LAUNCH_ARGS=(--client selftest --task-slug seam --tier T3 --spec "$SPEC" --repo "$REPO")
@@ -153,6 +171,46 @@ if FLEET_BACKEND=mock "$SB_LW" "${LAUNCH_ARGS[@]}" >/dev/null 2>"$WORK/respawn.e
 fi
 grep -q 'branch already exists' "$WORK/respawn.err" || fail "second spawn refused for the wrong reason: $(cat "$WORK/respawn.err")"
 ok "spawn refuses an existing branch"
+
+echo "== 6b. inherited GIT_DIR / GIT_WORK_TREE cannot reach another repo" >&2
+# Decoys are throwaway repos in this temp dir — never a real repository.
+# decoy_fingerprint DIR — HEAD, every ref, and the index bytes.
+decoy_fingerprint() {
+    git -C "$1" for-each-ref --format='%(refname) %(objectname)'
+    git -C "$1" rev-parse HEAD
+    shasum "$1/.git/index"
+}
+DECOY="$WORK/decoy-repo"
+make_scratch_repo "$DECOY"
+echo "untracked decoy file" > "$DECOY/decoy-untracked.txt"
+DECOY_BEFORE="$(decoy_fingerprint "$DECOY")"
+
+# Control: without isolation the exposure is real (proves the check bites).
+CONTROL="$WORK/decoy-control"
+make_scratch_repo "$CONTROL"
+echo "untracked control file" > "$CONTROL/control-untracked.txt"
+CONTROL_BEFORE="$(decoy_fingerprint "$CONTROL")"
+( export GIT_DIR="$CONTROL/.git" GIT_WORK_TREE="$CONTROL"
+  make_scratch_repo "$WORK/nested-unisolated" ) >/dev/null 2>&1 || true
+[[ "$(decoy_fingerprint "$CONTROL")" != "$CONTROL_BEFORE" ]] \
+    || fail "control: unisolated scratch setup did not touch the GIT_DIR repo — this check proves nothing"
+ok "control: without isolate_git, scratch setup commits into the inherited GIT_DIR repo"
+
+# Scratch setup, as the top of this script runs it: inherited vars, then isolate_git.
+( export GIT_DIR="$DECOY/.git" GIT_WORK_TREE="$DECOY" GIT_INDEX_FILE="$DECOY/.git/index"
+  isolate_git
+  make_scratch_repo "$WORK/nested-isolated" ) >/dev/null 2>&1 || fail "isolated scratch setup failed"
+[[ "$(decoy_fingerprint "$DECOY")" == "$DECOY_BEFORE" ]] || fail "isolated scratch setup changed the decoy repo"
+[[ "$(git -C "$WORK/nested-isolated" log --format=%s)" == "init" ]] || fail "isolated scratch setup did not build its own repo"
+ok "scratch setup with inherited GIT_DIR/GIT_WORK_TREE left the decoy's HEAD, refs and index unchanged"
+
+# mock spawn (git worktree add) with the vars inherited through launch-worker.sh.
+GIT_DIR="$DECOY/.git" GIT_WORK_TREE="$DECOY" FLEET_BACKEND=mock \
+    "$SB_LW" --client selftest --task-slug gitenv --tier T3 --spec "$SPEC" --repo "$REPO" >/dev/null \
+    || fail "mock spawn with inherited GIT_DIR failed"
+[[ "$(decoy_fingerprint "$DECOY")" == "$DECOY_BEFORE" ]] || fail "mock spawn changed the decoy repo"
+git -C "$REPO" show-ref --verify --quiet refs/heads/agent/selftest-gitenv || fail "mock spawn did not branch in the target repo"
+ok "mock spawn with inherited GIT_DIR/GIT_WORK_TREE branched the target repo, not the decoy"
 
 echo "== 7. prompt / state / output / kill via fleet-ctl.sh" >&2
 MOCK_STATE="$FLEET_MOCK_DIR/${HANDLE#mock:}/state"
