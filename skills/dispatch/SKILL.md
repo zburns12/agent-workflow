@@ -50,13 +50,19 @@ scripts so they cannot drift.
        --tier <T2|T3|X> --spec ~/code/agent-workflow/orchestrator/specs/{client}--{slug}.md
    ```
 
-   The script picks the control plane from the app you are running in:
-   cmux environment (`CMUX_WORKSPACE_ID`) → cmux; T3 Code environment →
-   t3; an explicit `FLEET_CONTROL_PLANE=t3|cmux` always wins. Add `--plan`
-   to print the resolved plane / repo / tier / model without launching.
-   Both planes give the same result: an isolated worktree on
-   `agent/{client}-{slug}`, cut from origin's default branch, running the
-   tier's pinned model. Record whichever path ran on the Linear issue.
+   The script resolves repo / tier / model / branch, then launches through
+   a backend driver (`drivers/{backend}.sh`; contract in
+   `drivers/_contract.sh`). Backend selection, in order: explicit
+   `FLEET_BACKEND=t3code|cmux` (or `mock`, self-test only); else the legacy
+   `FLEET_CONTROL_PLANE=t3|cmux`; else the app you are running in — cmux
+   environment (`CMUX_WORKSPACE_ID`) → cmux, T3 Code environment →
+   t3code; else t3code. Add `--plan` to print the resolved plane / backend
+   / repo / tier / model without launching. Both real planes give the same
+   result: an isolated worktree on `agent/{client}-{slug}`, cut from
+   origin's default branch, running the tier's pinned model. Record
+   whichever path ran on the Linear issue, plus the `handle:` line the
+   script prints — every later operation on the worker takes that handle.
+   Never invoke a driver directly; it refuses (exit 4) by design.
 
    **t3 path** — the script creates the T3 thread (titled
    `{client}/{slug}`) with the spec as the opening turn; T3 cuts the
@@ -109,15 +115,23 @@ scripts so they cannot drift.
      legitimately needed command, propose adding it to that repo's
      allowlist at review time.
    - A stalled thread and a finished thread can both look idle. Never
-     infer completion from idleness — open the thread (or
-     `t3/ws-client.mjs snapshot`) / `cmux read-screen` the pane and read
-     what is actually there. A pending permission prompt is not a silent
-     failure and it is not done.
+     infer completion from idleness. Read worker state through the one
+     sanctioned entry point, with the handle from launch:
+     `~/code/agent-workflow/bin/fleet-ctl.sh state <handle>` (also
+     `output`, `prompt`, `kill`). It answers `working | blocked | done |
+     dead`; `done` is only ever the backend's positive report, and is
+     still a claim you verify against the filesystem. Exit 3 means the
+     backend does not support that operation yet — read it by hand
+     instead: cmux `state` is unsupported, so `cmux read-screen` the pane
+     and read what is actually on it; t3code `state` is unsupported until
+     LYS-698, so open the thread. A pending permission prompt is not a
+     silent failure and it is not done.
    The worker's instructions (retry-once on gate failure, hard stop, write
    SUMMARY.md) are already inside the spec — do not repeat them in chat.
 
 4. **Record** — comment on the Linear issue: dispatched, tier/model,
-   control plane, thread ID or workspace name, branch, worktree path. Move
+   control plane, handle, thread ID or workspace name, branch, worktree
+   path (the one the script printed — never computed). Move
    issue to In Progress. Update your own in-flight list.
 
 ## Verify procedure (when a worker finishes)

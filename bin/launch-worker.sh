@@ -1,24 +1,37 @@
 #!/usr/bin/env bash
 #
-# launch-worker.sh v2 — the only permitted worker launch path (§2 of
+# launch-worker.sh v3 — the only permitted worker launch path (§2 of
 # patches/t3-control-plane-migration.md).
 #
-# Control plane: both cmux and T3 Code are first-class and give the same
-# result (isolated worktree on agent/{client}-{slug}, pinned model per tier).
-# Selection, in order:
-#   1. explicit FLEET_CONTROL_PLANE=t3|cmux
-#   2. the app the orchestrator is running in — cmux env (CMUX_WORKSPACE_ID /
+# This script resolves client / repo / tier / model / branch, then hands the
+# launch to a backend driver through the fleet driver contract
+# (drivers/_contract.sh — the authoritative definition). It contains no
+# backend-specific call; each control plane is one file in drivers/.
+#
+# Backend selection, in order:
+#   1. explicit FLEET_BACKEND=t3code|cmux|mock
+#   2. legacy FLEET_CONTROL_PLANE=t3|cmux (t3 -> t3code, cmux -> cmux)
+#   3. the app the orchestrator is running in — cmux env (CMUX_WORKSPACE_ID /
 #      CMUX_SURFACE_ID) -> cmux; T3 Code env (__CFBundleIdentifier
-#      com.t3tools.t3code) -> t3
-#   3. default t3
-#   cmux — creates the worktree via dispatch.sh and hands back to the dispatch
-#          skill for workspace + pane launch (prints the model pin to use).
-#   t3   — creates a T3 thread via the direct WS client (t3/ws-client.mjs),
-#          with T3-owned worktree isolation (bootstrap.prepareWorktree) and a
-#          hard model pin per tier. Emits thread ID + worktree path on stdout
-#          for the orchestrator's ledger.
-# --plan prints the resolved plane / repo / tier / model and exits 0 without
-# touching anything.
+#      com.t3tools.t3code) -> t3code
+#   4. default t3code
+# Unknown backend or missing driver file -> exit 2.
+#   t3code — T3 thread with T3-owned worktree isolation and a hard model pin
+#            per tier (drivers/t3code.sh).
+#   cmux   — worktree cut, then hands back to the dispatch skill for
+#            workspace + pane launch (drivers/cmux.sh).
+#   mock   — no backend; proves the seam (drivers/mock.sh, bin/fleet-selftest.sh).
+# Both real planes give the same result: isolated worktree on
+# agent/{client}-{slug}, pinned model per tier.
+#
+# stdout (for the orchestrator's ledger): `control-plane:` and `backend:`
+# from this script, then the driver's spawn lines — always `handle:` and
+# `worktree:` (the path the backend REPORTED, never a computed one), plus
+# `thread:`, `branch:`, `base:`, `model:`, `session:`, `next:` as the backend
+# provides them. Later operations on the worker go through bin/fleet-ctl.sh
+# with the handle.
+# --plan prints the resolved plane / backend / repo / tier / model and exits
+# 0 without touching anything.
 #
 # Usage:
 #   launch-worker.sh \
@@ -31,10 +44,11 @@
 #
 # T0/T1 (pi) stay OUTSIDE this script and outside T3 entirely (§6).
 #
-# Denial protocol (SP-7 v2): on any t3-path failure this script prints the
-# exact invocation, exit code, and a failure-layer triage (transport / server /
-# provider). The orchestrator records that output and STOPS — no alternate
-# launch paths, no direct provider CLI invocation, no spec edits.
+# Denial protocol (SP-7 v2): on any launch failure the driver prints the
+# exact invocation, exit code, and a failure-layer triage (transport / server
+# / provider) where its backend has one. The orchestrator records that output
+# and STOPS — no alternate launch paths, no direct provider CLI invocation,
+# no direct driver invocation, no spec edits.
 
 set -euo pipefail
 
@@ -42,15 +56,34 @@ KIT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=../t3/t3.env
 source "$KIT_ROOT/t3/t3.env"
 
-if [[ -n "${FLEET_CONTROL_PLANE:-}" ]]; then
-    PLANE_SOURCE="explicit FLEET_CONTROL_PLANE"
+# shellcheck source=../drivers/_contract.sh
+source "$KIT_ROOT/drivers/_contract.sh"
+
+if [[ -n "${FLEET_BACKEND:-}" ]]; then
+    BACKEND_SOURCE="explicit FLEET_BACKEND"
+elif [[ -n "${FLEET_CONTROL_PLANE:-}" ]]; then
+    case "$FLEET_CONTROL_PLANE" in
+        t3)   FLEET_BACKEND=t3code ;;
+        cmux) FLEET_BACKEND=cmux ;;
+        *)    echo "error: FLEET_CONTROL_PLANE must be 'cmux' or 't3' (got '$FLEET_CONTROL_PLANE'); prefer FLEET_BACKEND=t3code|cmux|mock" >&2; exit 2 ;;
+    esac
+    BACKEND_SOURCE="explicit FLEET_CONTROL_PLANE (legacy)"
 elif [[ -n "${CMUX_WORKSPACE_ID:-}${CMUX_SURFACE_ID:-}" ]]; then
-    FLEET_CONTROL_PLANE=cmux; PLANE_SOURCE="detected cmux environment"
+    FLEET_BACKEND=cmux; BACKEND_SOURCE="detected cmux environment"
 elif [[ "${__CFBundleIdentifier:-}" == "com.t3tools.t3code" ]]; then
-    FLEET_CONTROL_PLANE=t3; PLANE_SOURCE="detected T3 Code environment"
+    FLEET_BACKEND=t3code; BACKEND_SOURCE="detected T3 Code environment"
 else
-    FLEET_CONTROL_PLANE=t3; PLANE_SOURCE="default (no cmux or T3 environment detected)"
+    FLEET_BACKEND=t3code; BACKEND_SOURCE="default (no cmux or T3 environment detected)"
 fi
+fleet_is_backend "$FLEET_BACKEND" \
+    || { echo "error: FLEET_BACKEND must be one of: $FLEET_BACKENDS (got '$FLEET_BACKEND')" >&2; exit 2; }
+DRIVER="$KIT_ROOT/drivers/${FLEET_BACKEND}.sh"
+[[ -f "$DRIVER" ]] || { echo "error: no driver for backend '$FLEET_BACKEND': $DRIVER missing" >&2; exit 2; }
+# `control-plane:` keeps its pre-driver values (t3 / cmux) for ledger readers.
+case "$FLEET_BACKEND" in
+    t3code) CONTROL_PLANE=t3 ;;
+    *)      CONTROL_PLANE="$FLEET_BACKEND" ;;
+esac
 PLAN_ONLY=0
 
 CLIENT="" SLUG="" TIER="" SPEC="" REPO="" BASE=""
@@ -87,7 +120,8 @@ case "$TIER" in
 esac
 
 if [[ "$PLAN_ONLY" == 1 ]]; then
-    echo "control-plane: $FLEET_CONTROL_PLANE ($PLANE_SOURCE)"
+    echo "control-plane: $CONTROL_PLANE ($BACKEND_SOURCE)"
+    echo "backend: $FLEET_BACKEND"
     echo "repo: $REPO"
     echo "tier: $TIER -> ${INSTANCE}/${MODEL}"
     echo "branch: agent/${CLIENT}-${SLUG}"
@@ -98,103 +132,29 @@ fi
 
 BRANCH="agent/${CLIENT}-${SLUG}"
 
-case "$FLEET_CONTROL_PLANE" in
-cmux)
-    # v1 path, unchanged: worktree via dispatch.sh; workspace creation and the
-    # pane launch remain the dispatch skill's steps 3-4 (cmux CLI + provider
-    # CLI with --model pin and the repo's committed permission envelope).
-    WT_PATH="$("$KIT_ROOT/bin/dispatch.sh" "$REPO" "$CLIENT" "$SLUG")"
-    echo "control-plane: cmux ($PLANE_SOURCE)"
-    echo "worktree: $WT_PATH"
-    echo "branch: $BRANCH"
-    echo "model: $MODEL (pinned — pass it explicitly to the harness CLI)"
-    echo "next: per the dispatch skill — copy $SPEC to $WT_PATH/.agent/SPEC.md; cmux workspace ${CLIENT}/${SLUG} at $WT_PATH; launch the tier's harness there with --model $MODEL"
-    ;;
-t3)
-    # No token, no launch (§7.2).
-    if [[ -z "${T3CODE_THREADS_TOKEN:-}" ]]; then
-        echo "error: T3CODE_THREADS_TOKEN not set — mint with bin/t3-serve.sh token. No token, no launch." >&2
-        exit 1
-    fi
-    T3_WS_URL="${T3_WS_URL:-http://127.0.0.1:${T3_PORT}}"
-    export T3_WS_URL T3CODE_THREADS_TOKEN
+# Hand off to the driver. Its stdout is captured so this script's header
+# lines come first; stderr (git output, SP-7 triage) streams through live.
+# Whatever the driver printed is emitted even on failure — a spawn that got as
+# far as creating a thread must leave its ID in the record.
+export FLEET_DRIVER_CALLER=launch-worker
+set +e
+SPAWN_OUT="$("$DRIVER" spawn \
+    --repo "$REPO" --branch "$BRANCH" --base "$BASE" \
+    --agent "$INSTANCE" --model "$MODEL" --spec "$SPEC" \
+    --client "$CLIENT" --slug "$SLUG" --tier "$TIER")"
+RC=$?
+set -e
 
-    # Resolve the base branch the worktree is cut from. Same rule as
-    # dispatch.sh: origin's default branch, never the working dir's HEAD.
-    if [[ -z "$BASE" ]]; then
-        BASE="$(git -C "$REPO" symbolic-ref --short refs/remotes/origin/HEAD 2>/dev/null | sed 's|^origin/||' || true)"
-        [[ -n "$BASE" ]] || BASE="main"
-    fi
+echo "control-plane: $CONTROL_PLANE ($BACKEND_SOURCE)"
+echo "backend: $FLEET_BACKEND"
+[[ -n "$SPAWN_OUT" ]] && echo "$SPAWN_OUT"
+[[ $RC -eq 0 ]] || exit "$RC"
 
-    if git -C "$REPO" show-ref --verify --quiet "refs/heads/$BRANCH"; then
-        echo "error: branch already exists: $BRANCH" >&2; exit 1
-    fi
-
-    # Runtime mode: 'auto' mirrors the v1 stance (classifier-mediated, repo
-    # allowlist wins). Full-access requires Zach's per-repo approval AND a
-    # probation-verified worktree-before-execution guarantee (P-4).
-    RUNTIME_MODE="${T3_RUNTIME_MODE:-auto}"
-
-    set +e
-    OUT="$(node "$KIT_ROOT/t3/ws-client.mjs" start-turn \
-        --cwd "$REPO" \
-        --title "${CLIENT}/${SLUG}" \
-        --instance "$INSTANCE" \
-        --model "$MODEL" \
-        --runtime-mode "$RUNTIME_MODE" \
-        --branch "$BRANCH" \
-        --base-branch "$BASE" \
-        --start-from-origin \
-        --spec-file "$SPEC" 2>&1)"
-    RC=$?
-    set -e
-
-    if [[ $RC -ne 0 ]]; then
-        # SP-7 v2 failure-layer triage. Record verbatim; stop; report.
-        echo "LAUNCH FAILED (exit $RC)" >&2
-        echo "invocation: launch-worker.sh --client $CLIENT --task-slug $SLUG --tier $TIER --spec $SPEC --repo $REPO --base $BASE [FLEET_CONTROL_PLANE=t3]" >&2
-        echo "output: $OUT" >&2
-        HTTP_STATUS="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$T3_WS_URL/api/auth/session" 2>/dev/null || echo unreachable)"
-        echo "server reachability: $T3_WS_URL -> $HTTP_STATUS" >&2
-        if [[ "$HTTP_STATUS" == "unreachable" || "$HTTP_STATUS" == "000" ]]; then
-            echo "layer triage: SERVER-layer (T3 serve not reachable)" >&2
-        elif [[ "$OUT" == *"websocket-ticket"* || "$OUT" == *"failed to open"* ]]; then
-            echo "layer triage: TRANSPORT-layer (ws-client auth/handshake — check token validity and contract drift vs pinned t3@${T3_VERSION})" >&2
-        elif [[ "$OUT" == *"rpc failure"* ]]; then
-            echo "layer triage: SERVER-layer (command rejected — schema/validation or provider-layer surfaced through RPC; read the rpc failure payload)" >&2
-        else
-            echo "layer triage: UNATTRIBUTED — do not guess; escalate with this output" >&2
-        fi
-        exit "$RC"
-    fi
-
-    RESULT_LINE="$(echo "$OUT" | tail -1)"
-    THREAD_ID="$(echo "$RESULT_LINE" | python3 -c 'import json,sys; print(json.load(sys.stdin)["threadId"])')"
-    WT_PATH="$(echo "$RESULT_LINE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("worktreePath") or "")')"
-    SESSION_STATUS="$(echo "$RESULT_LINE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("sessionStatus") or "")')"
-    SESSION_ERROR="$(echo "$RESULT_LINE" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("sessionError") or "")')"
-
-    echo "control-plane: t3 ($PLANE_SOURCE)"
-    echo "thread: $THREAD_ID"
-    echo "branch: $BRANCH"
-    echo "base: $BASE (startFromOrigin)"
-    echo "model: ${INSTANCE}/${MODEL} (pinned — verify pass-through per P-3)"
-    if [[ -n "$WT_PATH" ]]; then
-        echo "worktree: $WT_PATH"
-    else
-        echo "worktree: NOT-REPORTED — thread launched but worktreePath never appeared in the shell snapshot. Treat as a P-4 isolation failure: interrupt the thread and investigate before any auto-mode work." >&2
-        exit 1
-    fi
-    if [[ "$SESSION_STATUS" == "error" ]]; then
-        echo "LAUNCH DEGRADED: provider session errored after thread creation." >&2
-        echo "layer triage: PROVIDER-layer — $SESSION_ERROR" >&2
-        echo "The thread and worktree exist; the harness never started. Fix the provider instance config on the T3 server, then 'send' a turn to thread $THREAD_ID — do not re-launch." >&2
-        exit 1
-    fi
-    [[ -n "$SESSION_STATUS" ]] && echo "session: $SESSION_STATUS"
-    ;;
-*)
-    echo "error: FLEET_CONTROL_PLANE must be 'cmux' or 't3' (got '$FLEET_CONTROL_PLANE')" >&2
-    exit 2
-    ;;
-esac
+# Contract check: a successful spawn reports a handle owned by this backend
+# and the worktree it ended up with.
+HANDLE="$(echo "$SPAWN_OUT" | sed -n 's/^handle: //p' | head -1)"
+WT_REPORTED="$(echo "$SPAWN_OUT" | sed -n 's/^worktree: //p' | head -1)"
+if [[ "$HANDLE" != "${FLEET_BACKEND}:"?* || -z "$WT_REPORTED" ]]; then
+    echo "error: driver contract violation — drivers/${FLEET_BACKEND}.sh spawn exited 0 without a '${FLEET_BACKEND}:' handle and a worktree line. Treat as a failed launch; do not re-launch until investigated." >&2
+    exit 1
+fi

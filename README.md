@@ -2,7 +2,9 @@
 
 **Control planes: T3 Code and cmux, both first-class.** `bin/launch-worker.sh`
 detects which app the orchestrator is running in (explicit
-`FLEET_CONTROL_PLANE=t3|cmux` overrides) and produces the same result on
+`FLEET_BACKEND=t3code|cmux` overrides; legacy `FLEET_CONTROL_PLANE=t3|cmux`
+still honoured), launches through that backend's driver in `drivers/`, and
+produces the same result on
 either: isolated worktree, pinned model, same skills, same gates, same
 close-out. History: `patches/t3-control-plane-migration.md`.
 
@@ -25,7 +27,14 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   `announce-done.sh` (worker → orchestrator hand-off via marker file in
   `orchestrator/inbox/`), `codex-audit.sh` (cross-vendor review pass;
   verdict schema in `codex-audit.schema.json`), `dispatch.sh` (cmux
-  fallback worktree creation)
+  fallback worktree creation), `fleet-ctl.sh` (state / output / prompt /
+  kill on a launched worker, by handle), `fleet-selftest.sh` (mock-backend
+  proof of the driver seam; run by `gates.sh`)
+- `drivers/` — one file per control-plane backend (`t3code.sh`, `cmux.sh`,
+  `mock.sh`) behind the five-operation fleet driver contract defined in
+  `drivers/_contract.sh` (spawn / prompt / state / output / kill, handle
+  format, exit codes, launch-path guard)
+- `gates.sh` — this kit's own gates: syntax checks + the driver self-test
 - `ci/agent-ci.yml` — CI for agent-written branches; install at
   `.github/workflows/agent-ci.yml` per repo, trimmed per tier
 - `templates/` — per-repo bootstrap artifacts: `AGENTS.md.template`
@@ -42,9 +51,10 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   pins per §7.4), `ws-client.mjs` (direct WS client speaking the T3
   contracts; the dispatch transport), `clients.map` (client → repo_root,
   mirrors orchestrator/CLAUDE.md)
-- `bin/launch-worker.sh` — v2, the only permitted worker launch path;
-  control plane auto-detected from the environment (`FLEET_CONTROL_PLANE`
-  overrides; `--plan` shows the resolution without launching).
+- `bin/launch-worker.sh` — v3, the only permitted worker launch path;
+  backend auto-detected from the environment (`FLEET_BACKEND`, or legacy
+  `FLEET_CONTROL_PLANE`, overrides; `--plan` shows the resolution without
+  launching), then launched via `drivers/{backend}.sh`.
   `bin/t3-serve.sh token` mints the bearer token (`--store` puts it in the
   macOS keychain where `t3/t3.env` reads it); `bin/t3-serve.sh serve` runs
   a standalone pinned server (not needed when the desktop app is running —
