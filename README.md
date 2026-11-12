@@ -13,7 +13,8 @@ explicit `FLEET_BACKEND=herdr` — never auto-detected. It does the full
 launch: worktree via `bin/dispatch.sh`, then the tier's agent CLI (`claude`
 / `codex`) with its pinned `--model` and permission mode
 `${FLEET_HERDR_PERMISSION_MODE:-auto}` in a pane of the dedicated herdr
-session `${FLEET_HERDR_SESSION:-fleet}` (headless server started on demand;
+session `${FLEET_HERDR_SESSION:-fleet}` (headless server started on demand
+with a scrubbed environment, and only a server the driver started is reused;
 never the `default` session). Watch or answer it with
 `herdr session attach fleet`; `bin/fleet-ctl.sh` supports all four
 operations on `herdr:` handles. With herdr 0.9.5, claude/codex state is

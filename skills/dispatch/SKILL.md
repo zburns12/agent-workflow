@@ -80,7 +80,11 @@ scripts so they cannot drift.
    default branch, no upstream), the spec copied to
    `{worktree}/.agent/SPEC.md` for you, then a workspace + pane named
    `{client}/{slug}` in herdr session `${FLEET_HERDR_SESSION:-fleet}`
-   (its headless server is started if needed; never the `default`
+   (its headless server is started if needed, with a scrubbed
+   environment; the launch is REFUSED if the session's running server was
+   not started by the driver — e.g. by `herdr session attach fleet` from
+   your shell — because its environment would reach the worker: run
+   `herdr session stop fleet` and relaunch; never the `default`
    session) running the tier's CLI (`claude` / `codex`) with `--model`
    pinned, permission mode `${FLEET_HERDR_PERMISSION_MODE:-auto}`, and a
    short opening prompt that points at `.agent/SPEC.md`. Record the
@@ -152,7 +156,8 @@ scripts so they cannot drift.
      completion signal. herdr `output` is the pane's last 1000 lines;
      `prompt` refuses a turn over herdr's 1 MiB request cap (point the
      worker at a file instead) and a blocked agent; `kill` closes the
-     task's workspace (worktree kept). After a herdr server restart a
+     agent's pane only (herdr drops the emptied workspace; a pane someone
+     split in survives; worktree kept). After a herdr server restart a
      handle reads `dead` even if herdr resumed the conversation in the
      restored pane — that resume drops the model pin; close it by hand.
      Exit 3 means the backend

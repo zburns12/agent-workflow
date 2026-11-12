@@ -94,7 +94,10 @@ many T0–T2 subtasks — re-score each subtask individually.
    `FLEET_BACKEND=herdr` — it is never auto-detected. It does the full
    launch (worktree + agent in a pane of herdr session `fleet`, override
    with `FLEET_HERDR_SESSION`); watch or answer a worker with
-   `herdr session attach fleet`. Its `state` never reports `done` for
+   `herdr session attach fleet` — attach only AFTER a launch has started
+   the server: a `fleet` server started by your own attach carries your
+   environment, and the next launch refuses it (`LAUNCH REFUSED … did not
+   start`; fix: `herdr session stop fleet`, relaunch). Its `state` never reports `done` for
    claude/codex at herdr 0.9.5 (screen heuristics only) — completion comes
    from the inbox marker and the filesystem, as always. A `BLOCKED at
    startup` launch line is usually claude's folder-trust dialog on the

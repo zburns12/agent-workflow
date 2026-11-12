@@ -24,9 +24,11 @@
 #   prompt  `agent.prompt` over the session's socket (newline-delimited JSON,
 #           text read from a file by python — never argv). herdr caps one
 #           socket request at 1 MiB; a larger turn is refused before sending.
-#   kill    closes the task's workspace (or only its pane, if someone split
-#           the workspace), which ends the agent process. Idempotent. Never
-#           touches the worktree, the session server, or any other pane.
+#   kill    closes the agent's pane by id, which ends the agent process;
+#           herdr then drops the workspace if that was its last pane. Never
+#           closes a workspace (another client may have split a pane into it).
+#           Idempotent. Never touches the worktree, the session server, or
+#           any other pane.
 #
 # Handle: herdr:<session>/<paneId>/<terminalId>. paneId (e.g. w3:p1) is
 # herdr's stable public id — never reused within a server — and terminalId
@@ -44,9 +46,21 @@
 # environment (HOME USER LOGNAME SHELL LANG LC_ALL TMPDIR SSH_AUTH_SOCK
 # XDG_CONFIG_HOME XDG_STATE_HOME HERDR_CONFIG_PATH, and PATH without cmux
 # shim entries). Panes inherit the server's environment, and an orchestrator
-# running inside Claude Code / cmux carries CLAUDECODE, CLAUDE_CODE_*, CMUX_*
-# and wrapper-shim PATH entries that would otherwise reach every worker. A
-# session server someone else started keeps whatever environment it has.
+# running inside Claude Code / cmux carries CLAUDECODE, CLAUDE_CODE_*, CMUX_*,
+# T3CODE_THREADS_TOKEN and wrapper-shim PATH entries that would otherwise
+# reach every worker. So spawn only REUSES a server this driver started:
+# on start it records an ownership marker,
+#   ${FLEET_HERDR_STATE_DIR:-${XDG_STATE_HOME:-~/.local/state}/fleet-herdr}/<session>.server
+# holding the server's pid (`$!` of the exec chain IS the server process),
+# its `ps -o lstart=` start time, and the inode of the session socket. On
+# reuse all three must still match and the pid's command line must be
+# `… --session <session> server`; anything else (a server started by
+# `herdr session attach`, any restart, a live handoff) is FOREIGN and spawn
+# refuses before cutting the worktree. FLEET_HERDR_ALLOW_FOREIGN_SERVER=1
+# proceeds anyway with a loud warning. Attaching a client to a
+# driver-started server is fine: the server keeps its environment.
+# The marker lives outside ~/.config/herdr deliberately: the kit does not
+# write into herdr's own config tree.
 #
 # ── State mapping (herdr 0.9.5; source at tag v0.9.5) ───────────────────────
 # herdr's agent status vocabulary is AgentStatus = idle | working | blocked |
@@ -372,15 +386,18 @@ kill)
         warn_other
         exit 0
     fi
+    # Close OUR pane by id — never the workspace: a workspace close would take
+    # any pane another client split into it, even one added a moment ago.
+    # herdr removes a workspace by itself when its last pane closes (observed
+    # on 0.9.5); one that somehow lingers empty is left alone, not closed.
+    hx pane close "$PANE"
+    [[ $HX_RC -eq 0 || "$HX_CODE" == "pane_not_found" ]] || hx_fail "pane close $PANE"
     hx workspace get "$PANE_WS"
-    [[ $HX_RC -eq 0 ]] || hx_fail "workspace get $PANE_WS"
-    PANES_IN_WS="$(jfields result.workspace.pane_count <<<"$HX_OUT")" || PANES_IN_WS=""
-    if [[ "$PANES_IN_WS" == "1" ]]; then
-        hx workspace close "$PANE_WS"     # the task's own workspace: one pane, ours
-        [[ $HX_RC -eq 0 || "$HX_CODE" == "workspace_not_found" ]] || hx_fail "workspace close $PANE_WS"
-    else
-        hx pane close "$PANE"             # someone split it: close only our pane
-        [[ $HX_RC -eq 0 || "$HX_CODE" == "pane_not_found" ]] || hx_fail "pane close $PANE"
+    if [[ $HX_RC -eq 0 ]]; then
+        LEFT="$(jfields result.workspace.pane_count <<<"$HX_OUT")" || LEFT="?"
+        echo "note: workspace $PANE_WS still exists with ${LEFT:-?} pane(s) after closing $PANE; left as is" >&2
+    elif [[ "$HX_CODE" != "workspace_not_found" ]]; then
+        hx_fail "workspace get $PANE_WS"
     fi
     locate
     if [[ "$PRESENT" == true ]]; then
@@ -459,10 +476,86 @@ if [[ "$LIVE_VERSION" != "$HERDR_VERSION" || "$LIVE_PROTOCOL" != "$HERDR_PROTOCO
     } >&2
 fi
 
-# ensure_server — start the session's headless server when it is not running.
-STARTED_SERVER=0
+# ── session server ownership ──
+OWN_DIR="${FLEET_HERDR_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/fleet-herdr}"
+OWN_MARKER="$OWN_DIR/${SESSION}.server"
+
+# server_socket — the session socket path herdr reports (status --json).
+server_socket() {
+    "$HERDR_BIN" --session "$SESSION" status --json 2>/dev/null | jfields server.socket 2>/dev/null || true
+}
+# file_inode PATH — inode number, '' when missing.
+file_inode() {
+    python3 -c 'import os,sys
+try: print(os.stat(sys.argv[1]).st_ino)
+except OSError: print("")' "$1"
+}
+# proc_start PID — `ps -o lstart=` of a live pid, '' when gone.
+proc_start() { ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//' || true; }
+proc_is_server() {   # proc_is_server PID — its command line is our session's server
+    local cmdline
+    cmdline="$(ps -o command= -p "$1" 2>/dev/null || true)"
+    [[ " $cmdline " == *" --session $SESSION server "* ]]
+}
+# write_marker PID — record the server this spawn started. Refuses to record
+# a pid that is not (or no longer) our session's server, e.g. when a racing
+# server won and ours exited.
+write_marker() {
+    local pid="$1" start sock ino tmp
+    [[ "$pid" =~ ^[0-9]+$ ]] && proc_is_server "$pid" || return 1
+    start="$(proc_start "$pid")"; sock="$(server_socket)"
+    [[ -n "$start" && -n "$sock" ]] || return 1
+    ino="$(file_inode "$sock")"; [[ -n "$ino" ]] || return 1
+    mkdir -p "$OWN_DIR" || return 1
+    tmp="$(mktemp "$OWN_DIR/.marker.XXXXXX")" || return 1
+    printf 'pid=%s\nstart=%s\nsocket=%s\ninode=%s\n' "$pid" "$start" "$sock" "$ino" > "$tmp" \
+        && mv "$tmp" "$OWN_MARKER"
+}
+# server_owned — 0 when the RUNNING server is the one this driver started.
+# Sets OWN_WHY to the reason when it is not.
+OWN_WHY=""
+server_owned() {
+    local pid start sock ino
+    OWN_WHY=""
+    [[ -f "$OWN_MARKER" ]] || { OWN_WHY="no ownership marker ($OWN_MARKER) — this driver did not start it"; return 1; }
+    pid="$(sed -n 's/^pid=//p' "$OWN_MARKER")"; start="$(sed -n 's/^start=//p' "$OWN_MARKER")"
+    sock="$(sed -n 's/^socket=//p' "$OWN_MARKER")"; ino="$(sed -n 's/^inode=//p' "$OWN_MARKER")"
+    if [[ ! "$pid" =~ ^[0-9]+$ ]] || ! proc_is_server "$pid"; then
+        OWN_WHY="the recorded server pid ${pid:-?} is gone or is not 'herdr --session $SESSION server' (restarted?)"; return 1
+    fi
+    if [[ "$(proc_start "$pid")" != "$start" ]]; then
+        OWN_WHY="pid $pid has a different start time than recorded (pid reused)"; return 1
+    fi
+    if [[ "$(server_socket)" != "$sock" || "$(file_inode "$sock")" != "$ino" ]]; then
+        OWN_WHY="the session socket is not the one the recorded server created (restarted or replaced)"; return 1
+    fi
+    return 0
+}
+
+# ensure_server — start the session's headless server when it is not running;
+# when it is, require that this driver started it (see header).
+STARTED_SERVER=0 FOREIGN_SERVER=0
 ensure_server() {
-    [[ "$SERVER_RUNNING" == "true" ]] && return 0
+    if [[ "$SERVER_RUNNING" == "true" ]]; then
+        server_owned && return 0
+        if [[ "${FLEET_HERDR_ALLOW_FOREIGN_SERVER:-}" == "1" ]]; then
+            FOREIGN_SERVER=1
+            {
+                echo "WARNING: FOREIGN HERDR SERVER — session '$SESSION' is running a server this driver did not start: $OWN_WHY."
+                echo "  Its environment (possibly CLAUDECODE, CMUX_*, tokens from whoever started it) reaches this worker's pane."
+                echo "  Proceeding only because FLEET_HERDR_ALLOW_FOREIGN_SERVER=1."
+            } >&2
+            return 0
+        fi
+        {
+            echo "LAUNCH REFUSED: herdr session '$SESSION' is running a server this driver did not start: $OWN_WHY."
+            echo "  Its environment would reach every worker pane. Nothing was created (no worktree, no workspace, no agent)."
+            echo "  Fix: herdr session stop $SESSION   (ends that session's panes), then re-run the launch — the driver starts"
+            echo "  a clean server. Attaching to a driver-started server afterwards is fine. Override (not recommended):"
+            echo "  FLEET_HERDR_ALLOW_FOREIGN_SERVER=1."
+        } >&2
+        exit 1
+    fi
     local clean_path dir i
     clean_path="$(printf '%s' "$PATH" | tr ':' '\n' | grep -v -i cmux | paste -sd: - || true)"
     local -a keep=(HOME="$HOME" PATH="${clean_path:-/usr/bin:/bin:/usr/sbin:/sbin}"
@@ -477,11 +570,16 @@ ensure_server() {
     # capture of this driver) open after spawn returns.
     ( cd "$dir" && exec env -i "${keep[@]}" nohup "$HERDR_BIN" --session "$SESSION" server ) \
         </dev/null >/dev/null 2>&1 &
+    local server_pid=$!     # the exec chain keeps the pid: this IS the server
     STARTED_SERVER=1
     for i in $(seq 1 60); do
         if "$HERDR_BIN" --session "$SESSION" status --json 2>/dev/null \
             | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["server"]["running"] else 1)' 2>/dev/null; then
             SERVER_VERSION="$("$HERDR_BIN" --session "$SESSION" status --json 2>/dev/null | jfields server.version 2>/dev/null || true)"
+            if ! write_marker "$server_pid"; then
+                echo "error: herdr session '$SESSION': a server is running but it is not the one this spawn started (pid $server_pid) — another start raced this one. Nothing else was created; re-run the launch." >&2
+                exit 1
+            fi
             return 0
         fi
         sleep 0.25
@@ -495,8 +593,21 @@ fi
 if [[ -n "$SERVER_VERSION" && "$SERVER_VERSION" != "$HERDR_VERSION" ]]; then
     echo "WARNING: HERDR SERVER DRIFT — session '$SESSION' server runs herdr ${SERVER_VERSION}, pin is ${HERDR_VERSION}. Stopping the session ends its panes; do it between dispatches (herdr session stop $SESSION). Continuing." >&2
 fi
-SERVER_NOTE="running"
+SERVER_NOTE="running (driver-started)"
 [[ $STARTED_SERVER -eq 1 ]] && SERVER_NOTE="started by this spawn (headless)"
+[[ $FOREIGN_SERVER -eq 1 ]] && SERVER_NOTE="FOREIGN, reused under FLEET_HERDR_ALLOW_FOREIGN_SERVER=1"
+
+# Agent name: unique among live agents in the session, or `agent start` fails
+# after the worktree and workspace exist. Check now, before anything is cut.
+AGENT_NAME="$(herdr_agent_name "$CLIENT" "$SLUG")"
+hx agent get "$AGENT_NAME"
+if [[ $HX_RC -eq 0 ]]; then
+    TAKEN_PANE="$(jfields result.agent.pane_id <<<"$HX_OUT" 2>/dev/null || true)"
+    echo "LAUNCH REFUSED: herdr session '$SESSION' already has a live agent named '$AGENT_NAME' (pane ${TAKEN_PANE:-?}). Nothing was created. Kill that worker first, or use another task slug." >&2
+    exit 1
+elif [[ "$HX_CODE" != "agent_not_found" ]]; then
+    hx_fail "agent get $AGENT_NAME (name check)"
+fi
 
 # ── worktree ──
 DISPATCH_ERR="$(mktemp "${TMPDIR:-/tmp}/herdr-dispatch.XXXXXX")"
@@ -552,11 +663,8 @@ hx pane rename "$PANE" "${CLIENT}/${SLUG}"
 [[ $HX_RC -eq 0 ]] || echo "warn: herdr pane rename $PANE failed (${HX_CODE:-exit $HX_RC}); continuing — the workspace carries the name" >&2
 
 # ── agent ──
-# herdr agent names: [a-z][a-z0-9_-]{0,31}, unique among live agents in the
-# session. Display only — every later call uses the pane id.
-AGENT_NAME="$(printf '%s-%s' "$CLIENT" "$SLUG" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_-' '-')"
-[[ "$AGENT_NAME" =~ ^[a-z] ]] || AGENT_NAME="w-$AGENT_NAME"
-AGENT_NAME="${AGENT_NAME:0:32}"
+# AGENT_NAME (herdr_agent_name, checked for collisions above) is display
+# only — every later call uses the pane id.
 
 PREAMBLE="You are the fleet worker for ${CLIENT}/${SLUG} (tier ${TIER}) on branch ${BRANCH}, in the worktree ${WT_PATH}. .agent/SPEC.md is your spec: read all of it now and follow it to the end."
 # herdr types the command line into the pane shell; keep it well under the

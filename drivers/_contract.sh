@@ -220,3 +220,19 @@ herdr_map_state() {
     fi
     echo working   # heuristic idle/done, working, unknown, empty, anything else
 }
+
+# herdr_agent_name CLIENT SLUG — the herdr agent name for a task: lowercased
+# `{client}-{slug}` mapped to herdr's [a-z][a-z0-9_-]{0,31}. A name that would
+# exceed 32 characters keeps a 23-character prefix plus `-` and the first 8
+# hex of sha256("{client}/{slug}"), so two long slugs sharing a prefix still
+# get distinct names. Pure (shasum only).
+herdr_agent_name() {
+    local name hash
+    name="$(printf '%s-%s' "$1" "$2" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_-' '-')"
+    [[ "$name" =~ ^[a-z] ]] || name="w-$name"
+    if (( ${#name} > 32 )); then
+        hash="$(printf '%s/%s' "$1" "$2" | shasum -a 256 | cut -c1-8)"
+        name="${name:0:23}-${hash}"
+    fi
+    echo "$name"
+}

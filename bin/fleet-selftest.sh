@@ -42,6 +42,7 @@ cleanup() {
     [[ -n "$FAKE_PID" ]] && kill "$FAKE_PID" 2>/dev/null
     [[ -n "$SOCK_PID" ]] && kill "$SOCK_PID" 2>/dev/null
     [[ -n "$HSOCK" ]] && rm -f "$HSOCK"
+    rm -f "$WORK"/herdrstub/running-* 2>/dev/null   # fake herdr servers exit on this
     if [[ "$KEEP" != "--keep" ]]; then rm -rf "$WORK"; else echo "kept: $WORK" >&2; fi
 }
 trap cleanup EXIT
@@ -395,6 +396,18 @@ expect_hmap working true "" true true
 expect_hmap dead "" "" "" ""
 expect_hmap dead false blocked true true
 ok "empty / unknown herdr status -> working (even explicit); not present -> dead even when blocked"
+hname() { ( source "$KIT_ROOT/drivers/_contract.sh"; herdr_agent_name "$@" ); }
+[[ "$(hname fleet herdr-driver)" == "fleet-herdr-driver" ]] || fail "short agent name changed: $(hname fleet herdr-driver)"
+[[ "$(hname BB 'Fix_It.now')" == "bb-fix_it-now" ]] || fail "agent name sanitising: $(hname BB 'Fix_It.now')"
+[[ "$(hname 9x y)" == "w-9x-y" ]] || fail "agent name must start with a letter: $(hname 9x y)"
+NA="$(hname fleet implement-long-running-worker-alpha)"; NB="$(hname fleet implement-long-running-worker-beta)"
+[[ "$NA" != "$NB" ]] || fail "two long slugs sharing a 32-char prefix collide: $NA"
+for n in "$NA" "$NB"; do
+    [[ "$n" =~ ^[a-z][a-z0-9_-]{0,31}$ ]] || fail "agent name '$n' is not a valid herdr name"
+done
+[[ "$NA" == "$(hname fleet implement-long-running-worker-alpha)" ]] || fail "agent name is not stable"
+[[ "${NA:0:23}" == "fleet-implement-long-ru" ]] || fail "long agent name lost its readable prefix: $NA"
+ok "herdr_agent_name: short names unchanged; long names keep a 23-char prefix + 8-hex hash (alpha/beta differ: $NA, $NB); always valid and stable"
 
 echo "== 10. drivers/t3code.sh against a stub ws-client (sandbox, no socket)" >&2
 # Real launch-worker.sh / fleet-ctl.sh / t3code.sh; t3/ws-client.mjs replaced by
@@ -753,20 +766,36 @@ def out(result):
 def err(code, msg="stub error"):
     sys.stderr.write(json.dumps({"error": {"code": code, "message": msg}, "id": "cli"}) + "\n")
     sys.exit(1)
-version = rd("version", "0.9.5")
+# Version/protocol default to the sandbox pin (HERDR_PIN_FILE), so a pin bump
+# is not drift; the version/protocol files override for drift checks.
+pin = {}
+if os.environ.get("HERDR_PIN_FILE"):
+    for line in open(os.environ["HERDR_PIN_FILE"]):
+        if "=" in line and not line.startswith("#"):
+            k, v = line.strip().split("=", 1); pin[k] = v
+version = rd("version", pin.get("HERDR_VERSION", "0.9.5"))
+protocol = int(rd("protocol", pin.get("HERDR_PROTOCOL", "22")))
 if argv == ["--version"]:
     print("herdr " + version); sys.exit(0)
 running = os.path.exists(os.path.join(D, "running-" + session))
 if argv[:1] == ["status"]:
-    print(json.dumps({"client": {"version": version, "protocol": int(rd("protocol", "22"))},
-                      "server": {"running": running, "version": version if running else None}}))
+    print(json.dumps({"client": {"version": version, "protocol": protocol},
+                      "server": {"running": running, "version": version if running else None,
+                                 "socket": os.path.join(D, "srvsock-" + session)}}))
     sys.exit(0)
 if argv[:2] == ["api", "schema"]:
     sys.stdout.write(rd("schema", "STUB-SCHEMA") + "\n"); sys.exit(0)
 if argv == ["server"]:
+    # Stays alive (like the real server) while running-<session> exists, so
+    # the driver's pid/start-time ownership check has a process to look at.
+    import time
     with open(os.path.join(D, "server-env"), "w") as fh:
         fh.write("\n".join(sorted(os.environ)) + "\n")
-    open(os.path.join(D, "running-" + session), "w").close()
+    open(os.path.join(D, "srvsock-" + session), "w").close()
+    runf = os.path.join(D, "running-" + session)
+    open(runf, "w").close()
+    while os.path.exists(runf):
+        time.sleep(0.2)
     sys.exit(0)
 if argv[:3] == ["session", "list", "--json"]:
     print(json.dumps({"sessions": [{"name": session, "running": running, "default": False,
@@ -811,7 +840,7 @@ if cmd == ["agent", "start"]:
         err("agent_not_ready", "agent is blocked during startup and is not ready for prompts")
     out({"type": "agent_started", "agent": P[pid], "argv": argv[argv.index("--") + 1:]})
 if cmd == ["agent", "get"]:
-    pane = P.get(argv[2])
+    pane = P.get(argv[2]) or next((p for p in P.values() if p.get("agent") and p.get("name") == argv[2]), None)
     if not pane or not pane.get("agent"): err("agent_not_found", "agent target %s not found" % argv[2])
     out({"type": "agent_info", "agent": pane})
 if cmd == ["pane", "read"]:
@@ -829,9 +858,19 @@ if cmd in (["workspace", "close"], ["pane", "close"]):
         for pid in w["panes"]: P.pop(pid, None)
     else:
         if argv[2] not in P: err("pane_not_found")
+        wid = P[argv[2]]["workspace_id"]
+        if os.path.exists(os.path.join(D, "split-on-close")):
+            # Another client splits the workspace right before our close lands.
+            os.remove(os.path.join(D, "split-on-close"))
+            P[wid + ":p9"] = {"pane_id": wid + ":p9", "terminal_id": "term_racer", "workspace_id": wid,
+                              "agent_status": "unknown"}
+            st["ws"][wid]["panes"].append(wid + ":p9")
         P.pop(argv[2])
-        for w in st["ws"].values():
-            if argv[2] in w["panes"]: w["panes"].remove(argv[2])
+        w = st["ws"].get(wid)
+        if w and argv[2] in w["panes"]:
+            w["panes"].remove(argv[2])
+        if w is not None and not w["panes"]:
+            st["ws"].pop(wid)        # herdr drops a workspace whose last pane closed
     save(); out({"type": "ok"})
 err("stub_unsupported", "stub: unsupported " + " ".join(argv))
 HERDRPY
@@ -901,7 +940,7 @@ git -C "$HREPO" remote set-head origin --auto >/dev/null
 # caller-environment hazards the driver must keep out of the server env.
 hrun() {
     env PATH="$HBIN:$PATH" HOME="$HHOME" HSTUB_DIR="$HSTUB" FLEET_HERDR_SESSION=fleet-selftest \
-        CLAUDECODE=1 CMUX_SURFACE_ID=sf-selftest HERDR_SOCKET_PATH=/nonexistent/herdr.sock "$@"
+        HERDR_PIN_FILE="$SB5/drivers/herdr.env" FLEET_HERDR_STATE_DIR="$WORK/herdr-own" CLAUDECODE=1 CMUX_SURFACE_ID=sf-selftest HERDR_SOCKET_PATH=/nonexistent/herdr.sock "$@"
 }
 hspawn() {   # hspawn SLUG [ENV=VAL...] — launch-worker.sh with FLEET_BACKEND=herdr
     local slug="$1"; shift
@@ -942,10 +981,14 @@ if grep -E '^[^-]' "$HSTUB/calls" | grep -vqE '^(--version|api schema --json)$';
 fi
 ok "spawn: handle herdr:<session>/<pane>/<terminal>, worktree via dispatch.sh (no upstream) + .agent/SPEC.md, workspace+pane {client}/{slug}, claude --model pin --permission-mode auto + spec preamble, server env scrubbed, every API call names the session"
 
-if hspawn hstub >/dev/null 2>"$WORK/hrespawn.err"; then fail "second herdr spawn on an existing branch succeeded"; fi
-grep -q 'LAUNCH FAILED: bin/dispatch.sh' "$WORK/hrespawn.err" && grep -q 'no worktree, no herdr workspace, no agent' "$WORK/hrespawn.err" \
-    || fail "existing-branch refusal does not say what exists: $(cat "$WORK/hrespawn.err")"
-ok "spawn refuses an existing branch/worktree and says nothing was created"
+if hspawn hstub >/dev/null 2>"$WORK/hrespawn.err"; then fail "second herdr spawn of a live task succeeded"; fi
+grep -q "LAUNCH REFUSED: .*live agent named 'selftest-hstub'" "$WORK/hrespawn.err" \
+    || fail "re-spawn of a live task refused for the wrong reason: $(cat "$WORK/hrespawn.err")"
+git -C "$HREPO" branch -q agent/selftest-hexists
+if hspawn hexists >/dev/null 2>"$WORK/hexists.err"; then fail "herdr spawn on an existing branch succeeded"; fi
+grep -q 'LAUNCH FAILED: bin/dispatch.sh' "$WORK/hexists.err" && grep -q 'no worktree, no herdr workspace, no agent' "$WORK/hexists.err" \
+    || fail "existing-branch refusal does not say what exists: $(cat "$WORK/hexists.err")"
+ok "spawn refuses a live task (name check) and an existing branch (dispatch.sh), and says nothing was created"
 
 echo 9.9.9-selftest > "$HSTUB/version"
 hspawn hdrift >/dev/null 2>"$WORK/hdrift.err" || fail "drifted herdr spawn refused (must only warn)"
@@ -993,6 +1036,55 @@ expect_rc 2 "herdr spawn into the default session" hdirect FLEET_HERDR_SESSION=d
 expect_rc 2 "herdr spawn with a bad permission mode" hdirect FLEET_HERDR_PERMISSION_MODE=yolo -- --agent claudeAgent
 if git -C "$HREPO" show-ref --verify --quiet refs/heads/agent/selftest-hx; then fail "a refused herdr spawn cut a worktree"; fi
 ok "usage errors (unknown agent, default session, bad permission mode) exit 2 before anything is created"
+
+# Server ownership (FOLLOWUP-1 #1). fleet-selftest's server was started by the
+# first spawn above, so later spawns reused it as driver-started.
+[[ -s "$WORK/herdr-own/fleet-selftest.server" ]] || fail "spawn that started the server wrote no ownership marker"
+grep -q '^session: fleet-selftest (server running (driver-started)' <<<"$HBOUT" \
+    || fail "reusing the driver-started server is not reported as such: $HBOUT"
+# no_branch SLUG — the refused spawn cut nothing.
+no_branch() {
+    if git -C "$HREPO" show-ref --verify --quiet "refs/heads/agent/selftest-$1" || [[ -e "$HHOME/code/.worktrees/selftest/$1" ]]; then
+        fail "a refused spawn cut branch/worktree for $1"
+    fi
+}
+# A server this driver did not start: running, socket present, no marker.
+touch "$HSTUB/running-fleet-foreign" "$HSTUB/srvsock-fleet-foreign"
+rc=0; hspawn hforeign FLEET_HERDR_SESSION=fleet-foreign >/dev/null 2>"$WORK/hforeign.err" || rc=$?
+[[ $rc -eq 1 ]] || fail "spawn into a foreign server -> exit $rc, expected 1"
+grep -q "LAUNCH REFUSED: herdr session 'fleet-foreign' is running a server this driver did not start" "$WORK/hforeign.err" \
+    && grep -q 'herdr session stop fleet-foreign' "$WORK/hforeign.err" || fail "foreign-server refusal message: $(cat "$WORK/hforeign.err")"
+no_branch hforeign
+HFOV="$(hspawn hforeign FLEET_HERDR_SESSION=fleet-foreign FLEET_HERDR_ALLOW_FOREIGN_SERVER=1 2>"$WORK/hforeign2.err")" \
+    || fail "FLEET_HERDR_ALLOW_FOREIGN_SERVER=1 spawn failed: $(cat "$WORK/hforeign2.err")"
+grep -q 'WARNING: FOREIGN HERDR SERVER' "$WORK/hforeign2.err" && grep -q '^session: fleet-foreign (server FOREIGN' <<<"$HFOV" \
+    || fail "override did not warn / report FOREIGN: $HFOV / $(cat "$WORK/hforeign2.err")"
+rm -f "$HSTUB/running-fleet-foreign"
+# Marker present, but the server was restarted: new socket inode.
+hspawn hown1 FLEET_HERDR_SESSION=fleet-restart >/dev/null 2>"$WORK/hown1.err" || fail "spawn starting fleet-restart failed: $(cat "$WORK/hown1.err")"
+[[ -s "$WORK/herdr-own/fleet-restart.server" ]] || fail "no marker for fleet-restart"
+hspawn hown2 FLEET_HERDR_SESSION=fleet-restart >/dev/null 2>"$WORK/hown2.err" || fail "reuse of a driver-started server refused: $(cat "$WORK/hown2.err")"
+rm -f "$HSTUB/srvsock-fleet-restart"; touch "$WORK/inode-spacer" "$HSTUB/srvsock-fleet-restart"
+rc=0; hspawn hown3 FLEET_HERDR_SESSION=fleet-restart >/dev/null 2>"$WORK/hown3.err" || rc=$?
+[[ $rc -eq 1 ]] && grep -q 'session socket is not the one the recorded server created' "$WORK/hown3.err" \
+    || fail "restarted server (new socket) not treated as foreign (exit $rc): $(cat "$WORK/hown3.err")"
+no_branch hown3
+# Marker pid replaced by a live process that is not the server (pid reuse).
+sed -i.bak "s/^pid=.*/pid=$$/" "$WORK/herdr-own/fleet-restart.server" && rm -f "$WORK/herdr-own/fleet-restart.server.bak"
+rc=0; hspawn hown4 FLEET_HERDR_SESSION=fleet-restart >/dev/null 2>"$WORK/hown4.err" || rc=$?
+[[ $rc -eq 1 ]] && grep -q 'recorded server pid' "$WORK/hown4.err" || fail "marker pid not the server -> exit $rc: $(cat "$WORK/hown4.err")"
+no_branch hown4
+rm -f "$HSTUB/running-fleet-restart"
+ok "server ownership: driver-started server reused; foreign server refused before any worktree; override warns and proceeds; restarted server (new socket) or a non-server marker pid -> foreign"
+
+# Agent-name collision (FOLLOWUP-1 #4): a live agent already holds the name.
+hset w1:p1 '{"agent":"claude","name":"selftest-hclash"}'
+rc=0; hspawn hclash >/dev/null 2>"$WORK/hclash.err" || rc=$?
+hset w1:p1 '{"name":null}'
+[[ $rc -eq 1 ]] && grep -q "already has a live agent named 'selftest-hclash' (pane w1:p1)" "$WORK/hclash.err" \
+    || fail "agent-name collision -> exit $rc: $(cat "$WORK/hclash.err")"
+no_branch hclash
+ok "a live agent with the same name -> refused before the worktree is cut"
 
 hctl() { hrun "$SB5/bin/fleet-ctl.sh" "$@"; }
 expect_hstate() {   # expect_hstate WANT DESCRIPTION
@@ -1059,7 +1151,9 @@ ok "prompt over herdr's 1 MiB request cap -> exit 1, nothing sent; agent_blocked
 
 : > "$HSTUB/calls"
 hctl kill "$HH" || fail "herdr kill failed"
-grep -q '^--session fleet-selftest workspace close w1$' "$HSTUB/calls" || fail "kill did not close the task workspace: $(cat "$HSTUB/calls")"
+grep -q '^--session fleet-selftest pane close w1:p1$' "$HSTUB/calls" || fail "kill did not close the agent's pane: $(cat "$HSTUB/calls")"
+python3 -c 'import json,sys; assert "w1" not in json.load(open(sys.argv[1]))["ws"]' "$HSTUB/state.json" \
+    || fail "the emptied task workspace is still there"
 expect_hstate dead "after kill"
 : > "$HSTUB/calls"
 hctl kill "$HH" 2>"$WORK/hkill2.err" || fail "second herdr kill not idempotent"
@@ -1069,7 +1163,7 @@ rc=0; hctl prompt "$HH" "too late" 2>/dev/null || rc=$?
 [[ $rc -eq 1 ]] || fail "prompt to a killed herdr worker -> exit $rc, expected 1"
 rc=0; hctl output "$HH" >/dev/null 2>&1 || rc=$?
 [[ $rc -eq 1 ]] || fail "output of a killed herdr worker -> exit $rc, expected 1"
-ok "kill closes the task's workspace; second kill exits 0 and closes nothing; worktree kept; prompt/output after kill exit 1"
+ok "kill closes the agent's pane (herdr drops the emptied workspace); second kill exits 0 and closes nothing; worktree kept; prompt/output after kill exit 1"
 # A workspace someone split: kill closes only our pane, never the other one.
 HSPLIT_OUT="$(hspawn hsplit 2>/dev/null)" || fail "spawn for the split check failed"
 HSPLIT="$(sed -n 's/^handle: //p' <<<"$HSPLIT_OUT")"
@@ -1088,6 +1182,24 @@ grep -q "^--session fleet-selftest pane close ${HSPANE}\$" "$HSTUB/calls" && ! g
     || fail "split-workspace kill: $(cat "$HSTUB/calls")"
 python3 -c 'import json,sys; assert sys.argv[2] + ":p2" in json.load(open(sys.argv[1]))["panes"]' "$HSTUB/state.json" "$HSWS" \
     || fail "kill removed the other pane in the workspace"
+# Race: another client splits the workspace right before our close lands.
+# Kill closes our pane by id and never a workspace, so the newcomer survives.
+HRACE_OUT="$(hspawn hrace 2>/dev/null)" || fail "spawn for the race check failed"
+HRACE="$(sed -n 's/^handle: //p' <<<"$HRACE_OUT")"
+HRPANE="$(cut -d/ -f2 <<<"${HRACE#herdr:}")"; HRWS="${HRPANE%%:*}"
+touch "$HSTUB/split-on-close"
+: > "$HSTUB/calls"
+hctl kill "$HRACE" 2>"$WORK/hrace.err" || fail "kill during a concurrent split failed: $(cat "$WORK/hrace.err")"
+[[ ! -e "$HSTUB/split-on-close" ]] || fail "race injection did not fire"
+python3 -c '
+import json, sys
+st = json.load(open(sys.argv[1])); w, ours = sys.argv[2], sys.argv[3]
+assert ours not in st["panes"], "our pane survived"
+assert w + ":p9" in st["panes"], "the concurrently split pane was closed"
+assert st["ws"][w]["panes"] == [w + ":p9"], st["ws"].get(w)
+' "$HSTUB/state.json" "$HRWS" "$HRPANE" || fail "race: wrong panes closed ($(cat "$HSTUB/calls"))"
+if grep -q 'workspace close' "$HSTUB/calls"; then fail "kill issued a workspace close: $(cat "$HSTUB/calls")"; fi
+ok "kill with a pane split into the workspace mid-kill closes only our pane (never a workspace close)"
 # Another task's pane survives every kill above.
 HBLOCK="$(sed -n 's/^handle: //p' <<<"$HBOUT")"
 [[ "$(hctl state "$HBLOCK")" == "blocked" ]] || fail "another task's herdr worker was disturbed by the kills"
@@ -1114,7 +1226,7 @@ printf '#!/bin/sh\necho %s\n' "$T3PIN" > "$HBIN/npm"; chmod +x "$HBIN/npm"
 printf '{"version":"%s","protocol":22}\n' "$HPIN" > "$WORK/latest.json"
 : > "$WORK/no-hosts.md"
 bump() {
-    env PATH="$HBIN:$PATH" HSTUB_DIR="$HSTUB" T3CODE_HOME="$WORK/t3home-bump" T3_BUMP_LOCAL_URL=http://127.0.0.1:9 \
+    env PATH="$HBIN:$PATH" HSTUB_DIR="$HSTUB" HERDR_PIN_FILE="$SB6/drivers/herdr.env" T3CODE_HOME="$WORK/t3home-bump" T3_BUMP_LOCAL_URL=http://127.0.0.1:9 \
         T3_BUMP_HOSTS_FILE="$WORK/no-hosts.md" T3_BUMP_HERDR_LATEST_URL="file://$WORK/latest.json" \
         "$SB6/bin/t3-bump.sh" "$@"
 }
@@ -1127,7 +1239,8 @@ echo 9.9.9 > "$HSTUB/version"
 rc=0; BOUT="$(bump check)" || rc=$?
 [[ $rc -eq 1 ]] && tail -1 <<<"$BOUT" | grep -q '^RESULT: DRIFT in herdr' \
     && grep -q 'DRIFT: local herdr 9.9.9 is AHEAD of pin' <<<"$BOUT" || fail "herdr drift -> exit $rc: $BOUT"
-rm -f "$HSTUB/version"; echo 23 > "$HSTUB/protocol"
+HPROTO="$(. "$SB6/drivers/herdr.env"; echo "$HERDR_PROTOCOL")"
+rm -f "$HSTUB/version"; echo $((HPROTO + 1)) > "$HSTUB/protocol"
 rc=0; BOUT="$(bump check)" || rc=$?
 rm -f "$HSTUB/protocol"
 [[ $rc -eq 1 ]] && tail -1 <<<"$BOUT" | grep -q 'DRIFT in herdr' || fail "herdr protocol drift -> exit $rc: $BOUT"
@@ -1152,9 +1265,32 @@ rc=0; T3_BUMP_SELFTEST=false bump herdr-to 0.9.6 >/dev/null 2>&1 || rc=$?
 rc=0; T3_BUMP_SELFTEST=true bump herdr-to 0.9.7 >/dev/null 2>&1 || rc=$?
 [[ $rc -eq 1 ]] && cmp -s "$SB6/drivers/herdr.env" "$WORK/herdr.env.before" || fail "herdr-to a version that is not installed must refuse"
 T3_BUMP_SELFTEST=true bump herdr-to 0.9.6 >/dev/null 2>&1 || fail "herdr-to with a green self-test failed"
-( . "$SB6/drivers/herdr.env"; [[ "$HERDR_VERSION" == 0.9.6 && "$HERDR_PROTOCOL" == 22 && "$HERDR_SCHEMA_SHA256" == "$NEW_SHA" ]] ) \
+( . "$SB6/drivers/herdr.env"; [[ "$HERDR_VERSION" == 0.9.6 && "$HERDR_PROTOCOL" == "$HPROTO" && "$HERDR_SCHEMA_SHA256" == "$NEW_SHA" ]] ) \
     || fail "herdr-to did not rewrite version/protocol/schema from the installed binary: $(grep ^HERDR "$SB6/drivers/herdr.env")"
 rm -f "$HSTUB/version" "$HSTUB/schema"
 ok "t3-bump herdr-to: refuses a version that is not installed; rewrites version/protocol/schema from the installed binary on green; restores on red"
+
+# The REAL bump path (FOLLOWUP-1 #3): herdr-to with its default self-test, on
+# a full kit copy, after "installing" a herdr whose version AND protocol differ
+# from the pin. The nested self-test's fake herdr reports the rewritten pin, so
+# it must pass. FLEET_SELFTEST_NESTED stops the nested run from recursing here.
+if [[ -z "${FLEET_SELFTEST_NESTED:-}" ]]; then
+    SB7="$WORK/kit-full"
+    mkdir -p "$SB7"
+    cp -R "$KIT_ROOT/bin" "$KIT_ROOT/drivers" "$KIT_ROOT/t3" "$SB7/"
+    OLD7="$(. "$SB7/drivers/herdr.env"; echo "$HERDR_VERSION/$HERDR_PROTOCOL")"
+    NEW7P="$(( $(. "$SB7/drivers/herdr.env"; echo "$HERDR_PROTOCOL") + 1 ))"
+    [[ "$OLD7" != "0.9.6/$NEW7P" ]] || fail "real-bump fixture: target equals the current pin"
+    echo 0.9.6 > "$HSTUB/version"; echo "$NEW7P" > "$HSTUB/protocol"; echo NEW-SCHEMA > "$HSTUB/schema"
+    rc=0
+    env -u T3_BUMP_SELFTEST -u HERDR_PIN_FILE PATH="$HBIN:$PATH" HSTUB_DIR="$HSTUB" FLEET_SELFTEST_NESTED=1 \
+        "$SB7/bin/t3-bump.sh" herdr-to 0.9.6 > "$WORK/realbump.log" 2>&1 || rc=$?
+    rm -f "$HSTUB/version" "$HSTUB/protocol" "$HSTUB/schema"
+    [[ $rc -eq 0 ]] || fail "herdr-to 0.9.6 with the REAL self-test failed (exit $rc): $(grep -E 'SELFTEST FAIL|RED|error' "$WORK/realbump.log" | head -5)"
+    grep -q '^SELFTEST PASS' "$WORK/realbump.log" || fail "real bump did not run the nested self-test"
+    ( . "$SB7/drivers/herdr.env"; [[ "$HERDR_VERSION" == 0.9.6 && "$HERDR_PROTOCOL" == "$NEW7P" && "$HERDR_SCHEMA_SHA256" == "$NEW_SHA" ]] ) \
+        || fail "real bump left pin $(grep ^HERDR "$SB7/drivers/herdr.env" | tr '\n' ' ')"
+    ok "t3-bump herdr-to 0.9.6 (protocol $NEW7P) passes the REAL nested self-test on a full kit copy (was pinned $OLD7)"
+fi
 
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub) verified" >&2
