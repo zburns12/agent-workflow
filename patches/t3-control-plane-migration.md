@@ -176,6 +176,7 @@ Required posture:
 **Phase 0 — Prep (no fleet impact)** — executed 2026-08-24, see `t3/` and Phase 0 findings below
 - [x] Pin T3 version (`t3@0.0.33`, latest stable; recorded in `t3/t3.env` and README); server posture scripted in `bin/t3-serve.sh`.
   - [x] Confirmed by Zach 2026-08-24: mobile connects via T3 Connect; the `*:3773` bind was reviewed and is deliberate/acceptable; claude-code and codex provider instances are configured on the real server (finding 5 prerequisite satisfied).
+    - **2026-11-12 — reversed (LYS-696):** the `*:3773` bind is no longer acceptable and is gone. Network access is off on the MacBook; the server binds `127.0.0.1:3773`; remote access is via Tailscale Serve. The 2026-08-24 line above is kept as the historical record.
 - [x] Install/pin t3code-threads shim (v0.2.0, commit `be33d4d`, installed at `~/.local/bin/t3code-threads`) — **shim is broken against the pinned server** (see Phase 0 findings); smoke test rebuilt on the direct WS client (`bin/t3-smoke.sh`) and passing: pinned server + project + thread creation against a scratch repo, zero provider cost.
 - [x] Write `launch-worker.sh` v2 behind a flag (`FLEET_CONTROL_PLANE=t3|cmux`, default cmux) — `bin/launch-worker.sh`. cmux path verified (delegates to dispatch.sh, v1 semantics unchanged); t3 path verified live: thread created, model pinned per tier, T3-created worktree on the right branch/base, worktree path read back from the shell snapshot (never computed), SP-7 failure-layer triage (transport/server/provider) exercised on real failures.
 

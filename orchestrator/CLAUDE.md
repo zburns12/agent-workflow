@@ -78,10 +78,13 @@ many T0–T2 subtasks — re-score each subtask individually.
    issue to In Progress, then dispatch.
 2. Dispatch — per task, follow the dispatch skill exactly: workers are
    launched ONLY via `~/code/agent-workflow/bin/launch-worker.sh`, which
-   creates the T3 thread and its isolated worktree. Never skip the
-   worktree; never let a worker run in a repo's main checkout. Your record
-   of a dispatch is the thread ID and worktree path the script prints —
-   worktree paths are read from launch output, never computed.
+   hands the launch to the selected backend driver (`drivers/`; T3 thread
+   or cmux worktree) and its isolated worktree. Never skip the worktree;
+   never let a worker run in a repo's main checkout; never invoke a driver
+   directly. Your record of a dispatch is the handle, thread ID and
+   worktree path the script prints — worktree paths are read from launch
+   output, never computed. Later state/output/prompt/kill go through
+   `bin/fleet-ctl.sh <op> <handle>`.
 3. Verify — when a worker reports done (or its thread goes idle), run the
    repo's gates.sh in the worktree yourself. Trust the worker's claim of
    green gates only after reproducing it.
