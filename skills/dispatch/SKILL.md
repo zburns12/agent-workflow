@@ -53,7 +53,7 @@ scripts so they cannot drift.
    The script resolves repo / tier / model / branch, then launches through
    a backend driver (`drivers/{backend}.sh`; contract in
    `drivers/_contract.sh`). Backend selection, in order: explicit
-   `FLEET_BACKEND=t3code|cmux` (or `mock`, self-test only); else the legacy
+   `FLEET_BACKEND=t3code|cmux|herdr` (or `mock`, self-test only); else the legacy
    `FLEET_CONTROL_PLANE=t3|cmux`; else the app you are running in — cmux
    environment (`CMUX_WORKSPACE_ID`) → cmux, T3 Code environment →
    t3code; else t3code. Add `--plan` to print the resolved plane / backend
@@ -74,6 +74,28 @@ scripts so they cannot drift.
    failure-layer triage (server / transport / provider): record it
    verbatim and STOP — no alternate launch paths, no direct provider CLI,
    no spec edits.
+
+   **herdr path** (`FLEET_BACKEND=herdr` only — never auto-detected) — the
+   script does the whole launch: worktree via `dispatch.sh` (origin's
+   default branch, no upstream), the spec copied to
+   `{worktree}/.agent/SPEC.md` for you, then a workspace + pane named
+   `{client}/{slug}` in herdr session `${FLEET_HERDR_SESSION:-fleet}`
+   (its headless server is started if needed, with a scrubbed
+   environment; the launch is REFUSED if the session's running server was
+   not started by the driver — e.g. by `herdr session attach fleet` from
+   your shell — because its environment would reach the worker: run
+   `herdr session stop fleet` and relaunch; never the `default`
+   session) running the tier's CLI (`claude` / `codex`) with `--model`
+   pinned, permission mode `${FLEET_HERDR_PERMISSION_MODE:-auto}`, and a
+   short opening prompt that points at `.agent/SPEC.md`. Record the
+   `handle: herdr:<session>/<pane>/<terminal>` line. Watch or answer the
+   worker with `herdr session attach fleet`. `session: … BLOCKED at
+   startup` means the agent is waiting on a human before its first turn —
+   usually claude's folder-trust dialog on a repo's first worktree, or a
+   permission prompt; attach and answer it. On a failed launch the
+   driver prints what exists (worktree, workspace, half-started agent)
+   and the `fleet-ctl.sh kill` line to stop it: record it and STOP, as
+   for t3. A `HERDR VERSION DRIFT` warning means `bin/t3-bump.sh check`.
 
    **cmux path** — the script cuts the worktree via `dispatch.sh` and
    prints the worktree path and the model pin; the launch itself is yours:
@@ -126,7 +148,19 @@ scripts so they cannot drift.
      archived, or its run failed; anything else (including an interrupted
      run) is `working` — the mapping table is in `drivers/t3code.sh`.
      t3code `output` prints the thread's transcript; `kill` stops the run
-     and archives the thread (worktree kept). Exit 3 means the backend
+     and archives the thread (worktree kept). herdr supports all four too,
+     but with herdr 0.9.5 claude/codex state is screen-heuristic, so it
+     answers `working` until the worker blocks (`blocked` = herdr
+     recognised an approval/question UI) or exits (`dead`); it never says
+     `done` for them — the inbox marker and the filesystem are your
+     completion signal. herdr `output` is the pane's last 1000 lines;
+     `prompt` refuses a turn over herdr's 1 MiB request cap (point the
+     worker at a file instead) and a blocked agent; `kill` closes the
+     agent's pane only (herdr drops the emptied workspace; a pane someone
+     split in survives; worktree kept). After a herdr server restart a
+     handle reads `dead` even if herdr resumed the conversation in the
+     restored pane — that resume drops the model pin; close it by hand.
+     Exit 3 means the backend
      does not support that operation yet — read it by hand instead: cmux
      `state` is unsupported, so `cmux read-screen` the pane and read what
      is actually on it. A pending permission prompt is not a silent
@@ -250,7 +284,8 @@ message asserts. (Zach may also nudge you manually — same procedure.)
    delete unmerged branches; pass --force only if Zach explicitly discards
    the work).
 5. Delete the remote branch once it is merged.
-6. Archive the T3 thread, or close the ephemeral cmux workspace, for the task.
+6. Archive the T3 thread, or close the ephemeral cmux workspace, for the task
+   (herdr: `bin/fleet-ctl.sh kill <handle>` if it is still open).
 7. Move the Linear issue to Done.
 
 Never close out a task Zach hasn't reviewed. An open task thread (T3) or
