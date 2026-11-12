@@ -9,19 +9,24 @@
 # backend-specific call; each control plane is one file in drivers/.
 #
 # Backend selection, in order:
-#   1. explicit FLEET_BACKEND=t3code|cmux|mock
+#   1. explicit FLEET_BACKEND=t3code|cmux|herdr|mock
 #   2. legacy FLEET_CONTROL_PLANE=t3|cmux (t3 -> t3code, cmux -> cmux)
 #   3. the app the orchestrator is running in — cmux env (CMUX_WORKSPACE_ID /
 #      CMUX_SURFACE_ID) -> cmux; T3 Code env (__CFBundleIdentifier
 #      com.t3tools.t3code) -> t3code
 #   4. default t3code
+# herdr is never auto-detected: it is selected by FLEET_BACKEND=herdr only.
 # Unknown backend or missing driver file -> exit 2.
 #   t3code — T3 thread with T3-owned worktree isolation and a hard model pin
 #            per tier (drivers/t3code.sh).
 #   cmux   — worktree cut, then hands back to the dispatch skill for
 #            workspace + pane launch (drivers/cmux.sh).
+#   herdr  — the full launch: worktree cut, then the tier's agent CLI started
+#            with its pinned model in a pane of the dedicated herdr session
+#            ${FLEET_HERDR_SESSION:-fleet} (drivers/herdr.sh; pin in
+#            drivers/herdr.env). Attach with `herdr session attach fleet`.
 #   mock   — no backend; proves the seam (drivers/mock.sh, bin/fleet-selftest.sh).
-# Both real planes give the same result: isolated worktree on
+# Every real plane gives the same result: isolated worktree on
 # agent/{client}-{slug}, pinned model per tier.
 #
 # stdout (for the orchestrator's ledger): `control-plane:` and `backend:`
@@ -30,8 +35,9 @@
 # `thread:`, `branch:`, `base:`, `model:`, `session:`, `next:` as the backend
 # provides them. Later operations on the worker go through bin/fleet-ctl.sh
 # with the handle.
-# --plan prints the resolved plane / backend / repo / tier / model and exits
-# 0 without touching anything.
+# --plan prints the resolved plane / backend / repo / tier / model (and, for
+# herdr, the session and permission mode it would use) and exits 0 without
+# touching anything.
 #
 # Usage:
 #   launch-worker.sh \
@@ -65,7 +71,7 @@ elif [[ -n "${FLEET_CONTROL_PLANE:-}" ]]; then
     case "$FLEET_CONTROL_PLANE" in
         t3)   FLEET_BACKEND=t3code ;;
         cmux) FLEET_BACKEND=cmux ;;
-        *)    echo "error: FLEET_CONTROL_PLANE must be 'cmux' or 't3' (got '$FLEET_CONTROL_PLANE'); prefer FLEET_BACKEND=t3code|cmux|mock" >&2; exit 2 ;;
+        *)    echo "error: FLEET_CONTROL_PLANE must be 'cmux' or 't3' (got '$FLEET_CONTROL_PLANE'); prefer FLEET_BACKEND=t3code|cmux|herdr|mock" >&2; exit 2 ;;
     esac
     BACKEND_SOURCE="explicit FLEET_CONTROL_PLANE (legacy)"
 elif [[ -n "${CMUX_WORKSPACE_ID:-}${CMUX_SURFACE_ID:-}" ]]; then
@@ -126,6 +132,10 @@ if [[ "$PLAN_ONLY" == 1 ]]; then
     echo "tier: $TIER -> ${INSTANCE}/${MODEL}"
     echo "branch: agent/${CLIENT}-${SLUG}"
     echo "spec: $SPEC"
+    if [[ "$FLEET_BACKEND" == "herdr" ]]; then
+        echo "herdr-session: ${FLEET_HERDR_SESSION:-fleet}"
+        echo "herdr-permission-mode: ${FLEET_HERDR_PERMISSION_MODE:-auto}"
+    fi
     exit 0
 fi
 [[ -n "$INSTANCE" && -n "$MODEL" ]] || { echo "error: unresolved provider/model pin for tier $TIER" >&2; exit 1; }

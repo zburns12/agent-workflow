@@ -8,6 +8,19 @@ produces the same result on
 either: isolated worktree, pinned model, same skills, same gates, same
 close-out. History: `patches/t3-control-plane-migration.md`.
 
+**herdr (third backend, under audition for LYS-700).** Selected only by an
+explicit `FLEET_BACKEND=herdr` — never auto-detected. It does the full
+launch: worktree via `bin/dispatch.sh`, then the tier's agent CLI (`claude`
+/ `codex`) with its pinned `--model` and permission mode
+`${FLEET_HERDR_PERMISSION_MODE:-auto}` in a pane of the dedicated herdr
+session `${FLEET_HERDR_SESSION:-fleet}` (headless server started on demand;
+never the `default` session). Watch or answer it with
+`herdr session attach fleet`; `bin/fleet-ctl.sh` supports all four
+operations on `herdr:` handles. With herdr 0.9.5, claude/codex state is
+screen-heuristic, so `state` reads `working` until the worker blocks or
+exits — it never reports `done` (mapping table in `drivers/herdr.sh`). Pin:
+`drivers/herdr.env`.
+
 Everything for Zach's agentic development system: per-repo agent standards
 (formerly phase 1), and the dispatch/intake fleet machinery (formerly
 phase 2). Kit directories were promoted to the repo root in the 2026-08
@@ -29,13 +42,15 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   verdict schema in `codex-audit.schema.json`), `dispatch.sh` (cmux
   fallback worktree creation), `fleet-ctl.sh` (state / output / prompt /
   kill on a launched worker, by handle), `fleet-selftest.sh` (mock-backend
-  proof of the driver seam, the t3code state mapping, and the t3code driver
-  against a stub WS client; run by `gates.sh`), `t3-bump.sh` (T3 pin drift
-  check and smoke-tested pin bump — see "T3 pin" below)
+  proof of the driver seam, the t3code and herdr state mappings, the t3code
+  driver against a stub WS client and the herdr driver against a fake
+  `herdr`; run by `gates.sh`), `t3-bump.sh` (T3 and herdr pin drift check
+  and pin bumps — see "Pins" below)
 - `drivers/` — one file per control-plane backend (`t3code.sh`, `cmux.sh`,
-  `mock.sh`) behind the five-operation fleet driver contract defined in
-  `drivers/_contract.sh` (spawn / prompt / state / output / kill, handle
-  format, exit codes, launch-path guard)
+  `herdr.sh`, `mock.sh`) behind the five-operation fleet driver contract
+  defined in `drivers/_contract.sh` (spawn / prompt / state / output / kill,
+  handle format, exit codes, launch-path guard); `herdr.env` is the herdr
+  version / protocol / API-schema pin
 - `gates.sh` — this kit's own gates: syntax checks + the driver self-test
 - `ci/agent-ci.yml` — CI for agent-written branches; install at
   `.github/workflows/agent-ci.yml` per repo, trimmed per tier
@@ -72,23 +87,29 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
 - `archive/` — completed task artifacts (specs, summaries) and
   `phase1-bootstrap.md`, the historical one-shot bootstrap spec
 
-## T3 pin (weekly)
+## Pins (weekly): T3 and herdr
 
 The T3 Code desktop app auto-updates; the WS contract is not stable across
 versions, so `t3/t3.env` pins `T3_VERSION` and follows the desktop app
-deliberately. Once a week (a habit — nothing is scheduled):
+deliberately. herdr has no version pin of its own, so `drivers/herdr.env`
+pins `HERDR_VERSION`, the socket protocol and a sha256 of
+`herdr api schema --json`, and each host is held at that version
+(`computers.md`). Once a week (a habit — nothing is scheduled):
 
 ```
-bin/t3-bump.sh check          # pin vs local server, npm latest, remote hosts
-bin/t3-bump.sh to <version>   # on a branch: rewrite pin, smoke, restore on red
+bin/t3-bump.sh check                # both tools: pin vs local, latest, remote hosts
+bin/t3-bump.sh to <version>         # T3, on a branch: rewrite pin, smoke, restore on red
+bin/t3-bump.sh herdr-to <version>   # herdr, on a branch, after installing it locally:
+                                    # re-pin from the installed binary, self-test, restore on red
 ```
 
-`check` exits 0 when the pin matches the local server and 1 on drift (the
-last line says which way). After a green `to`, follow the steps it prints:
+`check` exits 0 when both pins match, 1 on drift in either tool (the last
+line names which), 3 when a local version cannot be read. After a green `to`, follow the steps it prints:
 re-mint the token (`bin/t3-serve.sh token --store` — tokens are only
 accepted by the t3 version that minted them), restart remote servers
 (`computers.md`), commit on the branch. Between bumps,
-`drivers/t3code.sh spawn` warns loudly on drift but never refuses.
+`drivers/t3code.sh spawn` warns loudly on drift but never refuses;
+`drivers/herdr.sh spawn` does the same for herdr (`HERDR VERSION DRIFT`).
 
 ## One-time machine setup
 

@@ -5,7 +5,7 @@
 # spawn: workers launch only via bin/launch-worker.sh.
 #
 # The driver is resolved from the handle's prefix (`t3code:…`, `cmux:…`,
-# `mock:…`) — the handle launch-worker.sh printed — so FLEET_BACKEND is never
+# `herdr:…`, `mock:…`) — the handle launch-worker.sh printed — so FLEET_BACKEND is never
 # consulted here.
 #
 # Usage:

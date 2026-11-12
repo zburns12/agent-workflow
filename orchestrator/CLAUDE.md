@@ -84,11 +84,21 @@ many T0–T2 subtasks — re-score each subtask individually.
    directly. Your record of a dispatch is the handle, thread ID and
    worktree path the script prints — worktree paths are read from launch
    output, never computed. Later state/output/prompt/kill go through
-   `bin/fleet-ctl.sh <op> <handle>` — supported for t3code handles
-   (`state` answers working | blocked | done | dead; `done` is a claim to
-   verify), unsupported (exit 3) for cmux, which you read with
-   `cmux read-screen`. A `T3 VERSION DRIFT` warning at launch means run
-   `bin/t3-bump.sh check` and tell Zach; it does not block the launch.
+   `bin/fleet-ctl.sh <op> <handle>` — supported for t3code and herdr
+   handles (`state` answers working | blocked | done | dead; `done` is a
+   claim to verify), unsupported (exit 3) for cmux, which you read with
+   `cmux read-screen`. A `T3 VERSION DRIFT` or `HERDR VERSION DRIFT`
+   warning at launch means run `bin/t3-bump.sh check` and tell Zach; it
+   does not block the launch.
+   herdr backend (LYS-699/700 audition): only with an explicit
+   `FLEET_BACKEND=herdr` — it is never auto-detected. It does the full
+   launch (worktree + agent in a pane of herdr session `fleet`, override
+   with `FLEET_HERDR_SESSION`); watch or answer a worker with
+   `herdr session attach fleet`. Its `state` never reports `done` for
+   claude/codex at herdr 0.9.5 (screen heuristics only) — completion comes
+   from the inbox marker and the filesystem, as always. A `BLOCKED at
+   startup` launch line is usually claude's folder-trust dialog on the
+   first worktree of a repo: attach and answer it.
 3. Verify — when a worker reports done (or its thread goes idle), run the
    repo's gates.sh in the worktree yourself. Trust the worker's claim of
    green gates only after reproducing it.
