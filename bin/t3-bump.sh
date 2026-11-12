@@ -37,8 +37,19 @@ export T3CODE_THREADS_TOKEN="${T3CODE_THREADS_TOKEN:-t3-bump-no-token-needed}"
 # shellcheck source=../t3/t3.env
 source "$ENV_FILE"
 
+# shellcheck source=../drivers/_contract.sh
+source "$KIT_ROOT/drivers/_contract.sh"
+fleet_valid_port "$T3_PORT" || { echo "error: T3_PORT in t3/t3.env is not a valid port ('$T3_PORT')" >&2; exit 2; }
 LOCAL_URL="${T3_BUMP_LOCAL_URL:-http://127.0.0.1:${T3_PORT}}"
 LOCAL_URL="${LOCAL_URL%/}"
+# The hook carries a port too: scheme://host[:port] only, and a port must be
+# canonical decimal (same rule as t3-smoke.sh's SMOKE_PORT).
+if [[ ! "$LOCAL_URL" =~ ^https?://([A-Za-z0-9.-]+|\[[0-9A-Fa-f:]+\])(:([^/]*))?$ ]] \
+    || { [[ -n "${BASH_REMATCH[2]}" ]] && ! fleet_valid_port "${BASH_REMATCH[3]}"; }; then
+    echo "error: T3_BUMP_LOCAL_URL must be scheme://host[:port] with a decimal port 1-65535, no leading zeros (got '$LOCAL_URL')" >&2
+    exit 2
+fi
+# SMOKE_PORT is passed through to bin/t3-smoke.sh, which validates it the same way.
 HOSTS_FILE="${T3_BUMP_HOSTS_FILE:-$KIT_ROOT/computers.md}"
 SMOKE="${T3_BUMP_SMOKE:-$KIT_ROOT/bin/t3-smoke.sh}"
 

@@ -41,9 +41,17 @@ export T3CODE_THREADS_TOKEN="${T3CODE_THREADS_TOKEN:-smoke-placeholder-not-a-tok
 source "$KIT_ROOT/t3/t3.env"
 WS_CLIENT="$KIT_ROOT/t3/ws-client.mjs"
 CTL="$KIT_ROOT/bin/fleet-ctl.sh"
+# shellcheck source=../drivers/_contract.sh
+source "$KIT_ROOT/drivers/_contract.sh"
 
 SMOKE_PORT="${SMOKE_PORT:-3774}"
-[[ "$SMOKE_PORT" != "3773" && "$SMOKE_PORT" != "$T3_PORT" ]] || { echo "SMOKE FAIL: refusing to use the live port $SMOKE_PORT" >&2; exit 1; }
+# Canonical decimal only (no leading zero, digits only), then compared
+# numerically: `03773` must not slip past as "not 3773".
+fleet_valid_port "$SMOKE_PORT" || { echo "SMOKE FAIL: SMOKE_PORT must be a decimal port 1-65535 without leading zeros (got '$SMOKE_PORT')" >&2; exit 1; }
+fleet_valid_port "$T3_PORT" || { echo "SMOKE FAIL: T3_PORT in t3/t3.env is not a valid port ('$T3_PORT')" >&2; exit 1; }
+if (( 10#$SMOKE_PORT == 3773 || 10#$SMOKE_PORT == 10#$T3_PORT )); then
+    echo "SMOKE FAIL: refusing to use the live port $SMOKE_PORT" >&2; exit 1
+fi
 KEEP="${1:-}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/t3-smoke.XXXXXX")"
 WORK="$(cd "$WORK" && pwd -P)"
@@ -58,14 +66,20 @@ cleanup() {
     if [[ -n "$SERVER_PID" ]]; then
         pkill -P "$SERVER_PID" 2>/dev/null || true
         kill "$SERVER_PID" 2>/dev/null || true
+        # The launcher forwards SIGTERM to the server binary and exits with it:
+        # wait (bounded) so no scratch server outlives the script.
+        for _ in $(seq 1 20); do
+            kill -0 "$SERVER_PID" 2>/dev/null || break
+            sleep 0.5
+        done
+        lsof -nP -iTCP:"$SMOKE_PORT" -sTCP:LISTEN >/dev/null 2>&1 \
+            && echo "warn: something still listens on scratch port $SMOKE_PORT after teardown" >&2
     fi
     if [[ "$KEEP" != "--keep" ]]; then rm -rf "$WORK"; else echo "kept: $WORK" >&2; fi
 }
 trap cleanup EXIT
 
 # Same isolation as the drivers: git -C must mean the scratch repo.
-# shellcheck source=../drivers/_contract.sh
-source "$KIT_ROOT/drivers/_contract.sh"
 isolate_git
 unset FLEET_BACKEND FLEET_CONTROL_PLANE FLEET_DRIVER_CALLER
 

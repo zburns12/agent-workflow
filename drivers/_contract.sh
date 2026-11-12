@@ -177,3 +177,11 @@ isolate_git() {
         GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE \
         GIT_PREFIX GIT_CONFIG_PARAMETERS
 }
+
+# fleet_valid_port VALUE — true when VALUE is a canonical decimal TCP port
+# (1-65535, digits only, no leading zero). Callers then compare it
+# NUMERICALLY: a string compare lets `03773` past a "not the live port" guard
+# while curl still connects to 3773.
+fleet_valid_port() {
+    [[ "${1:-}" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 ))
+}
