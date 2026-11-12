@@ -160,3 +160,20 @@ fleet_parse_spawn_args() {
         exit "$FLEET_EXIT_USAGE"
     fi
 }
+
+# isolate_git — clear every repository-selection variable git honours, so
+# `git -C <dir>` really means <dir>. Inherited GIT_DIR / GIT_WORK_TREE (a git
+# hook, `git rebase --exec`, a user shell) would otherwise point init / add /
+# commit / worktree add at the LIVE repository; -C does not override them.
+# The one copy: every driver and bin/dispatch.sh call it before any git
+# command. bin/fleet-selftest.sh keeps its own, because it cannot rely on the
+# code under test for its own isolation.
+isolate_git() {
+    local vars
+    vars="$(git rev-parse --local-env-vars 2>/dev/null || true)"
+    # shellcheck disable=SC2086
+    [[ -n "$vars" ]] && unset $vars
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+        GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE \
+        GIT_PREFIX GIT_CONFIG_PARAMETERS
+}

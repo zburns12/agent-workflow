@@ -19,6 +19,7 @@ set -euo pipefail
 KIT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # shellcheck source=_contract.sh
 source "$KIT_ROOT/drivers/_contract.sh"
+isolate_git
 
 OP="${1:-}"
 [[ $# -gt 0 ]] && shift
