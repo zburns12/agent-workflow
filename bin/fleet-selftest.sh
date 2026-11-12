@@ -285,32 +285,59 @@ map() {
     # shellcheck source=../drivers/t3code.sh
     ( source "$KIT_ROOT/drivers/t3code.sh"; t3code_map_state "$@" )
 }
-expect_map() {   # expect_map WANT FOUND ARCHIVED DELETED STATUS BLOCKING AUTORESUME
+expect_map() {   # expect_map WANT FOUND ARCHIVED DELETED STATUS REQ_KIND REQ_BLOCKING AUTORESUME [TASK...]
     local want="$1" got; shift
     got="$(map "$@")"
     [[ "$got" == "$want" ]] || fail "t3code_map_state $* -> '$got', expected '$want'"
 }
 for st in $T3_STATUSES; do
     case "$st" in completed) want=done ;; failed) want=dead ;; *) want=working ;; esac
-    expect_map "$want" true false false "$st" false false
+    expect_map "$want" true false false "$st" "" true false
     grep -qE "^#[[:space:]]+${st}[[:space:]]" "$KIT_ROOT/drivers/t3code.sh" \
         || fail "drivers/t3code.sh mapping table comment does not list status '$st'"
 done
 ok "all 11 statuses: completed -> done, failed -> dead, the other 9 -> working; each listed in the driver's table"
-expect_map working true false false "" false false
-expect_map working true false false frobnicated false false
+expect_map working true false false "" "" true false
+expect_map working true false false frobnicated "" true false
 ok "empty / unknown status -> working"
-expect_map blocked true false false running true false
-expect_map blocked true false false completed true false
-expect_map working true false false running false false
-ok "blocking pendingRuntimeRequest -> blocked (even over completed); non-blocking -> status"
-expect_map working true false false failed false true
+# Request kinds (upstream agentAwareness.ts resolveThreadAwarenessPhaseV2:
+# every pending kind except auth_refresh is waiting on the user).
+for kind in command file-read file-change mcp-elicitation permission dynamic_tool_call user_input; do
+    expect_map blocked true false false running "$kind" true false
+done
+expect_map blocked true false false completed command true false
+ok "user request kinds (command, file-read, file-change, mcp-elicitation, permission, dynamic_tool_call, user_input) -> blocked, even over completed"
+expect_map working true false false running auth_refresh true false
+expect_map done true false false completed auth_refresh true false
+ok "auth_refresh request -> falls through to status (running -> working, completed -> done), never blocked"
+expect_map working true false false running frobnicated_kind true false
+ok "unknown request kind -> falls through (working), never guessed blocked"
+expect_map working true false false running user_input false false
+ok "non-blocking (async) request -> falls through to status"
+# Background work (upstream backgroundWorkHoldsCompletion).
+expect_map working true false false completed "" true false subagent:false
+expect_map working true false false completed "" true false background_task:false
+expect_map working true false false completed "" true false command:true
+expect_map working true false false completed "" true false monitor:true
+expect_map working true false false completed "" true false command:false subagent:false
+ok "completed + subagent / background_task / awaited command or monitor -> working (holds completion)"
+expect_map done true false false completed "" true false command:false
+expect_map done true false false completed "" true false monitor:false
+expect_map done true false false completed "" true false command:false monitor:false
+ok "completed + only un-awaited command / monitor (dev server, watchdog) -> done"
+expect_map working true false false failed "" true true
 ok "failed with an auto-resuming usage-limit recovery -> working"
-expect_map dead false false false running false false
-expect_map dead true true false completed false false
-expect_map dead true false true running true false
-expect_map dead "" "" "" "" "" ""
+expect_map dead false false false running "" true false
+expect_map dead true true false completed "" true false
+expect_map dead true false true running command true false
+expect_map dead "" "" "" "" "" "" ""
 ok "missing / archived / deleted thread -> dead, whatever its status"
+# shellcheck source=../drivers/_contract.sh
+( source "$KIT_ROOT/drivers/_contract.sh"
+  for good in 1 3774 65535; do fleet_valid_port "$good" || exit 1; done
+  for bad in 0 03773 00 70000 65536 abc "3774 " +3774 0x0EBD ""; do fleet_valid_port "$bad" && exit 1; done
+  exit 0 ) || fail "fleet_valid_port accepts a non-canonical port or rejects a valid one"
+ok "fleet_valid_port: canonical decimal 1-65535 only (03773, 0x.., +n, spaces rejected)"
 
 echo "== 10. drivers/t3code.sh against a stub ws-client (sandbox, no socket)" >&2
 # Real launch-worker.sh / fleet-ctl.sh / t3code.sh; t3/ws-client.mjs replaced by
@@ -333,7 +360,8 @@ appendFileSync(`${dir}/calls`, `${sub} ${rest.join(" ")}\n`);
 const tf = rest.indexOf("--text-file");
 if (tf >= 0) appendFileSync(`${dir}/calls`, `text: ${readFileSync(rest[tf + 1], "utf8")}\n`);
 if (existsSync(`${dir}/${sub}.json`)) process.stdout.write(readFileSync(`${dir}/${sub}.json`, "utf8"));
-process.exit(existsSync(`${dir}/${sub}.rc`) ? Number(readFileSync(`${dir}/${sub}.rc`, "utf8")) : 0);
+// exitCode, not process.exit(): exiting would truncate a large write to a pipe.
+process.exitCode = existsSync(`${dir}/${sub}.rc`) ? Number(readFileSync(`${dir}/${sub}.rc`, "utf8")) : 0;
 STUBJS
 chmod +x "$SB3"/bin/*.sh "$SB3"/drivers/*.sh
 PIN="$(. "$SB3/t3/t3.env"; echo "$T3_VERSION")"
@@ -398,6 +426,12 @@ expect_t3state dead "failed run" '{"found":true,"archived":false,"deleted":false
 expect_t3state working "failed run, usage-limit auto-resume pending" '{"found":true,"archived":false,"deleted":false,"status":"failed","pendingRuntimeRequest":null,"autoResumePending":true}'
 expect_t3state dead "archived thread" '{"found":true,"archived":true,"deleted":false,"status":"completed","pendingRuntimeRequest":null}'
 expect_t3state dead "thread missing" '{"threadId":"thread-stub-1","found":false}'
+expect_t3state working "auth_refresh request is not a user wait" '{"found":true,"archived":false,"deleted":false,"status":"running","pendingRuntimeRequest":{"kind":"auth_refresh","blocking":true}}'
+expect_t3state working "unknown request kind" '{"found":true,"archived":false,"deleted":false,"status":"running","pendingRuntimeRequest":{"kind":"future_kind","blocking":true}}'
+expect_t3state blocked "permission request" '{"found":true,"archived":false,"deleted":false,"status":"running","pendingRuntimeRequest":{"kind":"permission","blocking":true}}'
+expect_t3state working "completed run with a running subagent" '{"found":true,"archived":false,"deleted":false,"status":"completed","pendingRuntimeRequest":null,"pendingBackgroundTasks":[{"kind":"command","awaited":false},{"kind":"subagent","awaited":false}]}'
+expect_t3state working "completed run with an awaited command" '{"found":true,"archived":false,"deleted":false,"status":"completed","pendingRuntimeRequest":null,"pendingBackgroundTasks":[{"kind":"command","awaited":true}]}'
+expect_t3state done "completed run with only a dev-server command" '{"found":true,"archived":false,"deleted":false,"status":"completed","pendingRuntimeRequest":null,"pendingBackgroundTasks":[{"kind":"command","awaited":false},{"kind":"monitor","awaited":false}]}'
 echo 1 > "$STUB/thread-state.rc"
 rc=0; t3run "$SB3/bin/fleet-ctl.sh" state "$H3" >/dev/null 2>&1 || rc=$?
 [[ $rc -eq 1 ]] || fail "t3code state with the backend call failing -> exit $rc, expected 1 (never a guessed state)"
@@ -424,6 +458,26 @@ stub thread-output '{"threadId":"thread-stub-1","found":false}'
 rc=0; t3run "$SB3/bin/fleet-ctl.sh" output "$H3" >/dev/null 2>&1 || rc=$?
 [[ $rc -eq 1 ]] || fail "output of a missing thread -> exit $rc, expected 1"
 ok "output renders user/assistant/tool items and pending turns, hides reasoning; missing thread -> exit 1"
+# A transcript larger than ARG_MAX (1 MiB on macOS) must render: ws-client
+# responses reach python on stdin, never argv.
+python3 -c '
+import json, sys
+big = "x" * 1_700_000
+print(json.dumps({"threadId": "thread-stub-1", "found": True, "title": "big", "runs": [],
+    "items": [{"type": "assistant_message", "status": "completed", "text": big},
+              {"type": "user_message", "status": "completed", "text": "BIG-END-MARKER"}]}))
+' > "$STUB/thread-output.json"
+BIG_BYTES="$(wc -c < "$STUB/thread-output.json" | tr -d ' ')"
+(( BIG_BYTES > 1500000 )) || fail "big transcript fixture is only $BIG_BYTES bytes"
+# Control: the same JSON as one argv really does exceed the limit here.
+if python3 -c 'pass' "$(cat "$STUB/thread-output.json")" 2>/dev/null; then
+    fail "control: a ${BIG_BYTES}-byte argv did not fail — this check proves nothing"
+fi
+BIGOUT="$WORK/big-output.txt"
+t3run "$SB3/bin/fleet-ctl.sh" output "$H3" > "$BIGOUT" || fail "output of a ${BIG_BYTES}-byte transcript failed"
+tail -1 "$BIGOUT" | grep -qx 'BIG-END-MARKER' || fail "big transcript truncated"
+(( $(wc -c < "$BIGOUT") > 1700000 )) || fail "big transcript body missing"
+ok "output renders a ${BIG_BYTES}-byte transcript (control: the same JSON as argv fails with ARG_MAX)"
 expect_rc 2 "t3code handle with a malformed id" t3run "$SB3/bin/fleet-ctl.sh" state 't3code:bad id;rm'
 expect_rc 4 "t3code driver state invoked directly" env -u FLEET_DRIVER_CALLER "$SB3/drivers/t3code.sh" state "$H3"
 

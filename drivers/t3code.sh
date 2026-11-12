@@ -31,11 +31,17 @@
 #   thread not in either snapshot (never existed / deleted) ...... dead
 #   archivedAt set, or found only among archived threads ......... dead
 #   deletedAt set ................................................ dead
-#   pendingRuntimeRequest present and blocking != false .......... blocked
-#     (kinds: command, file-read, file-change, mcp-elicitation,
-#      permission, dynamic_tool_call, user_input, auth_refresh — every one
-#      is the provider/agent asking a human; blocking:false means an async
-#      question the run keeps working past -> fall through)
+#   pendingRuntimeRequest of a USER kind, blocking != false ...... blocked
+#     user kinds (positively listed): command, file-read, file-change,
+#     mcp-elicitation, permission, dynamic_tool_call, user_input — the
+#     kinds upstream's agent awareness reports as waiting_for_approval /
+#     waiting_for_input (packages/shared/src/agentAwareness.ts
+#     resolveThreadAwarenessPhaseV2).
+#     auth_refresh -> fall through: upstream excludes it ("does not present
+#     authentication refreshes as user approvals" -> running).
+#     any other / unknown kind -> fall through (never guessed).
+#     blocking:false = an async question the run keeps working past -> fall
+#     through.
 #   status (OrchestrationV2ShellThreadStatus = "idle" + RunStatus):
 #     idle         no run yet ..................................... working
 #     preparing    worktree/setup before the provider turn ........ working
@@ -47,6 +53,11 @@
 #                  "waiting" until the checkpoint lands) — NOT a user
 #                  wait ........................................... working
 #     completed    run finished and finalized ..................... done
+#                  …unless pendingBackgroundTasks holds completion —
+#                  upstream backgroundWorkHoldsCompletion: some task
+#                  with awaited === true, or of kind subagent /
+#                  background_task (command / monitor hold only when
+#                  awaited) .......................................... working
 #     interrupted  stopped by a user/orchestrator interrupt; the
 #                  thread still takes turns — not a completion,
 #                  not an error ................................... working
@@ -60,20 +71,42 @@
 #     anything else, or empty ..................................... working
 # `done` is only a claim: verify SUMMARY.md, git log and gates first.
 
-# t3code_map_state FOUND ARCHIVED DELETED STATUS BLOCKING AUTORESUME
-# Pure function of the shell-row fields (booleans as true/false); prints one
+# t3code_background_holds TASK... — upstream backgroundWorkHoldsCompletion
+# (packages/shared/src/orchestrationV2PendingBackgroundWork.ts). Each TASK is
+# `kind:awaited` from pendingBackgroundTasks (awaited = true|false). True when
+# any task is awaited, or is a subagent / background_task.
+t3code_background_holds() {
+    local task kind awaited
+    for task in "$@"; do
+        kind="${task%%:*}" awaited="${task#*:}"
+        [[ "$awaited" == "true" ]] && return 0
+        case "$kind" in subagent|background_task) return 0 ;; esac
+    done
+    return 1
+}
+
+# t3code_map_state FOUND ARCHIVED DELETED STATUS REQ_KIND REQ_BLOCKING
+#                  AUTORESUME [TASK...]
+# Pure function of the shell-row fields (booleans as true/false; REQ_KIND
+# empty = no pending request; TASK as in t3code_background_holds); prints one
 # contract word. No socket, no environment — bin/fleet-selftest.sh feeds it
-# every contract status plus unknown/empty values.
+# every contract status, request kind and task shape plus unknown/empty values.
 t3code_map_state() {
-    local found="${1:-}" archived="${2:-}" deleted="${3:-}" status="${4:-}" blocking="${5:-}" autoresume="${6:-}"
+    local found="${1:-}" archived="${2:-}" deleted="${3:-}" status="${4:-}" \
+        req_kind="${5:-}" req_blocking="${6:-}" autoresume="${7:-}"
+    shift $(( $# < 7 ? $# : 7 ))
     if [[ "$found" != "true" || "$archived" == "true" || "$deleted" == "true" ]]; then
         echo dead; return 0
     fi
-    if [[ "$blocking" == "true" ]]; then
-        echo blocked; return 0
+    if [[ "$req_blocking" != "false" ]]; then
+        case "$req_kind" in
+            command|file-read|file-change|mcp-elicitation|permission|dynamic_tool_call|user_input)
+                echo blocked; return 0 ;;
+        esac   # "", auth_refresh, unknown kinds: fall through
     fi
     case "$status" in
-        completed) echo done ;;
+        completed)
+            if t3code_background_holds "$@"; then echo working; else echo done; fi ;;
         failed)
             if [[ "$autoresume" == "true" ]]; then echo working; else echo dead; fi ;;
         *) echo working ;;   # idle preparing queued starting running waiting
@@ -125,27 +158,40 @@ export T3_WS_URL T3CODE_THREADS_TOKEN
 WS_CLIENT="$KIT_ROOT/t3/ws-client.mjs"
 
 # json_field JSON KEY — print one top-level field ('' for null/missing;
-# booleans as true/false).
+# booleans as true/false). JSON goes to python on stdin, never argv: a large
+# ws-client response must not hit ARG_MAX.
 json_field() {
     python3 -c '
 import json, sys
-v = json.loads(sys.argv[1]).get(sys.argv[2])
+v = json.load(sys.stdin).get(sys.argv[1])
 print("" if v is None else ("true" if v is True else "false" if v is False else v))
-' "$1" "$2"
+' "$2" <<<"$1"
 }
 
 case "$OP" in
 state)
     OUT="$(node "$WS_CLIENT" thread-state --thread-id "$THREAD_ID")" \
         || { echo "error: t3code state: ws-client thread-state failed for $THREAD_ID" >&2; exit 1; }
-    BLOCKING="$(python3 -c '
-import json, sys
-p = json.loads(sys.argv[1]).get("pendingRuntimeRequest")
-print("true" if p is not None and p.get("blocking") is not False else "false")
-' "$OUT")"
-    t3code_map_state "$(json_field "$OUT" found)" "$(json_field "$OUT" archived)" \
-        "$(json_field "$OUT" deleted)" "$(json_field "$OUT" status)" "$BLOCKING" \
-        "$(json_field "$OUT" autoResumePending)"
+    # One line of fields; task tokens are kind:awaited with whitespace and
+    # colons stripped from kind so the token stays one word.
+    FIELDS="$(python3 -c '
+import json, re, sys
+d = json.load(sys.stdin)
+b = lambda v: "true" if v is True else "false"
+p = d.get("pendingRuntimeRequest") or {}
+kind = re.sub(r"[^A-Za-z0-9_-]", "", str(p.get("kind") or "")) or "-"
+blocking = "false" if p.get("blocking") is False else "true"
+status = re.sub(r"[^A-Za-z0-9_-]", "", str(d.get("status") or "")) or "-"
+tasks = ["%s:%s" % (re.sub(r"[^A-Za-z0-9_-]", "", str(t.get("kind") or "")) or "unknown", b(t.get("awaited")))
+         for t in (d.get("pendingBackgroundTasks") or [])]
+print(" ".join([b(d.get("found")), b(d.get("archived")), b(d.get("deleted")), status,
+                kind, blocking, b(d.get("autoResumePending"))] + tasks))
+' <<<"$OUT")"
+    # shellcheck disable=SC2086  # deliberate word split of sanitized tokens
+    set -- $FIELDS
+    [[ "$4" == "-" ]] && set -- "$1" "$2" "$3" "" "${@:5}"
+    [[ "$5" == "-" ]] && set -- "$1" "$2" "$3" "$4" "" "${@:6}"
+    t3code_map_state "$@"
     exit 0
     ;;
 output)
@@ -153,7 +199,7 @@ output)
         || { echo "error: t3code output: ws-client thread-output failed for $THREAD_ID" >&2; exit 1; }
     python3 -c '
 import json, sys
-d = json.loads(sys.argv[1])
+d = json.load(sys.stdin)
 handle = "t3code:" + d["threadId"]
 if not d.get("found"):
     sys.stderr.write("error: no such thread: %s\n" % handle)
@@ -163,8 +209,6 @@ runs = d.get("runs") or []
 if runs:
     print("runs: " + ", ".join("#%s %s" % (r.get("ordinal"), r.get("status")) for r in runs))
 items = d.get("items") or []
-if not items:
-    items = [{"type": m["role"] + "_message", "text": m.get("text")} for m in d.get("messages") or []]
 for it in items:
     t = it.get("type")
     if t == "reasoning":
@@ -177,7 +221,7 @@ for it in items:
     else:
         detail = it.get("message") or it.get("command") or it.get("title") or it.get("text") or ""
         print("[%s%s] %s" % (t, (" " + it["status"]) if it.get("status") else "", str(detail).strip()))
-' "$OUT"
+' <<<"$OUT"
     exit $?
     ;;
 prompt)

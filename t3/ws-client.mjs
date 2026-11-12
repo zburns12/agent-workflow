@@ -32,7 +32,7 @@
 //                                          worktree workspace strategy + first
 //                                          message (spec as prompt)
 //   thread-state   --thread-id ID           one thread's shell row, normalised
-//   thread-output  --thread-id ID           one thread's transcript (messages + items)
+//   thread-output  --thread-id ID           one thread's transcript: turn items in order, then queued messages (each text once)
 //   send-turn      --thread-id ID (--text T | --text-file F)
 //                                          follow-up user message on an existing
 //                                          thread, keeping its model selection
@@ -277,6 +277,11 @@ function threadState(found, threadId) {
     activeRunId: th.activeRunId ?? null,
     latestRunId: th.latestRunId ?? null,
     pendingRuntimeRequest: th.pendingRuntimeRequest ?? null,
+    // Background work the run left going; drivers/t3code.sh applies upstream's
+    // backgroundWorkHoldsCompletion to it before calling a completed run done.
+    pendingBackgroundTasks: (th.pendingBackgroundTasks ?? []).map((t) => ({
+      kind: t.kind ?? null, awaited: t.awaited === true,
+    })),
     lastError: th.lastError ?? null,
     lastErrorClass: th.lastErrorClass ?? null,
     // The server will resume the latest run by itself (usage-limit recovery).
@@ -417,11 +422,9 @@ async function main() {
           items.push({ type: `${m.role}_message`, status: "pending", title: null, text: m.text,
             message: null, command: null, at: m.createdAt ?? null });
         }
-        const messages = (proj.messages ?? []).map((m) => ({
-          role: m.role, text: m.text, createdAt: m.createdAt, runId: m.runId ?? null,
-        }));
         const runs = (proj.runs ?? []).map((r) => ({ id: r.id, ordinal: r.ordinal, status: r.status }));
-        console.log(JSON.stringify({ threadId, found: true, title: proj.thread?.title ?? null, runs, messages, items }));
+        // Each text appears once: in items (queued messages are appended there).
+        console.log(JSON.stringify({ threadId, found: true, title: proj.thread?.title ?? null, runs, items }));
         break;
       }
       case "send-turn": {
