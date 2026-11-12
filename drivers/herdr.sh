@@ -386,6 +386,20 @@ kill)
         warn_other
         exit 0
     fi
+    # Residual race (accepted, FOLLOWUP-2 #2): the terminal-identity check
+    # above (`pane get`) and the close below are two herdr requests. herdr
+    # 0.9.5 can only close by pane id (`pane.close` / `plugin.pane.close`
+    # take {pane_id}: a public wX:pN id, an alias, or a legacy p_<raw> id —
+    # all reissued after a restart), and its socket serves exactly ONE request
+    # per connection (src/api/server.rs handle_connection_with_stop), so the
+    # check and the close cannot share a connection. If, between the two
+    # requests, the session server is stopped, started again, and a new pane
+    # is created under this very id (restored panes keep their ids; new ones
+    # continue from max(restored)+1, so only an id ABOVE every restored one
+    # can be reissued), that new pane is closed. A driver spawn cannot fill
+    # that window: a restarted server is foreign to it (refused, unless
+    # FLEET_HERDR_ALLOW_FOREIGN_SERVER=1), and a fresh one it starts takes
+    # seconds to come up. No locking, by decision.
     # Close OUR pane by id — never the workspace: a workspace close would take
     # any pane another client split into it, even one added a moment ago.
     # herdr removes a workspace by itself when its last pane closes (observed
@@ -612,13 +626,21 @@ fi
 # ── worktree ──
 DISPATCH_ERR="$(mktemp "${TMPDIR:-/tmp}/herdr-dispatch.XXXXXX")"
 trap 'rm -f "$DISPATCH_ERR"' EXIT
+BRANCH_BEFORE=0
+git -C "$REPO" show-ref --verify --quiet "refs/heads/$BRANCH" && BRANCH_BEFORE=1
 set +e
 WT_PATH="$("$KIT_ROOT/bin/dispatch.sh" "$REPO" "$CLIENT" "$SLUG" 2>"$DISPATCH_ERR")"
 RC=$?
 set -e
 cat "$DISPATCH_ERR" >&2
 if [[ $RC -ne 0 || -z "$WT_PATH" ]]; then
-    echo "LAUNCH FAILED: bin/dispatch.sh exited $RC — no worktree, no herdr workspace, no agent. Session '$SESSION' server: $SERVER_NOTE." >&2
+    if [[ $BRANCH_BEFORE -eq 0 ]] && git -C "$REPO" show-ref --verify --quiet "refs/heads/$BRANCH"; then
+        # dispatch.sh failed AFTER `git worktree add` (e.g. its `mkdir -p
+        # .agent` hit a dangling .agent symlink from the base commit).
+        echo "LAUNCH FAILED: bin/dispatch.sh exited $RC after creating branch $BRANCH — its worktree probably exists too (git -C $REPO worktree list; bin/closeout.sh removes it). No herdr workspace, no agent. Session '$SESSION' server: $SERVER_NOTE." >&2
+    else
+        echo "LAUNCH FAILED: bin/dispatch.sh exited $RC — no worktree, no herdr workspace, no agent. Session '$SESSION' server: $SERVER_NOTE." >&2
+    fi
     exit 1
 fi
 BASE_LINE="$(sed -n 's/^base: //p' "$DISPATCH_ERR" | tail -1)"
@@ -645,8 +667,28 @@ spawn_fail() {
     exit 1
 }
 
-mkdir -p "$WT_PATH/.agent"
-cp "$SPEC" "$WT_PATH/.agent/SPEC.md" || spawn_fail "could not copy the spec to $WT_PATH/.agent/SPEC.md"
+# The worktree's content comes from the repo's base commit, so `.agent` or
+# `.agent/SPEC.md` may be a committed symlink; writing through it could
+# overwrite a file outside this worktree (another task's spec). Refuse
+# symlinks and non-directories; replace a regular SPEC.md via temp + rename
+# inside .agent/ (rename replaces the entry, never follows it).
+AGENT_DIR="$WT_PATH/.agent"
+if [[ -L "$AGENT_DIR" ]]; then
+    spawn_fail "$AGENT_DIR is a symlink (committed in the repo's base) — refusing to write the spec through it; nothing was written"
+elif [[ -e "$AGENT_DIR" && ! -d "$AGENT_DIR" ]]; then
+    spawn_fail "$AGENT_DIR exists and is not a directory — refusing to write the spec"
+fi
+[[ -d "$AGENT_DIR" ]] || mkdir "$AGENT_DIR" || spawn_fail "could not create $AGENT_DIR"
+if [[ -L "$AGENT_DIR/SPEC.md" ]]; then
+    spawn_fail "$AGENT_DIR/SPEC.md is a symlink (committed in the repo's base) — refusing to write the spec through it; nothing was written"
+elif [[ -e "$AGENT_DIR/SPEC.md" && ! -f "$AGENT_DIR/SPEC.md" ]]; then
+    spawn_fail "$AGENT_DIR/SPEC.md exists and is not a regular file — refusing to write the spec"
+fi
+SPEC_TMP="$(mktemp "$AGENT_DIR/.SPEC.md.XXXXXX")" || spawn_fail "could not create a temp file in $AGENT_DIR"
+if ! cp "$SPEC" "$SPEC_TMP" || ! mv -f "$SPEC_TMP" "$AGENT_DIR/SPEC.md"; then
+    rm -f "$SPEC_TMP"
+    spawn_fail "could not write the spec to $AGENT_DIR/SPEC.md"
+fi
 
 # ── herdr workspace + pane ──
 WS_ID="" AGENT_NOTE=""

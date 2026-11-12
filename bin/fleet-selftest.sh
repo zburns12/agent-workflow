@@ -945,7 +945,7 @@ hrun() {
 hspawn() {   # hspawn SLUG [ENV=VAL...] — launch-worker.sh with FLEET_BACKEND=herdr
     local slug="$1"; shift
     hrun env FLEET_BACKEND=herdr "$@" "$SB5/bin/launch-worker.sh" --client selftest --task-slug "$slug" \
-        --tier T3 --spec "$SPEC" --repo "$HREPO"
+        --tier T3 --spec "$SPEC" --repo "${HSPAWN_REPO:-$HREPO}"
 }
 
 HOUT="$(hspawn hstub 2>"$WORK/hspawn.err")" || fail "herdr spawn exited non-zero: $(cat "$WORK/hspawn.err")"
@@ -1085,6 +1085,44 @@ hset w1:p1 '{"name":null}'
     || fail "agent-name collision -> exit $rc: $(cat "$WORK/hclash.err")"
 no_branch hclash
 ok "a live agent with the same name -> refused before the worktree is cut"
+
+# Spec copy vs repository-provided symlinks (FOLLOWUP-2 #1). Each case is its
+# own repo whose base commit carries the hazard, with a local bare origin.
+# finish_origin DIR — commit everything, then a bare origin + origin/HEAD.
+finish_origin() {
+    git -C "$1" add -A && git -C "$1" -c user.email=selftest@local -c user.name=selftest commit -qm hazard
+    git clone -q --bare "$1" "$1.origin.git"
+    git -C "$1" remote add origin "$1.origin.git"
+    git -C "$1" fetch -q origin
+    git -C "$1" remote set-head origin --auto >/dev/null
+}
+VICTIM="$WORK/victim"; mkdir -p "$VICTIM"
+printf 'VICTIM-SPEC\n' > "$VICTIM/SPEC.md"; printf 'VICTIM-FILE\n' > "$VICTIM/other-spec.md"
+VICTIM_SUM="$(cat "$VICTIM/SPEC.md" "$VICTIM/other-spec.md" | shasum)"
+SYM1="$WORK/sym-dir-repo"; make_scratch_repo "$SYM1"; ln -s "$VICTIM" "$SYM1/.agent"; finish_origin "$SYM1"
+rc=0; SOUT="$(HSPAWN_REPO="$SYM1" hspawn hsym1 2>"$WORK/hsym1.err")" || rc=$?
+[[ $rc -eq 1 ]] && grep -q 'LAUNCH FAILED: .*/.agent is a symlink' "$WORK/hsym1.err" \
+    && grep -q 'exists:  worktree' "$WORK/hsym1.err" && grep -q 'missing: herdr workspace and agent' "$WORK/hsym1.err" \
+    && grep -q '^worktree: ' <<<"$SOUT" || fail "committed .agent symlink -> exit $rc: $SOUT / $(cat "$WORK/hsym1.err")"
+SYM2="$WORK/sym-file-repo"; make_scratch_repo "$SYM2"; mkdir "$SYM2/.agent"; ln -s "$VICTIM/other-spec.md" "$SYM2/.agent/SPEC.md"; finish_origin "$SYM2"
+rc=0; HSPAWN_REPO="$SYM2" hspawn hsym2 >/dev/null 2>"$WORK/hsym2.err" || rc=$?
+[[ $rc -eq 1 ]] && grep -q 'LAUNCH FAILED: .*/.agent/SPEC.md is a symlink' "$WORK/hsym2.err" \
+    || fail "committed .agent/SPEC.md symlink -> exit $rc: $(cat "$WORK/hsym2.err")"
+[[ "$(cat "$VICTIM/SPEC.md" "$VICTIM/other-spec.md" | shasum)" == "$VICTIM_SUM" && ! -L "$VICTIM/SPEC.md" ]] \
+    || fail "a symlinked .agent / .agent/SPEC.md let the spec copy write outside the worktree"
+[[ "$(find "$VICTIM" -type f | wc -l | tr -d ' ')" == 2 ]] || fail "spec copy left files in the symlink target: $(ls -A "$VICTIM")"
+SYM3="$WORK/tracked-spec-repo"; make_scratch_repo "$SYM3"; mkdir "$SYM3/.agent"; printf 'OLD-TRACKED-SPEC\n' > "$SYM3/.agent/SPEC.md"; finish_origin "$SYM3"
+S3OUT="$(HSPAWN_REPO="$SYM3" hspawn hsym3 2>"$WORK/hsym3.err")" || fail "tracked regular .agent/SPEC.md -> spawn failed: $(cat "$WORK/hsym3.err")"
+S3WT="$(sed -n 's/^worktree: //p' <<<"$S3OUT")"
+[[ -f "$S3WT/.agent/SPEC.md" && ! -L "$S3WT/.agent/SPEC.md" ]] && cmp -s "$SPEC" "$S3WT/.agent/SPEC.md" \
+    || fail "tracked regular .agent/SPEC.md was not replaced by the spec"
+if ls -A "$S3WT/.agent" | grep -q '^\.SPEC\.md\.'; then fail "spec temp file left behind in .agent/"; fi
+SYM4="$WORK/dangling-repo"; make_scratch_repo "$SYM4"; ln -s "$WORK/does-not-exist" "$SYM4/.agent"; finish_origin "$SYM4"
+rc=0; HSPAWN_REPO="$SYM4" hspawn hsym4 >/dev/null 2>"$WORK/hsym4.err" || rc=$?
+[[ $rc -eq 1 ]] && grep -q 'after creating branch agent/selftest-hsym4' "$WORK/hsym4.err" \
+    || fail "dispatch.sh failing after worktree add must say the branch/worktree exist (exit $rc): $(cat "$WORK/hsym4.err")"
+[[ ! -e "$WORK/does-not-exist" ]] || fail "dangling .agent symlink target was created"
+ok "spec copy: committed .agent or .agent/SPEC.md symlink -> LAUNCH FAILED with exists/missing, link targets untouched; tracked regular SPEC.md replaced (temp + rename); dispatch failing after worktree add reports the branch"
 
 hctl() { hrun "$SB5/bin/fleet-ctl.sh" "$@"; }
 expect_hstate() {   # expect_hstate WANT DESCRIPTION
