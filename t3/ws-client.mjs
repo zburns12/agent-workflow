@@ -38,11 +38,12 @@
 //                                          thread, keeping its model selection
 //                                          and runtime mode
 //   stop-thread    --thread-id ID [--archive] [--grace-ms N]
-//                                          thread.stop any live run, force-stop it
-//                                          if still live after the grace period
-//                                          (default 10s); with --archive also
-//                                          archive. Idempotent. Never touches the
-//                                          worktree.
+//                                          thread.stop (always — it also stops
+//                                          delegated tasks), force-stop if a run
+//                                          or background task is still live after
+//                                          the grace period (default 10s); with
+//                                          --archive then archive. Idempotent.
+//                                          Never touches the worktree.
 //   dispatch --json JSON                   raw OrchestrationV2Command passthrough
 //
 // Env: T3_WS_URL (default http://127.0.0.1:3773), T3CODE_THREADS_TOKEN (bearer).
@@ -466,22 +467,34 @@ async function main() {
         const threadId = args["thread-id"];
         let found = await findThread(t3, threadId);
         if (!found) { console.log(JSON.stringify({ threadId, found: false, stopped: false, forced: null, archived: false })); break; }
+        // Live for stopping purposes: a run in flight, OR any pending
+        // background task (subagent, delegated task, dev-server command,
+        // monitor) — kill means everything stops. Deliberately broader than
+        // the completion-holding predicate the state mapping uses.
         const isLive = (th) => th.activeRunId != null || th.activityRunStatus != null
-          || ["preparing", "queued", "starting", "running", "waiting"].includes(th.status);
+          || ["preparing", "queued", "starting", "running", "waiting"].includes(th.status)
+          || (th.pendingBackgroundTasks ?? []).length > 0;
         let stopped = false;
         let forced = null;
-        if (isLive(found.thread)) {
-          // thread.stop interrupts the active run, stops delegated tasks and
-          // cancels queued runs (capability threadStop); a server without it
-          // gets run.interrupt on the active run.
-          const caps = (await serverConfig(t3))?.environment?.capabilities ?? {};
-          if (caps.threadStop === true || found.thread.activeRunId == null) {
+        const caps = (await serverConfig(t3))?.environment?.capabilities ?? {};
+        // Always thread.stop before archiving (capability threadStop). Upstream
+        // v0.1.8: dispatchThreadStop queues delegated-tasks.stop whenever the
+        // thread owns delegated child threads — even with no live run — and
+        // interrupts the latest run while background work is pending;
+        // thread.archive is a metadata command that stops nothing. On an idle
+        // thread stop only records an interrupt marker and holds the queue.
+        // Without threadStop, run.interrupt the active run if there is one.
+        if (found.thread.deletedAt == null) {
+          if (caps.threadStop === true) {
             await dispatch(t3, { type: "thread.stop", commandId: cid("cmd"), threadId, reason: "fleet kill" });
-          } else {
+            stopped = true;
+          } else if (found.thread.activeRunId != null) {
             await dispatch(t3, { type: "run.interrupt", commandId: cid("cmd"), threadId, runId: found.thread.activeRunId, reason: "fleet kill", holdQueue: true });
+            stopped = true;
           }
-          stopped = true;
-          // A provider that ignores the interrupt keeps the run live; after a
+        }
+        if (stopped && isLive(found.thread)) {
+          // A provider that ignores the interrupt keeps work live; after a
           // grace period, force-stop it (kills the agent's processes, never the
           // worktree) — the same escalation the T3 UI offers.
           const graceMs = Number(args["grace-ms"] ?? 10_000);

@@ -14,9 +14,11 @@
 #           stays as it is. Queues behind a live run, never steers it.
 #   state   ws-client thread-state -> t3code_map_state (table below).
 #   output  ws-client thread-output — the thread's turn items as readable text.
-#   kill    ws-client stop-thread --archive — thread.stop, force-stop after a
-#           grace period if the run ignores it, then thread.archive.
-#           Idempotent. Never removes the worktree (closeout.sh's job).
+#   kill    ws-client stop-thread --archive — always thread.stop first (it
+#           also stops delegated tasks; archive alone stops nothing), force-
+#           stop after a grace period if a run or ANY pending background task
+#           is still live, then thread.archive. Idempotent. Never removes the
+#           worktree (closeout.sh's job).
 #
 # Denial protocol (SP-7 v2): on any spawn failure this prints the exact
 # invocation, exit code, and a failure-layer triage (transport / server /
@@ -227,7 +229,11 @@ for it in items:
 prompt)
     TEXT_FILE="$(mktemp "${TMPDIR:-/tmp}/t3code-prompt.XXXXXX")"
     trap 'rm -f "$TEXT_FILE"' EXIT
-    printf '%s' "$2" > "$TEXT_FILE"
+    if [[ "$2" == "-" ]]; then
+        cat > "$TEXT_FILE"            # stdin turn (contract: `-`), never via argv
+    else
+        printf '%s' "$2" > "$TEXT_FILE"
+    fi
     node "$WS_CLIENT" send-turn --thread-id "$THREAD_ID" --text-file "$TEXT_FILE" >/dev/null \
         || { echo "error: t3code prompt: could not deliver a turn to t3code:$THREAD_ID" >&2; exit 1; }
     exit 0
