@@ -36,7 +36,10 @@ with `claude --settings` — nothing global is edited — so `bin/fleet-ctl.sh
 state` can positively say `blocked` and `done` (mapping table in
 `drivers/rex.sh`). `done` is still a claim: completion is verified on the
 filesystem (SUMMARY.md, git log, gates). The driver never starts a Rex server
-(open Rex), and refuses remote Rex hosts until phase 2. Pin: `drivers/rex.env`.
+(open Rex), and refuses remote Rex hosts until phase 2. `prompt` and `kill` act
+only on sessions the driver launched (a launch record per session under
+`~/.local/state/fleet-rex`); `kill` closes the worker's block and removes the
+session only when it is then empty. Pin: `drivers/rex.env`.
 
 Everything for Zach's agentic development system: per-repo agent standards
 (formerly phase 1), and the dispatch/intake fleet machinery (formerly

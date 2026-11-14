@@ -113,7 +113,11 @@ many T0–T2 subtasks — re-score each subtask individually.
    git log and gates in the worktree before acting. A worker at the
    folder-trust dialog reads `working` (spawn flags it `BLOCKED at
    startup`); codex workers read only working/dead. Remote Rex hosts
-   (`FLEET_REX_SERVER=forge`) are refused until LYS-725 phase 2.
+   (`FLEET_REX_SERVER=forge`) are refused until LYS-725 phase 2. rex
+   `prompt`/`kill` act only on sessions with the driver's launch record
+   (`~/.local/state/fleet-rex/<session>`); `REFUSED` means the handle does
+   not name a session this driver launched — never hand-build a handle.
+   `kill` closes the worker's block, not blocks others added to its session.
 3. Verify — when a worker reports done (or its thread goes idle), run the
    repo's gates.sh in the worktree yourself. Trust the worker's claim of
    green gates only after reproducing it.

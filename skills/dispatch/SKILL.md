@@ -199,7 +199,13 @@ scripts so they cannot drift.
      `program_status`. rex `output` is the screen + scrollback (last
      `${FLEET_REX_OUTPUT_LINES:-1000}` lines); `prompt` pastes the turn
      (multi-line safe, no size limit) and presses Enter, and refuses a
-     `blocked` worker; `kill` ends the worker's Rex session (worktree kept).
+     `blocked` worker; `kill` closes the worker's block and removes the
+     session only if nothing else is left in it (a block someone added
+     survives; worktree kept). `prompt` and `kill` act only on sessions the
+     driver launched: spawn writes a launch record under
+     `${FLEET_REX_STATE_DIR:-~/.local/state/fleet-rex}`, and a handle with no
+     matching record is REFUSED (exit 1, nothing sent or closed) — close such
+     a session by hand in the Rex app.
      Exit 3 means the backend
      does not support that operation yet — read it by hand instead: cmux
      `state` is unsupported, so `cmux read-screen` the pane and read what

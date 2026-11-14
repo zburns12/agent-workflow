@@ -65,6 +65,8 @@ unset FLEET_BACKEND FLEET_CONTROL_PLANE FLEET_DRIVER_CALLER
 unset REX_SESSION REX_BLOCK REX_SERVER REX_CLIENT FLEET_REX_SERVER FLEET_REX_TTY FLEET_REX_HOOK \
     FLEET_REX_PERMISSION_MODE FLEET_REX_OUTPUT_LINES FLEET_REX_CONFIRM_SECS
 export FLEET_REX_BIN="$WORK/no-rex-here/rex" FLEET_REX_APP_BIN="$WORK/no-rex-here/rex-app"
+# Launch records (drivers/rex.sh) never go to ~/.local/state/fleet-rex from a test.
+export FLEET_REX_STATE_DIR="$WORK/rex-state"
 # isolate_git — clear every repository-selection variable git honours, so
 # `git -C <dir>` really means <dir>. Inherited GIT_DIR / GIT_WORK_TREE (a git
 # hook, `git rebase --exec`, a user shell) would otherwise point init / add /
@@ -1676,7 +1678,7 @@ def target():
     if sid not in st["sessions"]:
         notfound('block target "%s" not found: session scope: session "%s"' % (b, s))
     ses = st["sessions"][sid]
-    if b is not None and b.replace("block:", "") != ses["block"]:
+    if b is not None and (b.replace("block:", "") != ses["block"] or ses.get("closed")):
         notfound('block target "%s"' % b)
     return sid, ses
 if argv[:2] == ["block", "call"]:
@@ -1685,6 +1687,12 @@ if argv[:2] == ["block", "call"]:
     if has("fail"):
         sys.stderr.write("Error: stub: injected failure\n"); sys.exit(1)
     if meth == "process":
+        okn = rd("process-ok-then-fail")
+        if okn:
+            if int(okn) > 0:
+                open(os.path.join(D, "process-ok-then-fail"), "w").write(str(int(okn) - 1))
+            else:
+                sys.stderr.write("Error: stub: server stopped answering\n"); sys.exit(1)
         n = rd("process-fail-count")
         if n and int(n) > 0:
             open(os.path.join(D, "process-fail-count"), "w").write(str(int(n) - 1))
@@ -1711,12 +1719,27 @@ if argv[:2] == ["block", "call"]:
                           {"name": "bracketed_paste", "number": 2004, "set": not has("no-bracketed")}]}))
         sys.exit(0)
     sys.stderr.write('Error: block has no method "%s"\n' % meth); sys.exit(1)
+if argv[:2] == ["block", "close"]:
+    sid = (opt("-s") or "").replace("session:", "")
+    if sid not in st["sessions"]:
+        sys.stderr.write('Error: session target "%s" not found\n' % opt("-s")); sys.exit(3)
+    if has("kill-fails"):
+        sys.stderr.write("Error: stub: close failed\n"); sys.exit(1)
+    ses = st["sessions"][sid]
+    bid = argv[-1].replace("block:", "")
+    if bid == ses["block"] and not ses.get("closed"):
+        ses["closed"] = True
+    elif bid in ses.get("extra_blocks", []):
+        ses["extra_blocks"].remove(bid)
+    else:
+        sys.stderr.write('Error: block target "%s" not found\n' % argv[-1]); sys.exit(3)
+    save(); sys.exit(0)
 if argv[:2] == ["block", "ls"]:
     sid = (opt("-s") or "").replace("session:", "")
     if sid not in st["sessions"]:
         sys.stderr.write('Error: session target "%s" not found\n' % opt("-s")); sys.exit(3)
     ses = st["sessions"][sid]
-    blocks = [{"block_id": "block:" + ses["block"], "placement": "placed"}]
+    blocks = [] if ses.get("closed") else [{"block_id": "block:" + ses["block"], "placement": "placed"}]
     blocks += [{"block_id": "block:" + b, "placement": "detached"} for b in ses.get("extra_blocks", [])]
     print(json.dumps({"blocks": blocks})); sys.exit(0)
 if argv[:1] == ["capture"]:
@@ -1760,7 +1783,7 @@ git -C "$RREPO" remote set-head origin --auto >/dev/null
 # context the driver must ignore.
 rrun() {
     env HOME="$RHOME" RSTUB_DIR="$RSTUB" REX_PIN_FILE="$SB8/drivers/rex.env" FLEET_REX_BIN="$RBIN/rex" \
-        FLEET_REX_SERVER="$RSOCK" FLEET_REX_CONFIRM_SECS=3 REX_SESSION=session:caller-context REX_BLOCK=block:caller-context \
+        FLEET_REX_SERVER="$RSOCK" FLEET_REX_CONFIRM_SECS=3 FLEET_REX_STATE_DIR="$WORK/rex-state" REX_SESSION=session:caller-context REX_BLOCK=block:caller-context \
         REX_SERVER=unix:///nonexistent/caller.sock "$@"
 }
 rspawn() {   # rspawn SLUG [ENV=VAL...] — launch-worker.sh with FLEET_BACKEND=rex
@@ -1814,6 +1837,15 @@ for want in (".agent/SPEC.md is your spec", "do not rename this Rex session", "a
     assert want in pre, (want, pre)
 PY
 if grep -q 'DRIFT\|OLDER THAN CLI\|HAS NO program_status' "$WORK/rspawn.err"; then fail "drift warning with a matching pin: $(cat "$WORK/rspawn.err")"; fi
+# FOLLOWUP-2 #1: spawn writes the launch record (0700 dir, 0600 file).
+RREC="$WORK/rex-state/$(cut -d/ -f1 <<<"${RH#rex:}")"
+[[ -f "$RREC" && "$(stat -f %Lp "$WORK/rex-state")" == 700 && "$(stat -f %Lp "$RREC")" == 600 ]] \
+    || fail "launch record missing or wrong modes: $(ls -la "$WORK/rex-state" 2>&1)"
+grep -qx "block=$(cut -d/ -f2 <<<"${RH#rex:}")" "$RREC" && grep -qx "server=$RSOCK" "$RREC" && grep -qx "label=selftest/rstub" "$RREC" \
+    && grep -qx "worktree=$RWT" "$RREC" || fail "launch record content: $(cat "$RREC")"
+[[ -z "$(find "$WORK/rex-state" -name '.rec.*')" ]] || fail "launch record temp file left behind"
+[[ ! -e "$RHOME/.local/state/fleet-rex" ]] || fail "a launch record went to the default state dir"
+ok "spawn writes the launch record <state>/<session> (block, server, label, worktree), dir 0700, file 0600, via temp + rename"
 ok "spawn: handle rex:<session>/<block>/<pid>@<server>, worktree via dispatch.sh (no upstream) + .agent/SPEC.md, one session labelled {client}/{slug} with cwd = worktree, --keep-open; argv exec'd: env (drops CLAUDECODE/CMUX/T3 token, sets FLEET_REX_HOOK + CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1) -> sh tty wrapper -> claude --model pin --permission-mode auto --settings hooks + preamble; every call --autostart=false -S <server>, caller REX_* ignored"
 
 # Launch confirmation, three outcomes (+ the window ending without a report).
@@ -1930,6 +1962,19 @@ echo 6 > "$RSTUB/process-fail-count"     # the whole 3 s window fails, the last 
 RPLOUT="$(rspawn rplate 2>"$WORK/rplate.err")" || fail "an agent observed running by the late read was failed: $(cat "$WORK/rplate.err")"
 rm -f "$RSTUB/process-fail-count"
 grep -q '^session: .*observed only by a late read' <<<"$RPLOUT" && grep -q '^handle: rex:.*/[1-9][0-9]*@' <<<"$RPLOUT" || fail "late-read launch: $RPLOUT"
+# FOLLOWUP-2 #3: the LAST read decides. (ok, fail, fail, …) -> UNKNOWN, non-zero.
+echo norecord > "$RSTUB/launch.mode"; echo 1 > "$RSTUB/process-ok-then-fail"
+rc=0; RSTALE="$(rspawn rstale 2>"$WORK/rstale.err")" || rc=$?
+rm -f "$RSTUB/process-ok-then-fail"
+[[ $rc -eq 1 ]] && grep -q 'agent:   UNKNOWN — was running (pid [0-9]*) at the last successful read; Rex has not answered since' "$WORK/rstale.err" \
+    && grep -q 'LAUNCH FAILED: could not confirm the claude process' "$WORK/rstale.err" && grep -q 'exists:  Rex session session:' "$WORK/rstale.err" \
+    && grep -q '^worktree: ' <<<"$RSTALE" || fail "stale running observation -> exit $rc: $RSTALE / $(cat "$WORK/rstale.err")"
+# (fail, fail, …, ok) -> the last read shows it running -> launched.
+echo 5 > "$RSTUB/process-fail-count"
+RFRESH="$(rspawn rfresh 2>"$WORK/rfresh.err")" || fail "(fail…, ok) launch failed: $(cat "$WORK/rfresh.err")"
+rm -f "$RSTUB/process-fail-count" "$RSTUB/launch.mode"
+grep -q '^session: .*running (pid [0-9]*)' <<<"$RFRESH" || fail "(fail…, ok) session line: $RFRESH"
+ok "spawn: the last read decides — (ok, fail, fail, …) -> exit 1 'UNKNOWN — was running (pid N) at the last successful read'; (fail, …, ok) -> exit 0"
 ok "spawn: no successful process read at all -> one last read; still none -> exit 1 'could not observe … may still be running' + exists/missing; a late successful read of a running agent -> exit 0 with its pid"
 
 # state
@@ -2030,53 +2075,101 @@ rc=0; printf '' | rctl prompt "$RH" - 2>/dev/null || rc=$?
 [[ $rc -eq 1 ]] || fail "empty prompt -> exit $rc"
 ok "prompt refused (exit 1, nothing sent) when the worker reports blocked, when a multi-line turn meets bracketed paste off, and when empty"
 
-# FOLLOWUP-1 B1: kill / prompt only act on a handle the server proves.
+# FOLLOWUP-1 B1 + FOLLOWUP-2 #1: kill / prompt act only on a session this
+# driver launched (its launch record), with the pid as a second factor.
 VICTIM_H="$(sed -n 's/^handle: //p' <<<"$RNOUT")"        # a live worker (norecord launch)
 VSID="$(cut -d/ -f1 <<<"${VICTIM_H#rex:}")"; VBID="$(cut -d/ -f2 <<<"${VICTIM_H#rex:}")"; VPID="$(cut -d/ -f3 <<<"${VICTIM_H%@*}")"
 RBID="$(cut -d/ -f2 <<<"${RH#rex:}")"
-vset() {   # vset JSON — merge into the victim session's record
+sset() {   # sset SID JSON — merge into a fake session record
     python3 -c '
 import json, sys
 f, sid, patch = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
 st = json.load(open(f)); st["sessions"][sid].update(patch); json.dump(st, open(f, "w"))
-' "$RSTUB/state.json" "$VSID" "$1"
+' "$RSTUB/state.json" "$1" "$2"
 }
-expect_refused_kill() {   # expect_refused_kill HANDLE WHY-PATTERN DESCRIPTION
+vset() { sset "$VSID" "$1"; }
+alive() {   # alive SID BID — the fake still has that block open
+    python3 -c '
+import json, sys
+st = json.load(open(sys.argv[1])); s = st["sessions"].get(sys.argv[2])
+sys.exit(0 if s and (s["block"] == sys.argv[3] and not s.get("closed") or sys.argv[3] in s.get("extra_blocks", [])) else 1)
+' "$RSTUB/state.json" "$1" "$2"
+}
+expect_refused_kill() {   # expect_refused_kill HANDLE WHY-PATTERN DESCRIPTION SID BID
     : > "$RSTUB/calls"
     local rc=0
     rctl kill "$1" 2>"$WORK/rrefuse.err" || rc=$?
-    [[ $rc -eq 1 ]] && grep -q "REFUSED: rex kill: .*$2" "$WORK/rrefuse.err" && grep -q 'Nothing was killed' "$WORK/rrefuse.err" \
+    [[ $rc -eq 1 ]] && grep -q "REFUSED: rex kill: .*$2" "$WORK/rrefuse.err" && grep -q 'Nothing was closed' "$WORK/rrefuse.err" \
         || fail "kill of $3 -> exit $rc: $(cat "$WORK/rrefuse.err")"
-    if grep -q '"kill"' "$RSTUB/calls"; then fail "kill of $3 issued rex kill"; fi
-    [[ "$(rctl state "$VICTIM_H" 2>/dev/null)" != dead ]] || fail "kill of $3 ended the victim session"
+    if grep -q '"kill"\|"close"' "$RSTUB/calls"; then fail "kill of $3 issued a close/kill: $(grep 'kill\|close' "$RSTUB/calls")"; fi
+    alive "$4" "$5" || fail "kill of $3 closed the block"
 }
+expect_refused_prompt() {   # expect_refused_prompt HANDLE PATTERN DESCRIPTION
+    : > "$RSTUB/events"
+    local rc=0
+    rctl prompt "$1" "typed into a foreign session?" 2>"$WORK/rpref.err" || rc=$?
+    [[ $rc -eq 1 && ! -s "$RSTUB/events" ]] && grep -q "$2" "$WORK/rpref.err" \
+        || fail "prompt with $3 -> exit $rc, events $(wc -c < "$RSTUB/events"): $(cat "$WORK/rpref.err")"
+}
+# A real session this driver did NOT launch: its true ids and pid make a
+# perfectly self-consistent handle — and it has no launch record.
+FOREIGN="$(RSTUB_DIR="$RSTUB" REX_PIN_FILE="$SB8/drivers/rex.env" "$RBIN/rex" --autostart=false -S "$RSOCK" new zach/own-work --json -- /bin/sleep 300)"
+FSID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["session_id"][8:])' <<<"$FOREIGN")"
+FBID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["initial_windows"][0]["block_ids"][0][6:])' <<<"$FOREIGN")"
+sset "$FSID" '{"mode":"norecord"}'
+FPID="$(RSTUB_DIR="$RSTUB" REX_PIN_FILE="$SB8/drivers/rex.env" "$RBIN/rex" block call -s "session:$FSID" -b "block:$FBID" process | python3 -c 'import json,sys; print(json.load(sys.stdin)["child"]["pid"])')"
+FOREIGN_H="rex:${FSID}/${FBID}/${FPID}@${RSOCK}"
+expect_refused_kill   "$FOREIGN_H" "no fleet launch record for session:$FSID" "a real non-fleet session (true ids + pid, no record)" "$FSID" "$FBID"
+expect_refused_prompt "$FOREIGN_H" "REFUSED: rex prompt: no fleet launch record" "a real non-fleet session (no record)"
+FSET_EXITED='{"exit":{"exit_code":0}}'; sset "$FSID" "$FSET_EXITED"
+expect_refused_kill   "$FOREIGN_H" "no fleet launch record" "an exited single-block non-fleet session" "$FSID" "$FBID"
 NOBODY="00000000-0000-4000-8000-000000000000"
-expect_refused_kill "rex:${VSID}/${NOBODY}/0@${RSOCK}"        "is not in session"            "a forged handle (real session, made-up block, pid 0)"
-expect_refused_kill "rex:${VSID}/${RBID}/${VPID}@${RSOCK}"    "is not in session"            "a handle pairing another session's block"
-expect_refused_kill "rex:${VSID}/${VBID}/0@${RSOCK}"          "records no agent pid"         "a pid-less handle while the agent runs"
-expect_refused_kill "rex:${VSID}/${VBID}/77777@${RSOCK}"      "not the spawned pid"          "a handle whose pid is not the running program"
-vset '{"extra_blocks":["11111111-2222-4333-8444-555555555555"]}'
-expect_refused_kill "$VICTIM_H"                               "holds 2 blocks"               "a session with a block added to it"
-vset '{"extra_blocks":[]}'
-: > "$RSTUB/events"
-rc=0; rctl prompt "rex:${VSID}/${VBID}/0@${RSOCK}" "typed into a foreign session?" 2>"$WORK/rpref.err" || rc=$?
-[[ $rc -eq 1 && ! -s "$RSTUB/events" ]] && grep -q 'REFUSED: rex prompt: the handle records no agent pid' "$WORK/rpref.err" \
-    || fail "prompt with a pid-less handle -> exit $rc: $(cat "$WORK/rpref.err")"
-rc=0; rctl prompt "rex:${VSID}/${RBID}/${VPID}@${RSOCK}" "x" 2>/dev/null || rc=$?
-[[ $rc -eq 1 && ! -s "$RSTUB/events" ]] || fail "prompt with another session's block -> exit $rc"
-rc=0; rctl prompt "rex:${VSID}/${VBID}/77777@${RSOCK}" "x" 2>/dev/null || rc=$?
-[[ $rc -eq 1 && ! -s "$RSTUB/events" ]] || fail "prompt with a wrong pid -> exit $rc"
+expect_refused_kill   "rex:${VSID}/${NOBODY}/0@${RSOCK}"     "names block:$VBID, not the handle's block:$NOBODY" "a forged block on a fleet session" "$VSID" "$VBID"
+expect_refused_kill   "rex:${VSID}/${RBID}/${VPID}@${RSOCK}" "names block:$VBID, not the handle's block:$RBID"   "another session's block"            "$VSID" "$VBID"
+expect_refused_prompt "rex:${VSID}/${RBID}/${VPID}@${RSOCK}" "names block:$VBID, not the handle's"            "another session's block"
+expect_refused_kill   "rex:${VSID}/${VBID}/${VPID}@unix:///tmp/other-rex.sock" "names server '$RSOCK', not the handle's 'unix:///tmp/other-rex.sock'" "a handle naming another server" "$VSID" "$VBID"
+expect_refused_prompt "rex:${VSID}/${VBID}/${VPID}@unix:///tmp/other-rex.sock" "names server" "a handle naming another server"
+expect_refused_kill   "rex:${VSID}/${VBID}/0@${RSOCK}"       "records no agent pid"         "a pid-less handle while the agent runs" "$VSID" "$VBID"
+expect_refused_prompt "rex:${VSID}/${VBID}/0@${RSOCK}"       "REFUSED: rex prompt: the handle records no agent pid" "a pid-less handle"
+expect_refused_kill   "rex:${VSID}/${VBID}/77777@${RSOCK}"   "not the spawned pid"          "a handle whose pid is not the running program (restored session)" "$VSID" "$VBID"
+expect_refused_prompt "rex:${VSID}/${VBID}/77777@${RSOCK}"   "is gone"                      "a wrong pid"
+ok "kill and prompt REFUSE (exit 1; no close/kill, nothing pasted, block untouched): a real non-fleet session's true handle (running or exited) with no launch record; a record whose block or server differs from the handle; a pid-less or wrong-pid handle on a running agent"
 vset '{"exit":{"exit_code":0}}'
-rctl kill "rex:${VSID}/${VBID}/0@${RSOCK}" 2>"$WORK/rexitkill.err" || fail "kill of an exited single-block worker with a pid-less handle refused: $(cat "$WORK/rexitkill.err")"
-[[ "$(rctl state "$VICTIM_H" 2>/dev/null)" == dead ]] || fail "exited worker not killed"
-rctl kill "rex:${VSID}/${NOBODY}/0@${RSOCK}" 2>/dev/null || fail "kill of a gone session must stay exit 0"
-ok "kill refuses (exit 1, no rex kill, victim untouched) a forged block, another session's block, a pid-less or wrong-pid handle on a running agent, and a session with an added block; prompt refuses the same handles and sends nothing; an exited single-block worker is killed even pid-less; gone stays exit 0"
+rctl kill "rex:${VSID}/${VBID}/0@${RSOCK}" 2>"$WORK/rexitkill.err" || fail "kill of an exited fleet worker with a pid-less handle refused: $(cat "$WORK/rexitkill.err")"
+[[ "$(rctl state "$VICTIM_H" 2>/dev/null)" == dead && ! -e "$WORK/rex-state/$VSID" ]] || fail "exited worker not killed or its record kept"
+rctl kill "rex:${VSID}/${NOBODY}/0@${RSOCK}" 2>/dev/null || fail "kill naming a gone session (record removed) must stay exit 0"
+# FOLLOWUP-2 #2: a block another client added survives; the session stays.
+REXTRA_OUT="$(rspawn rextra 2>/dev/null)" || fail "spawn for the extra-block check failed"
+XH="$(sed -n 's/^handle: //p' <<<"$REXTRA_OUT")"; XSID="$(cut -d/ -f1 <<<"${XH#rex:}")"; XBID="$(cut -d/ -f2 <<<"${XH#rex:}")"
+STRANGER="11111111-2222-4333-8444-555555555555"
+sset "$XSID" "{\"extra_blocks\":[\"$STRANGER\"]}"
+: > "$RSTUB/calls"
+rctl kill "$XH" 2>"$WORK/rxkill.err" || fail "kill of a worker whose session has another block -> non-zero: $(cat "$WORK/rxkill.err")"
+grep -q "\"block\", \"close\", \"-s\", \"session:$XSID\", \"block:$XBID\"" "$RSTUB/calls" || fail "kill did not close the worker's block by id: $(cat "$RSTUB/calls")"
+if grep -q '"kill"' "$RSTUB/calls"; then fail "kill removed a session that still holds another block"; fi
+alive "$XSID" "$STRANGER" || fail "the stranger's block was closed"
+! alive "$XSID" "$XBID" || fail "the worker's block is still open"
+grep -q 'kept because it still holds 1 block' "$WORK/rxkill.err" || fail "kill did not say the session was kept: $(cat "$WORK/rxkill.err")"
+[[ ! -e "$WORK/rex-state/$XSID" ]] || fail "record kept after the worker's block was closed"
+[[ "$(rctl state "$XH" 2>/dev/null)" == dead ]] || fail "worker with closed block not dead"
+rctl kill "$XH" 2>"$WORK/rxkill2.err" || fail "second kill (worker gone, session kept, record removed) -> non-zero: $(cat "$WORK/rxkill2.err")"
+alive "$XSID" "$STRANGER" || fail "second kill touched the stranger's block"
+# Already-gone path removes the record.
+RGONE_OUT="$(rspawn rgone 2>/dev/null)" || fail "spawn for the already-gone check failed"
+GH="$(sed -n 's/^handle: //p' <<<"$RGONE_OUT")"; GSID="$(cut -d/ -f1 <<<"${GH#rex:}")"
+[[ -f "$WORK/rex-state/$GSID" ]] || fail "no record for rgone"
+python3 -c 'import json,sys; f=sys.argv[1]; st=json.load(open(f)); del st["sessions"][sys.argv[2]]; json.dump(st, open(f,"w"))' "$RSTUB/state.json" "$GSID"
+rctl kill "$GH" 2>"$WORK/rgone.err" || fail "kill of a vanished session -> non-zero"
+grep -q 'already gone' "$WORK/rgone.err" && [[ ! -e "$WORK/rex-state/$GSID" ]] || fail "already-gone kill did not remove the record"
+ok "kill closes the worker's block by id: a block another client added survives with its session (exit 0, 'kept'); record removed; second kill exit 0 and leaves the stranger alone; already-gone kill removes the record; an exited fleet worker is closed even with a pid-less handle"
 
 # kill
 OTHER_H="$(sed -n 's/^handle: //p' <<<"$RBOUT")"
 : > "$RSTUB/calls"
 rctl kill "$RH" || fail "rex kill failed"
-grep -q "\"kill\", \"session:$RSID\"" "$RSTUB/calls" || fail "kill did not target the worker's session: $(cat "$RSTUB/calls")"
+grep -q "\"block\", \"close\", \"-s\", \"session:$RSID\", \"block:$RBID\"" "$RSTUB/calls" || fail "kill did not close the worker's block: $(cat "$RSTUB/calls")"
+grep -q "\"kill\", \"session:$RSID\"" "$RSTUB/calls" || fail "kill did not remove the emptied session: $(cat "$RSTUB/calls")"
+[[ ! -e "$WORK/rex-state/$RSID" ]] || fail "kill left the launch record"
 expect_rstate dead "after kill"
 : > "$RSTUB/calls"
 rctl kill "$RH" 2>"$WORK/rkill2.err" || fail "second rex kill not idempotent"
@@ -2091,7 +2184,7 @@ touch "$RSTUB/kill-fails"
 rc=0; rctl kill "$OTHER_H" 2>/dev/null || rc=$?
 rm -f "$RSTUB/kill-fails"
 [[ $rc -eq 1 ]] || fail "kill whose rex kill fails -> exit $rc, expected 1"
-ok "kill ends only the worker's session (rex kill session:<id>); second kill exits 0 with a note; worktree kept; prompt/output after kill exit 1; other sessions untouched; a failed kill exits 1"
+ok "kill closes the worker's block, then removes the emptied session; record removed; second kill exits 0 with a note; worktree kept; prompt/output after kill exit 1; other sessions untouched; a failed kill exits 1"
 [[ ! -e "$WORK/TRIPPED" ]] || fail "a tripwire driver fired in the rex sandbox"
 [[ ! -e "$RSTUB/rex-server-env" ]] || fail "drivers/rex.sh let the caller's REX_SERVER reach rex: $(head -3 "$RSTUB/rex-server-env")"
 ok "no rex call from drivers/rex.sh ever saw the caller's REX_SERVER"
