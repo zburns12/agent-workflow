@@ -1,0 +1,37 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "command": "\"${FLEET_REX_HOOK:-true}\" working", "timeout": 5 } ] }
+    ],
+    "PreToolUse": [
+      { "matcher": "*", "hooks": [ { "type": "command", "command": "\"${FLEET_REX_HOOK:-true}\" working", "timeout": 5 } ] }
+    ],
+    "PostToolUse": [
+      { "matcher": "*", "hooks": [ { "type": "command", "command": "\"${FLEET_REX_HOOK:-true}\" working", "timeout": 5 } ] }
+    ],
+    "PostToolUseFailure": [
+      { "matcher": "*", "hooks": [ { "type": "command", "command": "\"${FLEET_REX_HOOK:-true}\" working", "timeout": 5 } ] }
+    ],
+    "PermissionDenied": [
+      { "matcher": "*", "hooks": [ { "type": "command", "command": "\"${FLEET_REX_HOOK:-true}\" working", "timeout": 5 } ] }
+    ],
+    "PermissionRequest": [
+      { "matcher": "*", "hooks": [ { "type": "command", "command": "\"${FLEET_REX_HOOK:-true}\" permission", "timeout": 5 } ] }
+    ],
+    "Notification": [
+      { "matcher": "permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input", "hooks": [ { "type": "command", "command": "\"${FLEET_REX_HOOK:-true}\" notify", "timeout": 5 } ] }
+    ],
+    "Elicitation": [
+      { "hooks": [ { "type": "command", "command": "\"${FLEET_REX_HOOK:-true}\" elicitation", "timeout": 5 } ] }
+    ],
+    "ElicitationResult": [
+      { "hooks": [ { "type": "command", "command": "\"${FLEET_REX_HOOK:-true}\" working", "timeout": 5 } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "\"${FLEET_REX_HOOK:-true}\" stop", "timeout": 5 } ] }
+    ],
+    "StopFailure": [
+      { "hooks": [ { "type": "command", "command": "\"${FLEET_REX_HOOK:-true}\" stop-failure", "timeout": 5 } ] }
+    ]
+  }
+}

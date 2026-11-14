@@ -53,10 +53,12 @@ scripts so they cannot drift.
    The script resolves repo / tier / model / branch, then launches through
    a backend driver (`drivers/{backend}.sh`; contract in
    `drivers/_contract.sh`). Backend selection, in order: explicit
-   `FLEET_BACKEND=t3code|cmux|herdr` (or `mock`, self-test only); else the legacy
-   `FLEET_CONTROL_PLANE=t3|cmux`; else the app you are running in — cmux
-   environment (`CMUX_WORKSPACE_ID`) → cmux, T3 Code environment →
-   t3code; else t3code. Add `--plan` to print the resolved plane / backend
+   `FLEET_BACKEND=t3code|cmux|herdr|rex` (or `mock`, self-test only); else the legacy
+   `FLEET_CONTROL_PLANE=t3|cmux`; else the app you are running in — a Rex
+   terminal (`REX_SESSION`) → rex, cmux environment (`CMUX_WORKSPACE_ID`)
+   → cmux, T3 Code environment → t3code; else t3code. Rex is checked first
+   because Rex terminals can carry stale `CMUX_*` variables from the
+   shell that started the Rex server. Add `--plan` to print the resolved plane / backend
    / repo / tier / model without launching. Both real planes give the same
    result: an isolated worktree on `agent/{client}-{slug}`, cut from
    origin's default branch, running the tier's pinned model. Record
@@ -96,6 +98,31 @@ scripts so they cannot drift.
    driver prints what exists (worktree, workspace, half-started agent)
    and the `fleet-ctl.sh kill` line to stop it: record it and STOP, as
    for t3. A `HERDR VERSION DRIFT` warning means `bin/t3-bump.sh check`.
+
+   **rex path** (`FLEET_BACKEND=rex`, or automatic when you run in a Rex
+   terminal) — the full launch on this Mac's LOCAL Rex server (the Rex
+   app owns it; the driver never starts one — "no Rex server reachable …
+   open Rex" means open the app). Worktree via `dispatch.sh`, spec copied
+   to `{worktree}/.agent/SPEC.md` for you, then ONE Rex session per
+   worker labelled `{client}/{slug}` (cwd = the worktree, never focused)
+   running the tier's CLI with `--model` pinned, permission mode
+   `${FLEET_REX_PERMISSION_MODE:-auto}`, the status hooks
+   (`drivers/rex-claude-settings.json`) and a short opening prompt that
+   points at `.agent/SPEC.md`. Record the `handle: rex:<session>/<block>/<pid>`
+   line. Open the worker from the Rex app's or the iOS app's session
+   picker → `{client}/{slug}`; blocked and finished sessions are marked
+   there. `session: … BLOCKED at startup` = claude's folder-trust dialog
+   (first worktree of a repo; its default answer is "No, exit" — pick
+   "Yes, I trust this folder") or a permission prompt: answer it in the
+   app. A failed launch (the agent process exited) prints `last_exit`, the
+   screen tail and what exists, with the `fleet-ctl.sh kill` line; record
+   it and STOP, as for t3. A `FLEET_REX_SERVER` naming another host
+   (`forge`, `NUC`) is refused: remote Rex workers are phase 2 of LYS-725.
+   Warnings to act on: `REX CLI VERSION DRIFT` / `REX API DRIFT` →
+   `bin/t3-bump.sh check`; `REX SERVER OLDER THAN CLI` → restarting the
+   Rex server (Rex > Settings > Server) between dispatches is recommended,
+   but status still works; `REX SERVER HAS NO program_status` → restart it,
+   because until then state reads only working/dead.
 
    **cmux path** — the script cuts the worktree via `dispatch.sh` and
    prints the worktree path and the model pin; the launch itself is yours:
@@ -160,6 +187,25 @@ scripts so they cannot drift.
      split in survives; worktree kept). After a herdr server restart a
      handle reads `dead` even if herdr resumed the conversation in the
      restored pane — that resume drops the model pin; close it by hand.
+     rex supports all four, and claude workers report their own state
+     through OSC 7501 status hooks: `blocked` = a permission prompt,
+     question or an API error that stopped the turn (`state` prints the
+     reason on stderr); `done` = the turn finished (claude's Stop hook) —
+     still a claim, verify the filesystem; `working` otherwise, INCLUDING a
+     worker sitting at the folder-trust dialog (no hook can run before
+     trust; spawn reports that as BLOCKED at startup instead); `dead` = the
+     session is gone or the agent process exited. codex workers read only
+     `working | dead`, as does any worker on a Rex server without
+     `program_status`. rex `output` is the screen + scrollback (last
+     `${FLEET_REX_OUTPUT_LINES:-1000}` lines); `prompt` pastes the turn
+     (multi-line safe, no size limit) and presses Enter, and refuses a
+     `blocked` worker; `kill` closes the worker's block and removes the
+     session only if nothing else is left in it (a block someone added
+     survives; worktree kept). `prompt` and `kill` act only on sessions the
+     driver launched: spawn writes a launch record under
+     `${FLEET_REX_STATE_DIR:-~/.local/state/fleet-rex}`, and a handle with no
+     matching record is REFUSED (exit 1, nothing sent or closed) — close such
+     a session by hand in the Rex app.
      Exit 3 means the backend
      does not support that operation yet — read it by hand instead: cmux
      `state` is unsupported, so `cmux read-screen` the pane and read what
@@ -285,7 +331,7 @@ message asserts. (Zach may also nudge you manually — same procedure.)
    the work).
 5. Delete the remote branch once it is merged.
 6. Archive the T3 thread, or close the ephemeral cmux workspace, for the task
-   (herdr: `bin/fleet-ctl.sh kill <handle>` if it is still open).
+   (herdr, rex: `bin/fleet-ctl.sh kill <handle>` if it is still open).
 7. Move the Linear issue to Done.
 
 Never close out a task Zach hasn't reviewed. An open task thread (T3) or

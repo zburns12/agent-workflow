@@ -84,11 +84,11 @@ many T0–T2 subtasks — re-score each subtask individually.
    directly. Your record of a dispatch is the handle, thread ID and
    worktree path the script prints — worktree paths are read from launch
    output, never computed. Later state/output/prompt/kill go through
-   `bin/fleet-ctl.sh <op> <handle>` — supported for t3code and herdr
+   `bin/fleet-ctl.sh <op> <handle>` — supported for t3code, herdr and rex
    handles (`state` answers working | blocked | done | dead; `done` is a
    claim to verify), unsupported (exit 3) for cmux, which you read with
-   `cmux read-screen`. A `T3 VERSION DRIFT` or `HERDR VERSION DRIFT`
-   warning at launch means run `bin/t3-bump.sh check` and tell Zach; it
+   `cmux read-screen`. A `T3 VERSION DRIFT`, `HERDR VERSION DRIFT` or
+   `REX … DRIFT` warning at launch means run `bin/t3-bump.sh check` and tell Zach; it
    does not block the launch.
    herdr backend (LYS-699/700 audition): only with an explicit
    `FLEET_BACKEND=herdr` — it is never auto-detected. It does the full
@@ -102,6 +102,22 @@ many T0–T2 subtasks — re-score each subtask individually.
    from the inbox marker and the filesystem, as always. A `BLOCKED at
    startup` launch line is usually claude's folder-trust dialog on the
    first worktree of a repo: attach and answer it.
+   Rex backend (LYS-725): `FLEET_BACKEND=rex`, and selected AUTOMATICALLY
+   when you run inside a Rex terminal (`REX_SESSION` set) — ahead of cmux.
+   It does the full launch on this Mac's local Rex server (open Rex first;
+   the driver never starts a server): one Rex session per worker labelled
+   `{client}/{slug}`, which Zach opens from the Rex app or iOS app session
+   picker. claude workers report their own state through OSC 7501 hooks,
+   so rex `state` CAN say `blocked` (permission prompt, question, API
+   error) and `done` (the turn ended) — still a claim: verify SUMMARY.md,
+   git log and gates in the worktree before acting. A worker at the
+   folder-trust dialog reads `working` (spawn flags it `BLOCKED at
+   startup`); codex workers read only working/dead. Remote Rex hosts
+   (`FLEET_REX_SERVER=forge`) are refused until LYS-725 phase 2. rex
+   `prompt`/`kill` act only on sessions with the driver's launch record
+   (`~/.local/state/fleet-rex/<session>`); `REFUSED` means the handle does
+   not name a session this driver launched — never hand-build a handle.
+   `kill` closes the worker's block, not blocks others added to its session.
 3. Verify — when a worker reports done (or its thread goes idle), run the
    repo's gates.sh in the worktree yourself. Trust the worker's claim of
    green gates only after reproducing it.

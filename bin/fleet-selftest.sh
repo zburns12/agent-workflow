@@ -22,7 +22,14 @@
 # 0.9.5 status x explicit/heuristic + unknown/empty); drivers/herdr.sh's five
 # operations against a fake `herdr` on PATH and a fake session socket (HOME is
 # a temp dir, so its worktrees never land in the real ~/code/.worktrees); and
-# bin/t3-bump.sh's herdr section with the same fake.
+# bin/t3-bump.sh's herdr section with the same fake; the Rex pieces of
+# drivers/_contract.sh (rex_map_state for every table row, labels, server
+# refusal, CLI resolution, version compare, API fingerprint), drivers/rex.sh's
+# five operations against a fake `rex` (FLEET_REX_BIN; temp HOME), the
+# drivers/rex-status.sh hook's exact bytes on a real pty and its inertness,
+# and bin/t3-bump.sh's rex section and rex-to (LYS-725). The real rex CLI is
+# never invoked: FLEET_REX_BIN points at a missing file for every other
+# section, so nothing can fall back to the app bundle or reach a Rex server.
 #
 # Usage: fleet-selftest.sh [--keep]   # --keep skips teardown for inspection
 
@@ -51,6 +58,15 @@ trap cleanup EXIT
 # the caller's environment choose a backend.
 export T3CODE_THREADS_TOKEN=selftest-dummy-not-a-token
 unset FLEET_BACKEND FLEET_CONTROL_PLANE FLEET_DRIVER_CALLER
+# Never reach a real Rex (LYS-725): no Rex context from the caller (a run
+# inside a Rex terminal or a fleet worker), and a rex CLI that does not exist
+# unless a section sets its own fake. A worker's FLEET_REX_TTY would otherwise
+# let the hook tests write into the worker's own terminal.
+unset REX_SESSION REX_BLOCK REX_SERVER REX_CLIENT FLEET_REX_SERVER FLEET_REX_TTY FLEET_REX_HOOK \
+    FLEET_REX_PERMISSION_MODE FLEET_REX_OUTPUT_LINES FLEET_REX_CONFIRM_SECS
+export FLEET_REX_BIN="$WORK/no-rex-here/rex" FLEET_REX_APP_BIN="$WORK/no-rex-here/rex-app"
+# Launch records (drivers/rex.sh) never go to ~/.local/state/fleet-rex from a test.
+export FLEET_REX_STATE_DIR="$WORK/rex-state"
 # isolate_git — clear every repository-selection variable git honours, so
 # `git -C <dir>` really means <dir>. Inherited GIT_DIR / GIT_WORK_TREE (a git
 # hook, `git rebase --exec`, a user shell) would otherwise point init / add /
@@ -84,7 +100,7 @@ mkdir -p "$SB/bin" "$SB/drivers" "$SB/t3"
 cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$SB/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/mock.sh" "$SB/drivers/"
 cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB/t3/"
-for real in t3code cmux herdr; do
+for real in t3code cmux herdr rex; do
     cat > "$SB/drivers/$real.sh" <<EOF
 #!/usr/bin/env bash
 echo "SELFTEST TRIPWIRE: drivers/$real.sh was invoked (\$*)" >&2
@@ -135,7 +151,7 @@ echo "== 5. backend selection order (--plan only)" >&2
 plan_backend() {
     local out rc=0
     out="$(env -u FLEET_BACKEND -u FLEET_CONTROL_PLANE -u CMUX_WORKSPACE_ID \
-        -u CMUX_SURFACE_ID -u __CFBundleIdentifier "$@" \
+        -u CMUX_SURFACE_ID -u __CFBundleIdentifier -u REX_SESSION -u REX_BLOCK "$@" \
         "$SB_LW" "${LAUNCH_ARGS[@]}" --plan 2>/dev/null)" || rc=$?
     if [[ $rc -ne 0 ]]; then echo "exit:$rc"; return 0; fi
     sed -n 's/^backend: //p' <<<"$out"
@@ -170,6 +186,30 @@ HPLAN="$(FLEET_BACKEND=herdr FLEET_HERDR_SESSION=fleet-x FLEET_HERDR_PERMISSION_
 grep -qx 'herdr-session: fleet-x' <<<"$HPLAN" && grep -qx 'herdr-permission-mode: default' <<<"$HPLAN" \
     || fail "herdr --plan ignores FLEET_HERDR_SESSION / FLEET_HERDR_PERMISSION_MODE: $HPLAN"
 ok "herdr --plan prints the session and permission mode it would use"
+# Rex (LYS-725): a Rex terminal's REX_SESSION selects rex, ahead of the cmux
+# and T3 environment signals (stale CMUX_* / T3 values reach Rex terminals via
+# the Rex server's environment); explicit choices still win.
+expect_backend rex    REX_SESSION=session:selftest
+expect_backend rex    REX_SESSION=session:selftest CMUX_WORKSPACE_ID=ws-selftest CMUX_SURFACE_ID=sf-selftest
+expect_backend rex    REX_SESSION=session:selftest __CFBundleIdentifier=com.t3tools.t3code
+expect_backend rex    FLEET_BACKEND=rex
+expect_backend mock   FLEET_BACKEND=mock REX_SESSION=session:selftest
+expect_backend cmux   FLEET_BACKEND=cmux REX_SESSION=session:selftest
+expect_backend t3code FLEET_CONTROL_PLANE=t3 REX_SESSION=session:selftest
+expect_backend cmux   REX_BLOCK=block:only-block CMUX_SURFACE_ID=sf-selftest
+mkdir -p "$WORK/rexplan"
+printf '#!/bin/sh\necho "rex invoked: $*" >> "%s/rexplan/calls"\nexit 0\n' "$WORK" > "$WORK/rexplan/rex"; chmod +x "$WORK/rexplan/rex"
+RPLAN="$(env -u FLEET_REX_PERMISSION_MODE FLEET_BACKEND=rex FLEET_REX_BIN="$WORK/rexplan/rex" "$SB_LW" "${LAUNCH_ARGS[@]}" --plan)" \
+    || fail "rex --plan exited non-zero"
+grep -qx "rex-bin: $WORK/rexplan/rex" <<<"$RPLAN" && grep -qx 'rex-server: local (the Rex app'"'"'s server)' <<<"$RPLAN" \
+    && grep -qx 'rex-permission-mode: auto' <<<"$RPLAN" || fail "rex --plan lines: $RPLAN"
+RPLAN="$(FLEET_BACKEND=rex FLEET_REX_BIN="$WORK/rexplan/rex" FLEET_REX_SERVER=unix:///tmp/x.sock FLEET_REX_PERMISSION_MODE=manual "$SB_LW" "${LAUNCH_ARGS[@]}" --plan)"
+grep -qx 'rex-server: unix:///tmp/x.sock' <<<"$RPLAN" && grep -qx 'rex-permission-mode: manual' <<<"$RPLAN" || fail "rex --plan with a server: $RPLAN"
+RPLAN="$(FLEET_BACKEND=rex FLEET_REX_SERVER=forge "$SB_LW" "${LAUNCH_ARGS[@]}" --plan)"
+grep -q '^rex-server: REFUSED .forge. — remote Rex hosts are not supported yet' <<<"$RPLAN" && grep -q '^rex-bin: NOT FOUND' <<<"$RPLAN" \
+    || fail "rex --plan with a remote server / missing CLI: $RPLAN"
+[[ ! -e "$WORK/rexplan/calls" ]] || fail "rex --plan invoked the rex CLI: $(cat "$WORK/rexplan/calls")"
+ok "rex --plan prints the resolved CLI, server (local / unix / REFUSED remote) and permission mode, and never runs rex"
 mv "$SB/drivers/mock.sh" "$SB/drivers/mock.sh.away"
 expect_backend exit:2 FLEET_BACKEND=mock
 mv "$SB/drivers/mock.sh.away" "$SB/drivers/mock.sh"
@@ -726,7 +766,7 @@ mkdir -p "$SB5/bin" "$SB5/drivers" "$SB5/t3"
 cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$KIT_ROOT/bin/dispatch.sh" "$SB5/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/herdr.sh" "$KIT_ROOT/drivers/herdr.env" "$SB5/drivers/"
 cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB5/t3/"
-for real in t3code cmux mock; do
+for real in t3code cmux mock rex; do
     printf '#!/usr/bin/env bash\necho "SELFTEST TRIPWIRE: drivers/%s.sh (herdr sandbox)" >&2\ntouch "%s/TRIPPED"\nexit 99\n' \
         "$real" "$WORK" > "$SB5/drivers/$real.sh"
 done
@@ -1255,6 +1295,7 @@ mkdir -p "$SB6/bin" "$SB6/drivers" "$SB6/t3"
 cp "$KIT_ROOT/bin/t3-bump.sh" "$SB6/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$SB6/drivers/"
 cp "$SB5/drivers/herdr.env" "$SB6/drivers/"     # pin = the fake's schema
+cp "$KIT_ROOT/drivers/rex.env" "$SB6/drivers/"   # sourced by t3-bump.sh; rex itself is absent here (FLEET_REX_BIN)
 cp "$KIT_ROOT/t3/t3.env" "$SB6/t3/"
 chmod +x "$SB6/bin/t3-bump.sh"
 mkdir -p "$WORK/t3home-bump/userdata"
@@ -1331,4 +1372,957 @@ if [[ -z "${FLEET_SELFTEST_NESTED:-}" ]]; then
     ok "t3-bump herdr-to 0.9.6 (protocol $NEW7P) passes the REAL nested self-test on a full kit copy (was pinned $OLD7)"
 fi
 
-echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub) verified" >&2
+echo "== 15. Rex contract pieces (pure functions, no rex)" >&2
+# shellcheck source=../drivers/_contract.sh
+rmap() { ( source "$KIT_ROOT/drivers/_contract.sh"; rex_map_state "$@" ); }
+expect_rmap() {   # expect_rmap WANT PRESENT EXITED ROOT OTHERS
+    local want="$1" got; shift
+    got="$(rmap "$@")"
+    [[ "$got" == "$want" ]] || fail "rex_map_state [$*] -> '$got', expected '$want'"
+}
+REX_STATES="idle working done blocked error"
+for st in $REX_STATES "" frobnicated; do
+    expect_rmap dead false false "$st" ""
+    expect_rmap dead true true "$st" ""
+    expect_rmap dead false true "$st" "blocked"
+    case "$st" in
+        blocked|error) want=blocked ;;
+        done)          want=done ;;
+        *)             want=working ;;
+    esac
+    expect_rmap "$want" true false "$st" ""
+    expect_rmap blocked true false "$st" "working blocked"
+    for child in idle working done error frobnicated; do
+        expect_rmap "$want" true false "$st" "$child"
+    done
+done
+for st in $REX_STATES; do
+    grep -qE "^#[[:space:]]+root ${st}[[:space:]]|^#[[:space:]]+any record \\(root or child\\) ${st}" "$KIT_ROOT/drivers/rex.sh" \
+        || fail "drivers/rex.sh mapping table comment does not list Rex state '$st'"
+done
+for row in 'no record at all' 'several records' 'process exited' 'session or block gone' 'another process than the spawned pid'; do
+    grep -q "^#.*$row" "$KIT_ROOT/drivers/rex.sh" || fail "drivers/rex.sh mapping table lacks the row '$row'"
+done
+ok "rex_map_state: gone / pid-mismatch / exited -> dead (even with done or blocked records); any blocked -> blocked; root error -> blocked; root done -> done; idle / working / none / unknown -> working; child done/error never decide; every row in the driver's table"
+rlabel() { ( source "$KIT_ROOT/drivers/_contract.sh"; rex_session_label "$@" ); }
+[[ "$(rlabel fleet rex-driver)" == "fleet/rex-driver" ]] || fail "rex label: $(rlabel fleet rex-driver)"
+[[ "$(rlabel 'BB co' $'fix:it\tnow ü')" == "BB-co/fix-it-now---" ]] || fail "rex label sanitising: '$(rlabel 'BB co' $'fix:it\tnow ü')'"
+LA="$(rlabel fleet "$(printf 'x%.0s' $(seq 1 140))a")"; LB="$(rlabel fleet "$(printf 'x%.0s' $(seq 1 140))b")"
+[[ ${#LA} -eq 128 && "$LA" != "$LB" && "${LA:0:119}" == "${LB:0:119}" ]] || fail "long rex labels: ${#LA} '$LA' / '$LB'"
+[[ "$LA" == "$(rlabel fleet "$(printf 'x%.0s' $(seq 1 140))a")" ]] || fail "rex label not stable"
+ok "rex_session_label: {client}/{slug}, bytes outside [A-Za-z0-9._/-] -> '-', over 128 -> 119-char prefix + '-' + 8 hex (distinct, stable)"
+raddr() { ( source "$KIT_ROOT/drivers/_contract.sh"; FLEET_REX_SERVER="$1" rex_server_address ); }
+[[ -z "$(raddr '')" ]] || fail "empty FLEET_REX_SERVER must mean the local server"
+[[ "$(raddr unix:///tmp/a%20b/rex.sock)" == "unix:///tmp/a%20b/rex.sock" ]] || fail "unix address not accepted"
+for bad in forge NUC https://forge.example:7777 tcp://127.0.0.1:9 'unix:///tmp/a b.sock' unix://relative.sock; do
+    rc=0; raddr "$bad" >/dev/null 2>"$WORK/raddr.err" || rc=$?
+    [[ $rc -eq 2 ]] || fail "FLEET_REX_SERVER='$bad' -> exit $rc, expected 2"
+done
+rc=0; raddr forge >/dev/null 2>"$WORK/raddr.err" || rc=$?
+grep -q 'remote Rex hosts are not supported yet (LYS-725 phase 2)' "$WORK/raddr.err" || fail "remote refusal text: $(cat "$WORK/raddr.err")"
+ok "rex_server_address: '' = local, unix:// accepted, host labels / network addresses / malformed sockets -> 2 'remote Rex hosts are not supported yet (LYS-725 phase 2)'"
+rbin() { ( source "$KIT_ROOT/drivers/_contract.sh"; env "$@" bash -c 'source "$0"; rex_resolve_bin' "$KIT_ROOT/drivers/_contract.sh" ); }
+mkdir -p "$WORK/rexres/path" "$WORK/rexres/app"
+printf '#!/bin/sh\n' > "$WORK/rexres/path/rex"; printf '#!/bin/sh\n' > "$WORK/rexres/app/rex"; printf 'x' > "$WORK/rexres/notexec"
+chmod +x "$WORK/rexres/path/rex" "$WORK/rexres/app/rex"
+[[ "$(rbin FLEET_REX_BIN="$WORK/rexres/app/rex" PATH="$WORK/rexres/path:/usr/bin:/bin")" == "$WORK/rexres/app/rex" ]] || fail "FLEET_REX_BIN must win"
+rc=0; rbin FLEET_REX_BIN="$WORK/rexres/notexec" PATH="$WORK/rexres/path:/usr/bin:/bin" >/dev/null || rc=$?
+[[ $rc -eq 1 ]] || fail "a non-executable FLEET_REX_BIN must not fall back (exit $rc)"
+[[ "$(env -u FLEET_REX_BIN bash -c 'PATH="$1:/usr/bin:/bin"; source "$2"; rex_resolve_bin' _ "$WORK/rexres/path" "$KIT_ROOT/drivers/_contract.sh")" == "$WORK/rexres/path/rex" ]] \
+    || fail "rex on PATH not used"
+[[ "$(env -u FLEET_REX_BIN FLEET_REX_APP_BIN="$WORK/rexres/app/rex" bash -c 'PATH=/usr/bin:/bin; source "$1"; rex_resolve_bin' _ "$KIT_ROOT/drivers/_contract.sh")" == "$WORK/rexres/app/rex" ]] \
+    || fail "app-bundle fallback not used"
+rc=0; env -u FLEET_REX_BIN FLEET_REX_APP_BIN="$WORK/rexres/none" bash -c 'PATH=/usr/bin:/bin; source "$1"; rex_resolve_bin' _ "$KIT_ROOT/drivers/_contract.sh" >/dev/null || rc=$?
+[[ $rc -eq 1 ]] || fail "no rex anywhere must return 1"
+grep -q '^REX_APP_BIN_DEFAULT="/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"$' "$KIT_ROOT/drivers/_contract.sh" \
+    || fail "app-bundle default path changed"
+ok "rex_resolve_bin: FLEET_REX_BIN (no fallback when wrong) > rex on PATH > app bundle > none"
+rvc() { ( source "$KIT_ROOT/drivers/_contract.sh"; rex_vcmp "$@" ); }
+[[ "$(rvc 0.1.0-preview.9 0.1.0-preview.18)" == -1 && "$(rvc 0.1.0-preview.18 0.1.0-preview.18)" == 0 \
+   && "$(rvc 0.1.0 0.1.0-preview.18)" == 1 && "$(rvc 0.2.0-preview.1 0.1.0-preview.18)" == 1 ]] || fail "rex_vcmp ordering"
+ok "rex_vcmp: preview.9 < preview.18 < release; core first"
+rfp() { ( source "$KIT_ROOT/drivers/_contract.sh"; rex_api_fingerprint ); }
+FP_DOC='{"methods":[{"name":"session.create","description":"a","invoke":{"method":"session.create"},"input_schema":{"type":"object","description":"x"}}],"block_types":[{"methods":[{"name":"process","invoke":{"method":"com.superlogical.terminal.process"},"args_schema":{"type":"object"}}]}]}'
+F1="$(rfp <<<"$FP_DOC")"; F2="$(rfp <<<"${FP_DOC//\"description\":\"x\"/\"description\":\"changed wording\"}")"
+F3="$(rfp <<<"${FP_DOC//\"type\":\"object\",\"description\":\"x\"/\"type\":\"array\"}")"
+F4="$(rfp <<<'{"methods":[],"block_types":[]}')"
+[[ "$F1" =~ ^[0-9a-f]{64}$ && "$F1" == "$F2" && "$F1" != "$F3" && "$F1" != "$F4" ]] || fail "rex_api_fingerprint: $F1 / $F2 / $F3 / $F4"
+rc=0; rfp <<<'not json' >/dev/null || rc=$?; [[ $rc -ne 0 ]] || fail "fingerprint of junk must fail"
+ok "rex_api_fingerprint: ignores descriptions, changes with a schema or a missing method, fails on junk"
+# FOLLOWUP-1 A: revision 7 HAS program_status (Zach's server, read live); the
+# pin and the docs must not claim otherwise.
+[[ "$(. "$KIT_ROOT/drivers/rex.env"; echo "$REX_MIN_STATUS_API_REVISION")" == 7 ]] || fail "REX_MIN_STATUS_API_REVISION must be 7 (lowest known revision with program_status)"
+grep -q 'lower bound, NOT a proven minimum' "$KIT_ROOT/drivers/rex.env" || fail "rex.env must call the revision a lower bound, not a minimum"
+# The docs exist in the repo, not in the partial kit copy the nested herdr-to
+# self-test runs from; check whichever of them are present.
+A_FILES=()
+for f in computers.md drivers/rex.sh bin/t3-bump.sh skills/dispatch/SKILL.md; do
+    [[ -f "$KIT_ROOT/$f" ]] && A_FILES+=("$KIT_ROOT/$f")
+done
+if grep -n 'revision 7 — no\|7 does not\|older than revision\|>= ${REX_MIN_STATUS_API_REVISION}\|< ${REX_MIN_STATUS_API_REVISION}' "${A_FILES[@]}" >&2; then
+    fail "a doc or message still says revision 7 lacks program_status or treats the revision as a hard minimum (lines above)"
+fi
+if [[ -f "$KIT_ROOT/computers.md" ]]; then
+    grep -q 'Status reporting WORKS on' "$KIT_ROOT/computers.md" && grep -q 'RECOMMENDED, to' "$KIT_ROOT/computers.md" \
+        || fail "computers.md must say status works on the MacBook's older server and a restart is recommended, not required"
+fi
+ok "pin: program_status known from API revision 7 (a lower bound); no doc or message says revision 7 lacks it or that a restart is required for state"
+
+echo "== 16. drivers/rex-status.sh hook (real pty, no Rex)" >&2
+HOOK="$KIT_ROOT/drivers/rex-status.sh"
+# hookrun MODE JSON [ENV=VAL...] — run the hook with FLEET_REX_TTY = a fresh
+# pty slave; prints repr() of the bytes the pty master received, then
+# 'stdout=<repr>' and 'rc=<n>'.
+hookrun() {
+    local mode="$1" json="$2"; shift 2
+    python3 - "$HOOK" "$mode" "$json" "$@" <<'PY'
+import os, select, subprocess, sys, tty
+hook, mode, data = sys.argv[1:4]
+extra = dict(a.split("=", 1) for a in sys.argv[4:])
+master, slave = os.openpty()
+tty.setraw(slave)
+path = os.ttyname(slave)
+env = {k: v for k, v in os.environ.items() if not k.startswith("FLEET_REX")}
+env["FLEET_REX_TTY"] = path
+env.update(extra)
+if env.get("FLEET_REX_TTY") == "UNSET":
+    del env["FLEET_REX_TTY"]
+p = subprocess.run([hook, mode], input=data.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=20)
+got = b""
+while select.select([master], [], [], 0.3)[0]:
+    chunk = os.read(master, 65536)
+    if not chunk:
+        break
+    got += chunk
+print(repr(got)); print("stdout=" + repr(p.stdout + p.stderr)); print("rc=%d" % p.returncode)
+PY
+}
+expect_hook() {   # expect_hook DESCRIPTION EXPECTED-BYTES-REPR MODE JSON [ENV...]
+    local desc="$1" want="$2" out; shift 2
+    out="$(hookrun "$@")" || fail "hook harness failed ($desc)"
+    [[ "$(sed -n 1p <<<"$out")" == "$want" ]] || fail "hook $desc wrote $(sed -n 1p <<<"$out"), expected $want"
+    [[ "$(sed -n 2p <<<"$out")" == "stdout=b''" && "$(sed -n 3p <<<"$out")" == "rc=0" ]] || fail "hook $desc: $(sed -n '2,3p' <<<"$out") (must print nothing, exit 0)"
+}
+b64() { printf '%s' "$1" | base64 | tr -d '\n'; }
+expect_hook "working" "b'\\x1b]7501;state=working:app=claude-code\\x1b\\\\'" working '{"hook_event_name":"PreToolUse"}'
+expect_hook "PermissionRequest" "b'\\x1b]7501;state=blocked:kind=permission:app=claude-code:msg=$(b64 'Permission needed: Bash')\\x1b\\\\'" \
+    permission '{"hook_event_name":"PermissionRequest","tool_name":"Bash"}'
+expect_hook "Notification permission_prompt" "b'\\x1b]7501;state=blocked:kind=permission:app=claude-code:msg=$(b64 'Claude needs your permission')\\x1b\\\\'" \
+    notify '{"notification_type":"permission_prompt","message":"Claude needs your permission"}'
+expect_hook "Notification elicitation_dialog" "b'\\x1b]7501;state=blocked:kind=question:app=claude-code:msg=$(b64 'Pick one')\\x1b\\\\'" \
+    notify '{"notification_type":"elicitation_dialog","message":"Pick one"}'
+expect_hook "Notification idle_prompt (ignored)" "b''" notify '{"notification_type":"idle_prompt","message":"waiting"}'
+expect_hook "Elicitation" "b'\\x1b]7501;state=blocked:kind=question:app=claude-code:msg=$(b64 'MCP server db asks for input: Password?')\\x1b\\\\'" \
+    elicitation '{"mcp_server_name":"db","message":"Password?"}'
+expect_hook "Stop" "b'\\x1b]7501;state=done:app=claude-code:msg=$(b64 'READY now')\\x1b\\\\'" \
+    stop '{"last_assistant_message":"READY\tnow\nsecond line","background_tasks":[]}'
+expect_hook "Stop with background tasks" "b'\\x1b]7501;state=working:app=claude-code:msg=$(b64 'Waiting on 2 background task(s)')\\x1b\\\\'" \
+    stop '{"last_assistant_message":"later","background_tasks":[{"id":"a"},{"id":"b"}]}'
+expect_hook "Stop without a message" "b'\\x1b]7501;state=done:app=claude-code:msg=$(b64 'Turn finished')\\x1b\\\\'" stop '{}'
+expect_hook "StopFailure" "b'\\x1b]7501;state=error:app=claude-code:msg=$(b64 'API error rate_limit: API Error: Rate limit reached')\\x1b\\\\'" \
+    stop-failure '{"error":"rate_limit","last_assistant_message":"API Error: Rate limit reached"}'
+expect_hook "control and bidi characters stripped" "b'\\x1b]7501;state=blocked:kind=permission:app=claude-code:msg=$(b64 'Permission needed: a ]0;x b c')\\x1b\\\\'" \
+    permission '{"tool_name":"a\u001b]0;x\u0007 b‮ c"}'
+LONGMSG="$(python3 -c 'print("y" * 5000)')"
+OUT="$(hookrun stop "{\"last_assistant_message\":\"$LONGMSG\"}")"
+python3 - "$(sed -n 1p <<<"$OUT")" <<'PY' || fail "a long Stop message broke the protocol limits"
+import ast, base64, sys
+raw = ast.literal_eval(sys.argv[1])
+assert raw.startswith(b"\x1b]7501;state=done:app=claude-code:msg=") and raw.endswith(b"\x1b\\"), raw[:80]
+msg = base64.b64decode(raw.split(b"msg=")[1][:-2]).decode()
+assert len(raw) < 4096 and len(msg.encode()) <= 2048 and len(msg) == 200, (len(raw), len(msg))
+PY
+expect_hook "malformed JSON" "b''" stop 'not json'
+expect_hook "unknown mode" "b''" frobnicate '{}'
+ok "hook bytes on a real pty: working; blocked/permission (PermissionRequest, permission_prompt); blocked/question (elicitation); idle_prompt ignored; done with the first reply line; working while background tasks run; error on StopFailure; control/bidi chars stripped; long msg capped (200 chars, < 4096-byte report); junk ignored; never any stdout/stderr, always exit 0"
+expect_hook "inert: FLEET_REX_TTY unset" "b''" working '{}' FLEET_REX_TTY=UNSET
+expect_hook "inert: FLEET_REX_TTY empty" "b''" stop '{}' FLEET_REX_TTY=
+: > "$WORK/not-a-tty"
+expect_hook "inert: FLEET_REX_TTY a regular file" "b''" working '{}' FLEET_REX_TTY="$WORK/not-a-tty"
+[[ ! -s "$WORK/not-a-tty" ]] || fail "the hook wrote into a non-tty FLEET_REX_TTY"
+expect_hook "inert: FLEET_REX_TTY /dev/null" "b''" stop '{}' FLEET_REX_TTY=/dev/null
+expect_hook "inert: FLEET_REX_TTY /dev/ttys path that does not exist" "b''" stop '{}' FLEET_REX_TTY=/dev/ttys999999
+ok "hook is inert (no bytes, no output, exit 0) when FLEET_REX_TTY is unset, empty, a file, /dev/null or a missing tty"
+python3 - "$KIT_ROOT/drivers/rex-claude-settings.json" <<'PY' || fail "drivers/rex-claude-settings.json wiring"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert set(d) == {"hooks"}, "the settings file must carry hooks only: %s" % list(d)
+h = d["hooks"]
+def modes(ev):
+    out = []
+    for m in h.get(ev, []):
+        for x in m["hooks"]:
+            assert x["type"] == "command" and x["command"].startswith('"${FLEET_REX_HOOK:-true}" '), x
+            assert not x.get("async"), x
+            out.append((m.get("matcher"), x["command"].split()[-1]))
+    return out
+want = {"UserPromptSubmit": "working", "PreToolUse": "working", "PostToolUse": "working",
+        "PostToolUseFailure": "working", "PermissionDenied": "working", "ElicitationResult": "working",
+        "PermissionRequest": "permission", "Notification": "notify", "Elicitation": "elicitation",
+        "Stop": "stop", "StopFailure": "stop-failure"}
+for ev, mode in want.items():
+    got = modes(ev)
+    assert got and all(m == mode for _, m in got), (ev, got)
+assert set(h) == set(want), set(h) ^ set(want)
+nm = modes("Notification")[0][0].split("|")
+assert "permission_prompt" in nm and "idle_prompt" not in nm and "auth_success" not in nm, nm
+PY
+ok "rex-claude-settings.json: hooks only; prompt/tool events -> working, PermissionRequest -> permission, Notification (permission/elicitation/agent input, never idle_prompt) -> notify, Elicitation -> elicitation, Stop -> stop, StopFailure -> stop-failure; inert without FLEET_REX_HOOK"
+
+echo "== 17. drivers/rex.sh against a fake rex (sandbox, temp HOME, no real Rex)" >&2
+# Real launch-worker.sh / fleet-ctl.sh / rex.sh / dispatch.sh; FLEET_REX_BIN is
+# a stateful python fake (state in RSTUB). HOME is a temp dir, so dispatch.sh
+# cuts worktrees there. The fake records every argv; the driver must pass
+# --autostart=false and -S <FLEET_REX_SERVER> on every call.
+SB8="$WORK/kit-rexstub"
+mkdir -p "$SB8/bin" "$SB8/drivers" "$SB8/t3"
+cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$KIT_ROOT/bin/dispatch.sh" "$SB8/bin/"
+cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/rex.sh" "$KIT_ROOT/drivers/rex.env" \
+   "$KIT_ROOT/drivers/rex-status.sh" "$KIT_ROOT/drivers/rex-claude-settings.json" "$SB8/drivers/"
+cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB8/t3/"
+for real in t3code cmux herdr mock; do
+    printf '#!/usr/bin/env bash\necho "SELFTEST TRIPWIRE: drivers/%s.sh (rex sandbox)" >&2\ntouch "%s/TRIPPED"\nexit 99\n' \
+        "$real" "$WORK" > "$SB8/drivers/$real.sh"
+done
+chmod +x "$SB8"/bin/*.sh "$SB8"/drivers/*.sh
+RSTUB="$WORK/rexstub"; RBIN="$WORK/rexbin"; RHOME="$WORK/rhome"
+mkdir -p "$RSTUB" "$RBIN" "$RHOME"
+cat > "$RBIN/rex" <<'REXPY'
+#!/usr/bin/env python3
+# selftest fake rex: the CLI subset drivers/rex.sh and bin/t3-bump.sh use.
+# State: $RSTUB_DIR/state.json. Every argv is logged (JSON per line) to
+# $RSTUB_DIR/calls. Injection files in $RSTUB_DIR: cli-version, cli-api,
+# server-version, server-api, no-status (server lacks program_status), down
+# (exit 4 everywhere but `version`), fail (block calls exit 1),
+# launch.mode (ok | exit | blocked | trust | norecord), no-bracketed,
+# kill-fails, api-extra (extra method -> other fingerprint).
+import json, os, sys, uuid
+D = os.environ["RSTUB_DIR"]
+argv = sys.argv[1:]
+with open(os.path.join(D, "calls"), "a") as fh:
+    fh.write(json.dumps(argv) + "\n")
+# The real CLI honours REX_SERVER when no -S is given; record any that leaks in.
+if os.environ.get("REX_SERVER"):
+    with open(os.path.join(D, "rex-server-env"), "a") as fh:
+        fh.write(os.environ["REX_SERVER"] + " " + json.dumps(argv) + "\n")
+def rd(name, default=""):
+    try:
+        with open(os.path.join(D, name)) as fh:
+            return fh.read().strip()
+    except OSError:
+        return default
+def has(name):
+    return os.path.exists(os.path.join(D, name))
+pin = {}
+for line in open(os.environ["REX_PIN_FILE"]):
+    if "=" in line and not line.startswith("#"):
+        k, v = line.strip().split("=", 1); pin[k] = v
+server = None
+if argv and argv[0] == "--autostart=false":
+    argv = argv[1:]
+if argv[:1] == ["-S"]:
+    server, argv = argv[1], argv[2:]
+cli_v = rd("cli-version", pin["REX_VERSION"]); cli_a = int(rd("cli-api", pin["REX_CLI_API_REVISION"]))
+srv_v = rd("server-version", cli_v); srv_a = int(rd("server-api", str(cli_a)))
+if argv[:2] == ["version", "--json"]:
+    print(json.dumps({"rex_version": cli_v, "api_revision": cli_a})); sys.exit(0)
+if has("down"):
+    sys.stderr.write("Error: no Rex server is running at %s, and autostart is disabled\n" % (server or "default")); sys.exit(4)
+stf = os.path.join(D, "state.json")
+st = json.load(open(stf)) if os.path.exists(stf) else {"sessions": {}, "pid": 4000}
+def save():
+    json.dump(st, open(stf, "w"))
+def notfound(what):
+    sys.stderr.write('Error: %s not found\n' % what); sys.exit(3)
+def opt(name):
+    return argv[argv.index(name) + 1] if name in argv else None
+def api_doc():
+    methods = [{"name": m, "invoke": {"method": m}, "input_schema": {"type": "object"}} for m in
+               ("server.version", "session.create", "session.destroy", "block.event", "client.key")]
+    if has("api-extra"):
+        methods[0]["input_schema"] = {"type": "object", "properties": {"x": {"type": "string"}}}
+    bm = ["process", "format", "write", "modes"] + ([] if has("no-status") else ["program_status"])
+    return {"methods": methods, "block_types": [{"creator": "com.superlogical.terminal",
+            "methods": [{"name": n, "invoke": {"method": "com.superlogical.terminal." + n},
+                         "args_schema": {"type": "object"}} for n in bm]}]}
+if argv[:3] == ["api", "call", "server.version"]:
+    print(json.dumps({"rex_version": srv_v, "api_revision": srv_a})); sys.exit(0)
+if argv[:2] == ["api", "list"]:
+    if has("api-list-fails"):
+        sys.stderr.write("Error: stub: api list failed\n"); sys.exit(1)
+    print(json.dumps(api_doc())); sys.exit(0)
+if argv[:2] == ["ls", "--json"]:
+    print(json.dumps({"sessions": [{"session_id": "session:" + k, "label": v["label"]} for k, v in st["sessions"].items()]}))
+    sys.exit(0)
+if argv[:1] == ["new"]:
+    label = argv[1]
+    cmd = argv[argv.index("--") + 1:]
+    sid, bid = str(uuid.uuid4()), str(uuid.uuid4())
+    st["pid"] += 1
+    mode = rd("launch.mode", "ok")
+    st["sessions"][sid] = {"label": label, "block": bid, "pid": st["pid"], "cwd": opt("-c"),
+                           "keep_open": "--keep-open" in argv, "argv": cmd, "mode": mode,
+                           "records": [], "exit": None, "reads": 0,
+                           "screen": "STUB-SCREEN line 1\nSTUB-SCREEN line 2\nSTUB-SCREEN line 3"}
+    if mode == "trust":
+        st["sessions"][sid]["screen"] = "Quick safety check: Is this a project you created or one you trust?\n ❯ No, exit\n   Yes, I trust this folder"
+    if mode == "exit":
+        st["sessions"][sid]["screen"] = "zsh: command not found: claude\nEXIT-SCREEN-MARKER"
+    save()
+    print(json.dumps({"session_id": "session:" + sid, "initial_windows": [{"window_id": "window:" + str(uuid.uuid4()),
+                      "block_ids": ["block:" + bid], "revision": 1}]}))
+    sys.exit(0)
+def target():
+    s, b = opt("-s"), opt("-b")
+    sid = (s or "").replace("session:", "")
+    if sid not in st["sessions"]:
+        notfound('block target "%s" not found: session scope: session "%s"' % (b, s))
+    ses = st["sessions"][sid]
+    if b is not None and (b.replace("block:", "") != ses["block"] or ses.get("closed")):
+        notfound('block target "%s"' % b)
+    return sid, ses
+if argv[:2] == ["block", "call"]:
+    sid, ses = target()
+    meth = [a for a in argv[2:] if not a.startswith("-") and a not in (opt("-s"), opt("-b"))][0]
+    if has("fail"):
+        sys.stderr.write("Error: stub: injected failure\n"); sys.exit(1)
+    if meth == "process":
+        okn = rd("process-ok-then-fail")
+        if okn:
+            if int(okn) > 0:
+                open(os.path.join(D, "process-ok-then-fail"), "w").write(str(int(okn) - 1))
+            else:
+                sys.stderr.write("Error: stub: server stopped answering\n"); sys.exit(1)
+        n = rd("process-fail-count")
+        if n and int(n) > 0:
+            open(os.path.join(D, "process-fail-count"), "w").write(str(int(n) - 1))
+            sys.stderr.write("Error: stub: process read failed\n"); sys.exit(1)
+        ses["reads"] += 1
+        pl = rd("process-pidless-after")
+        if pl:
+            if int(pl) > 0:
+                open(os.path.join(D, "process-pidless-after"), "w").write(str(int(pl) - 1))
+            else:
+                save(); print(json.dumps({"last_exit": None, "home": "/h"})); sys.exit(0)
+        if ses["mode"] == "exit" and ses["reads"] >= 2:
+            ses["exit"] = {"exit_code": 127, "error": "exit status 127"}
+        if ses["mode"] in ("ok",) and ses["reads"] >= 2 and not ses["records"]:
+            ses["records"] = [{"state": "working", "app": "claude-code", "updated_at": "t"}]
+        if ses["mode"] == "blocked" and ses["reads"] >= 2 and not ses["records"]:
+            ses["records"] = [{"state": "blocked", "kind": "permission", "app": "claude-code", "msg": "Permission needed: Bash", "updated_at": "t"}]
+        save()
+        if ses["exit"]:
+            print(json.dumps({"last_exit": ses["exit"], "home": "/h"}))
+        else:
+            print(json.dumps({"last_exit": None, "child": {"pid": ses.get("live_pid", ses["pid"]), "name": "2.1.325"}, "home": "/h"}))
+        sys.exit(0)
+    if meth == "program_status":
+        if has("no-status"):
+            sys.stderr.write('Error: block %s has no method "program_status"; methods: format, modes, process\n' % ses["block"][-6:]); sys.exit(1)
+        print(json.dumps({"records": ses["records"]})); sys.exit(0)
+    if meth == "modes":
+        print(json.dumps({"screen": "primary", "modes": [{"name": "insert", "number": 4, "ansi": True, "set": False},
+                          {"name": "bracketed_paste", "number": 2004, "set": not has("no-bracketed")}]}))
+        sys.exit(0)
+    sys.stderr.write('Error: block has no method "%s"\n' % meth); sys.exit(1)
+if argv[:2] == ["block", "close"]:
+    sid = (opt("-s") or "").replace("session:", "")
+    if sid not in st["sessions"]:
+        sys.stderr.write('Error: session target "%s" not found\n' % opt("-s")); sys.exit(3)
+    if has("kill-fails"):
+        sys.stderr.write("Error: stub: close failed\n"); sys.exit(1)
+    ses = st["sessions"][sid]
+    bid = argv[-1].replace("block:", "")
+    if bid == ses["block"] and not ses.get("closed"):
+        ses["closed"] = True
+    elif bid in ses.get("extra_blocks", []):
+        ses["extra_blocks"].remove(bid)
+    else:
+        sys.stderr.write('Error: block target "%s" not found\n' % argv[-1]); sys.exit(3)
+    save(); sys.exit(0)
+if argv[:2] == ["block", "ls"]:
+    sid = (opt("-s") or "").replace("session:", "")
+    if sid not in st["sessions"]:
+        sys.stderr.write('Error: session target "%s" not found\n' % opt("-s")); sys.exit(3)
+    ses = st["sessions"][sid]
+    blocks = [] if ses.get("closed") else [{"block_id": "block:" + ses["block"], "placement": "placed"}]
+    blocks += [{"block_id": "block:" + b, "placement": "detached"} for b in ses.get("extra_blocks", [])]
+    print(json.dumps({"blocks": blocks})); sys.exit(0)
+if argv[:1] == ["capture"]:
+    sid, ses = target()
+    print(ses["screen"]); sys.exit(0)
+if argv[:3] == ["api", "call", "block.event"]:
+    req = json.load(sys.stdin)
+    sid = req["session_id"].replace("session:", "")
+    if sid not in st["sessions"]:
+        sys.stderr.write("Error: session not found (status=404 code=session_not_found)\n"); sys.exit(3)
+    with open(os.path.join(D, "events"), "a") as fh:
+        fh.write(json.dumps(req) + "\n")
+    print("{}"); sys.exit(0)
+if argv[:1] == ["send-key"]:
+    sid, ses = target()
+    with open(os.path.join(D, "events"), "a") as fh:
+        fh.write(json.dumps({"key": argv[-1], "session_id": "session:" + sid}) + "\n")
+    sys.exit(0)
+if argv[:1] == ["kill"]:
+    sid = argv[1].replace("session:", "")
+    if sid not in st["sessions"]:
+        sys.stderr.write('Error: session target "%s" not found\n' % argv[1]); sys.exit(3)
+    if has("kill-fails"):
+        sys.stderr.write("Error: stub: kill failed\n"); sys.exit(1)
+    del st["sessions"][sid]; save(); sys.exit(0)
+sys.stderr.write("stub rex: unsupported %s\n" % argv); sys.exit(2)
+REXPY
+chmod +x "$RBIN/rex"
+RSOCK="unix://$WORK/fake-rex.sock"
+# The sandbox pin's API fingerprint matches the fake's API document.
+RFP="$(RSTUB_DIR="$RSTUB" REX_PIN_FILE="$SB8/drivers/rex.env" "$RBIN/rex" api list --json | ( source "$KIT_ROOT/drivers/_contract.sh"; rex_api_fingerprint ))"
+sed -i.bak "s/^REX_API_SHA256=.*/REX_API_SHA256=$RFP/" "$SB8/drivers/rex.env" && rm -f "$SB8/drivers/rex.env.bak"
+: > "$RSTUB/calls"
+RREPO="$WORK/scratch-repo-rex"
+make_scratch_repo "$RREPO"
+git clone -q --bare "$RREPO" "$WORK/rex-origin.git"
+git -C "$RREPO" remote add origin "$WORK/rex-origin.git"
+git -C "$RREPO" fetch -q origin
+git -C "$RREPO" remote set-head origin --auto >/dev/null
+# rrun CMD... — fake rex, temp HOME, a private server address, and caller Rex
+# context the driver must ignore.
+rrun() {
+    env HOME="$RHOME" RSTUB_DIR="$RSTUB" REX_PIN_FILE="$SB8/drivers/rex.env" FLEET_REX_BIN="$RBIN/rex" \
+        FLEET_REX_SERVER="$RSOCK" FLEET_REX_CONFIRM_SECS=3 FLEET_REX_STATE_DIR="$WORK/rex-state" REX_SESSION=session:caller-context REX_BLOCK=block:caller-context \
+        REX_SERVER=unix:///nonexistent/caller.sock "$@"
+}
+rspawn() {   # rspawn SLUG [ENV=VAL...] — launch-worker.sh with FLEET_BACKEND=rex
+    local slug="$1"; shift
+    rrun env FLEET_BACKEND=rex "$@" "$SB8/bin/launch-worker.sh" --client selftest --task-slug "$slug" \
+        --tier T2 --spec "$SPEC" --repo "${RSPAWN_REPO:-$RREPO}"
+}
+UUIDP='[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
+ROUT="$(rspawn rstub 2>"$WORK/rspawn.err")" || fail "rex spawn exited non-zero: $(cat "$WORK/rspawn.err")"
+echo "$ROUT" | sed 's/^/   | /' >&2
+rline() { sed -n "s/^$1: //p" <<<"$ROUT" | head -1; }
+RH="$(rline handle)"
+[[ "$RH" =~ ^rex:${UUIDP}/${UUIDP}/[0-9]+@unix://.*/fake-rex\.sock$ ]] || fail "rex handle '$RH' (expected rex:<session>/<block>/<pid>@unix://…)"
+[[ "$(sed -n 1p <<<"$ROUT")" == "control-plane: rex (explicit FLEET_BACKEND)" ]] || fail "rex control-plane line"
+RWT="$(rline worktree)"
+[[ "$RWT" == "$RHOME/code/.worktrees/selftest/rstub" && -d "$RWT" ]] || fail "rex worktree line '$RWT'"
+[[ "$(git -C "$RWT" rev-parse --abbrev-ref HEAD)" == "agent/selftest-rstub" ]] || fail "rex worktree not on agent/selftest-rstub"
+if git -C "$RWT" rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then fail "rex worktree branch has an upstream"; fi
+cmp -s "$SPEC" "$RWT/.agent/SPEC.md" || fail "spec not copied to <worktree>/.agent/SPEC.md"
+[[ "$(rline branch)" == "agent/selftest-rstub" && "$(rline base)" == origin/main* ]] || fail "rex branch/base lines"
+T2_MODEL="$(. "$SB8/t3/t3.env"; echo "$T3_TIER_T2_MODEL")"
+[[ "$(rline model)" == "claudeAgent/${T2_MODEL} (rex: claude, --permission-mode auto; pinned)" ]] || fail "rex model line '$(rline model)'"
+rline session | grep -q "^selftest/rstub (session:.* reporting status (hooks live); open it: Rex app or iOS app session picker -> 'selftest/rstub')" \
+    || fail "rex session line '$(rline session)'"
+python3 - "$RSTUB/calls" "$RSOCK" "$RWT" "$SB8" "$T2_MODEL" <<'PY' || fail "rex calls: $(cat "$RSTUB/calls")"
+import json, sys
+calls = [json.loads(l) for l in open(sys.argv[1])]
+sock, wt, sb, model = sys.argv[2:6]
+for c in calls:
+    if c[:2] == ["version", "--json"]:
+        continue
+    assert c[:3] == ["--autostart=false", "-S", sock], "call without --autostart=false -S <server>: %s" % c
+    for a in c:
+        assert "caller-context" not in a and "caller.sock" not in a, c
+news = [c for c in calls if c[3:4] == ["new"]]
+assert len(news) == 1, news
+n = news[0]
+assert n[4] == "selftest/rstub" and n[n.index("-c") + 1] == wt and "--keep-open" in n and "--json" in n, n
+argv = n[n.index("--") + 1:]
+assert argv[0] == "/usr/bin/env", argv
+assert "CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1" in argv and "FLEET_REX_HOOK=%s/drivers/rex-status.sh" % sb in argv, argv
+for v in ("CLAUDECODE", "CMUX_SURFACE_ID", "T3CODE_THREADS_TOKEN", "FLEET_REX_TTY"):
+    assert v in argv and argv[argv.index(v) - 1] == "-u", v
+i = argv.index("/bin/sh")
+assert argv[i + 1] == "-c" and 'FLEET_REX_TTY="$(tty' in argv[i + 2] and argv[i + 2].endswith('exec "$@"') and argv[i + 3] == "fleet-rex-worker", argv[i:i + 4]
+agent = argv[i + 4:]
+assert agent[:7] == ["claude", "--model", model, "--permission-mode", "auto", "--settings", sb + "/drivers/rex-claude-settings.json"], agent
+pre = agent[7]
+assert len(agent) == 8, agent
+for want in (".agent/SPEC.md is your spec", "do not rename this Rex session", "agent/selftest-rstub", wt, "selftest/rstub"):
+    assert want in pre, (want, pre)
+PY
+if grep -q 'DRIFT\|OLDER THAN CLI\|HAS NO program_status' "$WORK/rspawn.err"; then fail "drift warning with a matching pin: $(cat "$WORK/rspawn.err")"; fi
+# FOLLOWUP-2 #1: spawn writes the launch record (0700 dir, 0600 file).
+RREC="$WORK/rex-state/$(cut -d/ -f1 <<<"${RH#rex:}")"
+[[ -f "$RREC" && "$(stat -f %Lp "$WORK/rex-state")" == 700 && "$(stat -f %Lp "$RREC")" == 600 ]] \
+    || fail "launch record missing or wrong modes: $(ls -la "$WORK/rex-state" 2>&1)"
+grep -qx "block=$(cut -d/ -f2 <<<"${RH#rex:}")" "$RREC" && grep -qx "server=$RSOCK" "$RREC" && grep -qx "label=selftest/rstub" "$RREC" \
+    && grep -qx "worktree=$RWT" "$RREC" || fail "launch record content: $(cat "$RREC")"
+[[ -z "$(find "$WORK/rex-state" -name '.rec.*')" ]] || fail "launch record temp file left behind"
+[[ ! -e "$RHOME/.local/state/fleet-rex" ]] || fail "a launch record went to the default state dir"
+ok "spawn writes the launch record <state>/<session> (block, server, label, worktree), dir 0700, file 0600, via temp + rename"
+ok "spawn: handle rex:<session>/<block>/<pid>@<server>, worktree via dispatch.sh (no upstream) + .agent/SPEC.md, one session labelled {client}/{slug} with cwd = worktree, --keep-open; argv exec'd: env (drops CLAUDECODE/CMUX/T3 token, sets FLEET_REX_HOOK + CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1) -> sh tty wrapper -> claude --model pin --permission-mode auto --settings hooks + preamble; every call --autostart=false -S <server>, caller REX_* ignored"
+
+# Launch confirmation, three outcomes (+ the window ending without a report).
+echo exit > "$RSTUB/launch.mode"
+rc=0; RFOUT="$(rspawn rexit 2>"$WORK/rexit.err")" || rc=$?
+[[ $rc -eq 1 ]] || fail "exited agent -> spawn exit $rc, expected 1"
+grep -q '^handle: rex:' <<<"$RFOUT" && grep -q '^worktree: ' <<<"$RFOUT" || fail "failed launch did not keep handle + worktree on stdout: $RFOUT"
+grep -q 'LAUNCH FAILED: the claude process in Rex session session:.* exited during launch' "$WORK/rexit.err" \
+    && grep -q 'last_exit {"exit_code":127' "$WORK/rexit.err" && grep -q 'EXIT-SCREEN-MARKER' "$WORK/rexit.err" \
+    && grep -q 'exists:  worktree' "$WORK/rexit.err" && grep -q 'exists:  Rex session session:' "$WORK/rexit.err" \
+    && grep -q 'bin/fleet-ctl.sh kill rex:' "$WORK/rexit.err" || fail "failed launch report: $(cat "$WORK/rexit.err")"
+echo blocked > "$RSTUB/launch.mode"
+RBOUT="$(rspawn rblock 2>"$WORK/rblock.err")" || fail "blocked-at-startup spawn exited non-zero: $(cat "$WORK/rblock.err")"
+grep -q '^session: .*BLOCKED at startup' <<<"$RBOUT" && grep -q 'WARNING: rex worker selftest/rblock started but is blocked at startup' "$WORK/rblock.err" \
+    || fail "blocked status at startup not reported: $RBOUT"
+echo trust > "$RSTUB/launch.mode"
+RTOUT="$(rspawn rtrust 2>"$WORK/rtrust.err")" || fail "trust-dialog spawn exited non-zero: $(cat "$WORK/rtrust.err")"
+grep -q "^session: .*BLOCKED at startup — Claude's folder-trust dialog" <<<"$RTOUT" || fail "trust dialog not reported: $RTOUT"
+echo norecord > "$RSTUB/launch.mode"
+RNOUT="$(rspawn rnorec 2>"$WORK/rnorec.err")" || fail "a running agent with no status report was reported as a failed launch: $(cat "$WORK/rnorec.err")"
+grep -q '^session: .*running (pid [0-9]*); no status report within 3s' <<<"$RNOUT" || fail "no-report launch note: $RNOUT"
+rm -f "$RSTUB/launch.mode"
+ok "launch confirmation from Rex's process report: exited -> exit 1 with last_exit + screen tail + exists/missing; blocked record or trust dialog -> exit 0 'BLOCKED at startup'; window ends with the agent running and silent -> exit 0, never a failure"
+
+# Refusals before anything is created.
+no_rbranch() {
+    if git -C "$RREPO" show-ref --verify --quiet "refs/heads/agent/selftest-$1" || [[ -e "$RHOME/code/.worktrees/selftest/$1" ]]; then
+        fail "a refused rex spawn cut branch/worktree for $1"
+    fi
+}
+for remote in forge NUC https://forge.example:7777; do
+    : > "$RSTUB/calls"
+    rc=0; rspawn rremote FLEET_REX_SERVER="$remote" >/dev/null 2>"$WORK/rremote.err" || rc=$?
+    [[ $rc -eq 2 ]] && grep -q 'remote Rex hosts are not supported yet (LYS-725 phase 2)' "$WORK/rremote.err" \
+        || fail "remote server '$remote' -> exit $rc: $(cat "$WORK/rremote.err")"
+    [[ ! -s "$RSTUB/calls" ]] || fail "a refused remote spawn ran rex: $(cat "$RSTUB/calls")"
+    no_rbranch rremote
+done
+rc=0; rspawn rnobin FLEET_REX_BIN="$WORK/no-rex-here/rex" >/dev/null 2>"$WORK/rnobin.err" || rc=$?
+[[ $rc -eq 1 ]] && grep -q "FLEET_REX_BIN=.* is not an executable rex CLI" "$WORK/rnobin.err" || fail "missing rex -> exit $rc: $(cat "$WORK/rnobin.err")"
+rc=0; rrun env -u FLEET_REX_BIN FLEET_REX_APP_BIN="$WORK/no-rex-here/app" PATH=/usr/bin:/bin:/usr/sbin:/sbin FLEET_BACKEND=rex \
+    "$SB8/bin/launch-worker.sh" --client selftest --task-slug rnobin2 --tier T2 --spec "$SPEC" --repo "$RREPO" >/dev/null 2>"$WORK/rnobin2.err" || rc=$?
+[[ $rc -eq 1 ]] && grep -q 'rex CLI not found: not on PATH and not at' "$WORK/rnobin2.err" || fail "no rex anywhere -> exit $rc: $(cat "$WORK/rnobin2.err")"
+no_rbranch rnobin; no_rbranch rnobin2
+touch "$RSTUB/down"
+rc=0; rspawn rdown >/dev/null 2>"$WORK/rdown.err" || rc=$?
+rm -f "$RSTUB/down"
+[[ $rc -eq 1 ]] && grep -q 'no Rex server reachable at unix://.* — open Rex' "$WORK/rdown.err" || fail "server down -> exit $rc: $(cat "$WORK/rdown.err")"
+no_rbranch rdown
+rc=0; rspawn rstub >/dev/null 2>"$WORK/rdup.err" || rc=$?
+[[ $rc -eq 1 ]] && grep -q "LAUNCH REFUSED: .* already has a session labelled 'selftest/rstub'" "$WORK/rdup.err" || fail "duplicate label -> exit $rc: $(cat "$WORK/rdup.err")"
+git -C "$RREPO" branch -q agent/selftest-rexists
+rc=0; rspawn rexists >/dev/null 2>"$WORK/rexists.err" || rc=$?
+[[ $rc -eq 1 ]] && grep -q 'LAUNCH FAILED: bin/dispatch.sh exited 1 — no worktree, no Rex session, no agent' "$WORK/rexists.err" \
+    || fail "existing branch -> exit $rc: $(cat "$WORK/rexists.err")"
+rdirect() {   # rdirect [ENV=VAL...] -- SPAWN-FLAGS...
+    local envs=()
+    while [[ $# -gt 0 && "$1" != "--" ]]; do envs+=("$1"); shift; done
+    shift
+    rrun env FLEET_DRIVER_CALLER=launch-worker "${envs[@]+"${envs[@]}"}" "$SB8/drivers/rex.sh" spawn \
+        --repo "$RREPO" --branch agent/selftest-rx --spec "$SPEC" --client selftest --slug rx --tier T2 --model m1 "$@"
+}
+expect_rc 2 "rex spawn with an unknown --agent" rdirect -- --agent frobAgent
+grep -q "unknown --agent 'frobAgent'" "$WORK/rc.err" || fail "unknown agent message: $(cat "$WORK/rc.err")"
+expect_rc 2 "rex spawn with a bad permission mode" rdirect FLEET_REX_PERMISSION_MODE=yolo -- --agent claudeAgent
+expect_rc 2 "rex spawn with a codex permission mode it lacks" rdirect FLEET_REX_PERMISSION_MODE=plan -- --agent codex
+expect_rc 2 "rex spawn with a mismatched branch" rdirect -- --agent claudeAgent --branch agent/other
+expect_rc 4 "rex driver spawn invoked directly" env -u FLEET_DRIVER_CALLER "$SB8/drivers/rex.sh" spawn --repo "$RREPO"
+no_rbranch rx
+ok "refused before anything is created: remote server (forge / NUC / https; no rex call), missing CLI (FLEET_REX_BIN wrong, or none at all), server down ('open Rex'), duplicate label, existing branch, unknown agent, bad permission modes, direct invocation"
+
+# codex: launch works, no hooks.
+RCOUT="$(rrun env FLEET_DRIVER_CALLER=launch-worker "$SB8/drivers/rex.sh" spawn --repo "$RREPO" --branch agent/selftest-rcodex \
+    --spec "$SPEC" --client selftest --slug rcodex --tier X --model gpt-x --agent codex 2>"$WORK/rcodex.err")" \
+    || fail "codex spawn failed: $(cat "$WORK/rcodex.err")"
+grep -q '^session: .*no status reporting for codex' <<<"$RCOUT" || fail "codex session line: $RCOUT"
+tail -n 40 "$RSTUB/calls" | grep '"new"' | grep 'rcodex' | python3 -c '
+import json, sys
+n = json.loads(sys.stdin.readline())
+a = n[n.index("fleet-rex-worker") + 1:]
+assert a[:8] == ["codex", "--model", "gpt-x", "--sandbox", "workspace-write", "--ask-for-approval", "on-request", a[7]] and len(a) == 8, a
+assert "--settings" not in a
+' || fail "codex argv"
+ok "codex: --model pin + sandbox/approval flags (auto), no --settings; launch confirmed from the process after the settle window"
+
+# Drift warnings (warn, never refuse).
+echo 0.1.0-preview.99 > "$RSTUB/cli-version"
+rspawn rdrift1 >/dev/null 2>"$WORK/rdrift1.err" || fail "CLI-drifted spawn refused (must only warn)"
+grep -q 'WARNING: REX CLI VERSION DRIFT .* rex 0.1.0-preview.99' "$WORK/rdrift1.err" && grep -q 'bin/t3-bump.sh rex-to' "$WORK/rdrift1.err" \
+    || fail "no CLI drift warning: $(cat "$WORK/rdrift1.err")"
+echo 0.1.0-preview.7 > "$RSTUB/server-version"
+rspawn rdrift2 >/dev/null 2>"$WORK/rdrift2.err" || fail "server-older spawn refused"
+grep -q 'WARNING: REX SERVER OLDER THAN CLI .* runs rex 0.1.0-preview.7' "$WORK/rdrift2.err" || fail "no server-older warning: $(cat "$WORK/rdrift2.err")"
+rm -f "$RSTUB/cli-version" "$RSTUB/server-version"; touch "$RSTUB/no-status"
+RNSOUT="$(rspawn rdrift3 2>"$WORK/rdrift3.err")" || fail "no-program_status spawn refused"
+grep -q 'WARNING: REX SERVER HAS NO program_status' "$WORK/rdrift3.err" && grep -q 'WARNING: REX API DRIFT' "$WORK/rdrift3.err" \
+    || fail "no program_status warning: $(cat "$WORK/rdrift3.err")"
+grep -q "^session: .*no program_status, so state can only say working or dead" <<<"$RNSOUT" || fail "no-status launch note: $RNSOUT"
+RNSH="$(sed -n 's/^handle: //p' <<<"$RNSOUT")"
+rm -f "$RSTUB/no-status"; touch "$RSTUB/api-extra"
+rspawn rdrift4 >/dev/null 2>"$WORK/rdrift4.err" || fail "API-drifted spawn refused"
+grep -q 'WARNING: REX API DRIFT' "$WORK/rdrift4.err" || fail "no API fingerprint warning: $(cat "$WORK/rdrift4.err")"
+rm -f "$RSTUB/api-extra"
+ok "drift -> loud warning, launch continues: CLI != pin, server older than CLI, server without program_status, API fingerprint != pin"
+# FOLLOWUP-1 B2: no successful process read at all -> not a launch.
+echo 999 > "$RSTUB/process-fail-count"
+rc=0; RPFOUT="$(rspawn rpfail 2>"$WORK/rpfail.err")" || rc=$?
+rm -f "$RSTUB/process-fail-count"
+[[ $rc -eq 1 ]] && grep -q 'LAUNCH FAILED: could not observe the claude process' "$WORK/rpfail.err" \
+    && grep -q 'every process read failed' "$WORK/rpfail.err" && grep -q 'the session may still be running' "$WORK/rpfail.err" \
+    && grep -q 'exists:  Rex session session:' "$WORK/rpfail.err" && grep -q 'check session:.* in the Rex app and close it there' "$WORK/rpfail.err" \
+    && grep -q '^worktree: ' <<<"$RPFOUT" || fail "every confirmation read failed -> exit $rc: $RPFOUT / $(cat "$WORK/rpfail.err")"
+echo 6 > "$RSTUB/process-fail-count"     # the whole 3 s window fails, the last read succeeds
+RPLOUT="$(rspawn rplate 2>"$WORK/rplate.err")" || fail "an agent observed running by the late read was failed: $(cat "$WORK/rplate.err")"
+rm -f "$RSTUB/process-fail-count"
+grep -q '^session: .*observed only by a late read' <<<"$RPLOUT" && grep -q '^handle: rex:.*/[1-9][0-9]*@' <<<"$RPLOUT" || fail "late-read launch: $RPLOUT"
+# FOLLOWUP-2 #3: the LAST read decides. (ok, fail, fail, …) -> UNKNOWN, non-zero.
+echo norecord > "$RSTUB/launch.mode"; echo 1 > "$RSTUB/process-ok-then-fail"
+rc=0; RSTALE="$(rspawn rstale 2>"$WORK/rstale.err")" || rc=$?
+rm -f "$RSTUB/process-ok-then-fail"
+[[ $rc -eq 1 ]] && grep -q 'agent:   UNKNOWN — was running (pid [0-9]*) at the last successful read; Rex has not shown it since' "$WORK/rstale.err" \
+    && grep -q 'LAUNCH FAILED: could not confirm the claude process' "$WORK/rstale.err" && grep -q 'exists:  Rex session session:' "$WORK/rstale.err" \
+    && grep -q '^worktree: ' <<<"$RSTALE" || fail "stale running observation -> exit $rc: $RSTALE / $(cat "$WORK/rstale.err")"
+# (fail, fail, …, ok) -> the last read shows it running -> launched.
+echo 5 > "$RSTUB/process-fail-count"
+RFRESH="$(rspawn rfresh 2>"$WORK/rfresh.err")" || fail "(fail…, ok) launch failed: $(cat "$WORK/rfresh.err")"
+rm -f "$RSTUB/process-fail-count" "$RSTUB/launch.mode"
+grep -q '^session: .*running (pid [0-9]*)' <<<"$RFRESH" || fail "(fail…, ok) session line: $RFRESH"
+# FOLLOWUP-3 #2: a reply with neither last_exit nor a child pid is not an observation.
+echo norecord > "$RSTUB/launch.mode"; echo 1 > "$RSTUB/process-pidless-after"
+rc=0; RPL1="$(rspawn rpidless1 2>"$WORK/rpidless1.err")" || rc=$?
+[[ $rc -eq 1 ]] && grep -q 'agent:   UNKNOWN — was running (pid [0-9]*) at the last successful read' "$WORK/rpidless1.err" \
+    || fail "earlier pid then pid-less replies -> exit $rc: $RPL1 / $(cat "$WORK/rpidless1.err")"
+echo 0 > "$RSTUB/process-pidless-after"
+rc=0; RPL2="$(rspawn rpidless2 2>"$WORK/rpidless2.err")" || rc=$?
+rm -f "$RSTUB/process-pidless-after" "$RSTUB/launch.mode"
+[[ $rc -eq 1 ]] && grep -q 'LAUNCH FAILED: could not observe the claude process' "$WORK/rpidless2.err" \
+    && ! grep -q '^session: ' <<<"$RPL2" || fail "replies that never carry a pid -> exit $rc: $RPL2 / $(cat "$WORK/rpidless2.err")"
+ok "spawn: process replies with neither last_exit nor a pid count as failed reads — earlier pid then pid-less -> exit 1 UNKNOWN; never a pid -> exit 1"
+# FOLLOWUP-3 #3: numeric env vars are base 10 and validated before any Rex call.
+R08="$(rspawn r08 FLEET_REX_CONFIRM_SECS=08 2>"$WORK/r08.err")" || fail "FLEET_REX_CONFIRM_SECS=08 spawn failed: $(cat "$WORK/r08.err")"
+grep -q '^session: ' <<<"$R08" || fail "08 spawn output: $R08"
+for bad in abc 12345 -1 '3 '; do
+    : > "$RSTUB/calls"
+    rc=0; rspawn rbadsecs FLEET_REX_CONFIRM_SECS="$bad" >/dev/null 2>"$WORK/rbadsecs.err" || rc=$?
+    [[ $rc -eq 2 && ! -s "$RSTUB/calls" ]] && grep -q 'FLEET_REX_CONFIRM_SECS must be a whole number' "$WORK/rbadsecs.err" \
+        || fail "FLEET_REX_CONFIRM_SECS='$bad' -> exit $rc, rex calls: $(wc -l < "$RSTUB/calls")"
+    no_rbranch rbadsecs
+done
+ok "FLEET_REX_CONFIRM_SECS=08 launches (base 10); non-numeric / too long -> exit 2 before any rex call, nothing created"
+ok "spawn: the last read decides — (ok, fail, fail, …) -> exit 1 'UNKNOWN — was running (pid N) at the last successful read'; (fail, …, ok) -> exit 0"
+ok "spawn: no successful process read at all -> one last read; still none -> exit 1 'could not observe … may still be running' + exists/missing; a late successful read of a running agent -> exit 0 with its pid"
+
+# state
+rctl() { rrun "$SB8/bin/fleet-ctl.sh" "$@"; }
+RSID="$(cut -d/ -f1 <<<"${RH#rex:}")"
+rset() {   # rset JSON — merge into the fake's session record for RSID
+    python3 -c '
+import json, sys
+f, sid, patch = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+st = json.load(open(f)); st["sessions"][sid].update(patch); json.dump(st, open(f, "w"))
+' "$RSTUB/state.json" "$RSID" "$1"
+}
+rec() { printf '{"state":"%s","app":"claude-code","updated_at":"t"%s}' "$1" "${2:+,$2}"; }
+expect_rstate() {   # expect_rstate WANT DESCRIPTION
+    local got
+    got="$(rctl state "$RH" 2>"$WORK/rstate.err")" || fail "rex state exited non-zero ($2): $(cat "$WORK/rstate.err")"
+    [[ "$got" == "$1" ]] || fail "rex state '$got', expected '$1' ($2)"
+    ok "rex state -> $1 ($2)"
+}
+rset "{\"records\":[$(rec working)]}";                                   expect_rstate working "root working"
+rset "{\"records\":[$(rec idle)]}";                                      expect_rstate working "root idle"
+rset '{"records":[]}';                                                   expect_rstate working "no record"
+rset "{\"records\":[$(rec frobnicated)]}";                               expect_rstate working "unknown state"
+rset "{\"records\":[$(rec blocked '"kind":"permission","msg":"Permission needed: Bash"')]}"; expect_rstate blocked "root blocked"
+grep -q 'note: rex status blocked/permission: Permission needed: Bash' "$WORK/rstate.err" || fail "blocked note: $(cat "$WORK/rstate.err")"
+rset "{\"records\":[$(rec done '"msg":"READY"')]}";                      expect_rstate done "root done"
+rset "{\"records\":[$(rec error '"msg":"API error rate_limit"')]}";      expect_rstate blocked "root error (stopped, waits on someone)"
+grep -q 'note: rex status error: API error rate_limit' "$WORK/rstate.err" || fail "error note: $(cat "$WORK/rstate.err")"
+rset "{\"records\":[$(rec done),$(rec blocked '"id":"build"')]}";        expect_rstate blocked "several records, a child blocked"
+rset "{\"records\":[$(rec working),$(rec done '"id":"build"'),$(rec error '"id":"test"')]}"; expect_rstate working "several records, children done/error only"
+touch "$RSTUB/no-status"
+expect_rstate working "server without program_status"
+[[ "$(grep -c 'has no program_status method' "$WORK/rstate.err")" == 1 ]] || fail "no-status note must appear exactly once: $(cat "$WORK/rstate.err")"
+rm -f "$RSTUB/no-status"
+rset "{\"records\":[$(rec done)],\"exit\":{\"exit_code\":0}}";          expect_rstate dead "agent exited (done record survives)"
+touch "$RSTUB/no-status"; expect_rstate dead "agent exited, server without program_status"; rm -f "$RSTUB/no-status"
+rset '{"exit":null,"live_pid":99999}';                                   expect_rstate dead "block runs another pid (restored session)"
+grep -q 'not the spawned pid' "$WORK/rstate.err" || fail "pid mismatch warning: $(cat "$WORK/rstate.err")"
+rset "{\"live_pid\":$(cut -d/ -f3 <<<"${RH%@*}"),\"records\":[$(rec working)]}"
+touch "$RSTUB/fail"
+rc=0; RSOUT="$(rctl state "$RH" 2>/dev/null)" || rc=$?
+rm -f "$RSTUB/fail"
+[[ $rc -eq 1 && -z "$RSOUT" ]] || fail "failed rex call -> exit $rc, stdout '$RSOUT' (expected 1, no state)"
+touch "$RSTUB/down"
+rc=0; RSOUT="$(rctl state "$RH" 2>"$WORK/rdownst.err")" || rc=$?
+rm -f "$RSTUB/down"
+[[ $rc -eq 1 && -z "$RSOUT" ]] && grep -q 'open Rex' "$WORK/rdownst.err" || fail "server down -> state exit $rc '$RSOUT'"
+ok "failed rex call / unreachable server -> exit 1, no state word"
+expect_rc 2 "rex handle without pid" rctl state "rex:${RSID}/$(cut -d/ -f2 <<<"${RH#rex:}")"
+expect_rc 2 "rex handle with a remote server" rctl state "${RH%@*}@forge"
+expect_rc 2 "rex handle with shell metacharacters" rctl state "${RH%@*};rm"
+expect_rc 4 "rex driver state invoked directly" env -u FLEET_DRIVER_CALLER "$SB8/drivers/rex.sh" state "$RH"
+
+# output
+RO="$(rctl output "$RH")" || fail "rex output failed"
+[[ "$(sed -n 2,4p <<<"$RO")" == $'STUB-SCREEN line 1\nSTUB-SCREEN line 2\nSTUB-SCREEN line 3' ]] || fail "rex output: $RO"
+RO="$(rctl output "$RH" 2>/dev/null | cat; FLEET_REX_OUTPUT_LINES=2 rctl output "$RH")"
+[[ "$(tail -2 <<<"$RO")" == $'STUB-SCREEN line 2\nSTUB-SCREEN line 3' ]] && grep -q '(last 2 lines' <<<"$RO" || fail "FLEET_REX_OUTPUT_LINES=2: $RO"
+grep -q '"capture", "-s", "session:[^"]*", "-b", "block:[^"]*", "--trim", "--unwrap"' "$RSTUB/calls" || fail "capture call shape"
+RO="$(FLEET_REX_OUTPUT_LINES=02 rctl output "$RH")" || fail "FLEET_REX_OUTPUT_LINES=02 failed"
+[[ "$(tail -2 <<<"$RO")" == $'STUB-SCREEN line 2\nSTUB-SCREEN line 3' ]] && grep -q '(last 2 lines' <<<"$RO" || fail "FLEET_REX_OUTPUT_LINES=02: $RO"
+expect_rc 2 "FLEET_REX_OUTPUT_LINES=abc" rrun env FLEET_REX_OUTPUT_LINES=abc "$SB8/bin/fleet-ctl.sh" output "$RH"
+ok "output -> rex capture --trim --unwrap, last N lines (FLEET_REX_OUTPUT_LINES)"
+
+# prompt
+: > "$RSTUB/events"
+rctl prompt "$RH" "selftest rex follow-up" || fail "rex prompt (argument) failed"
+python3 -c 'import sys; sys.stdout.write(("päste \"q\" line\n" * 12000) + "REX-STDIN-END-MARKER")' > "$WORK/rbig.txt"
+rctl prompt "$RH" - < "$WORK/rbig.txt" || fail "rex prompt - (large multi-line stdin) failed"
+python3 - "$RSTUB/events" "$WORK/rbig.txt" "$RSID" <<'PY' || fail "rex prompt events: $(head -c 600 "$RSTUB/events")"
+import json, sys
+ev = [json.loads(l) for l in open(sys.argv[1])]
+big = open(sys.argv[2], encoding="utf-8").read()
+assert ev[0]["event"] == {"type": "paste", "payload": {"text": "selftest rex follow-up"}}, ev[0]
+assert ev[1] == {"key": "enter", "session_id": "session:" + sys.argv[3]}, ev[1]
+rest = ev[2:]
+assert rest[-1]["key"] == "enter" and all(e.get("event", {}).get("type") == "paste" for e in rest[:-1]), rest[-1]
+assert len(rest) - 1 >= 2, "a large turn must be split under the 64 KiB request cap"
+assert "".join(e["event"]["payload"]["text"] for e in rest[:-1]) == big
+for e in rest[:-1]:
+    assert len(json.dumps(e, ensure_ascii=False).encode()) <= 48 * 1024 + 200
+PY
+if python3 -c '
+import json, sys
+for l in open(sys.argv[1]):
+    if any(len(a) > 1000 for a in json.loads(l)):
+        sys.exit(0)
+sys.exit(1)' "$RSTUB/calls"; then fail "a prompt went through argv"; fi
+ok "prompt (argument, and '-' multi-line stdin of $(wc -c < "$WORK/rbig.txt" | tr -d ' ') bytes) -> paste events under the 64 KiB cap whose texts concatenate to the turn exactly, then one Enter; never argv"
+: > "$RSTUB/events"
+rset "{\"records\":[$(rec blocked '"kind":"permission"')]}"
+rc=0; rctl prompt "$RH" "x" 2>"$WORK/rpblk.err" || rc=$?
+[[ $rc -eq 1 && ! -s "$RSTUB/events" ]] && grep -q 'reports blocked' "$WORK/rpblk.err" || fail "prompt to a blocked worker -> exit $rc"
+rset "{\"records\":[$(rec done)]}"; touch "$RSTUB/no-bracketed"
+rc=0; rctl prompt "$RH" $'two\nlines' 2>"$WORK/rpbr.err" || rc=$?
+rctl prompt "$RH" "one line is fine" || fail "single-line prompt refused without bracketed paste"
+rm -f "$RSTUB/no-bracketed"
+[[ $rc -eq 1 ]] && grep -q 'bracketed paste' "$WORK/rpbr.err" || fail "multi-line prompt without bracketed paste -> exit $rc"
+[[ "$(grep -c '"paste"' "$RSTUB/events")" == 1 ]] || fail "refused prompts must send nothing: $(cat "$RSTUB/events")"
+rc=0; printf '' | rctl prompt "$RH" - 2>/dev/null || rc=$?
+[[ $rc -eq 1 ]] || fail "empty prompt -> exit $rc"
+ok "prompt refused (exit 1, nothing sent) when the worker reports blocked, when a multi-line turn meets bracketed paste off, and when empty"
+
+# FOLLOWUP-1 B1 + FOLLOWUP-2 #1: kill / prompt act only on a session this
+# driver launched (its launch record), with the pid as a second factor.
+VICTIM_H="$(sed -n 's/^handle: //p' <<<"$RNOUT")"        # a live worker (norecord launch)
+VSID="$(cut -d/ -f1 <<<"${VICTIM_H#rex:}")"; VBID="$(cut -d/ -f2 <<<"${VICTIM_H#rex:}")"; VPID="$(cut -d/ -f3 <<<"${VICTIM_H%@*}")"
+RBID="$(cut -d/ -f2 <<<"${RH#rex:}")"
+sset() {   # sset SID JSON — merge into a fake session record
+    python3 -c '
+import json, sys
+f, sid, patch = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+st = json.load(open(f)); st["sessions"][sid].update(patch); json.dump(st, open(f, "w"))
+' "$RSTUB/state.json" "$1" "$2"
+}
+vset() { sset "$VSID" "$1"; }
+alive() {   # alive SID BID — the fake still has that block open
+    python3 -c '
+import json, sys
+st = json.load(open(sys.argv[1])); s = st["sessions"].get(sys.argv[2])
+sys.exit(0 if s and (s["block"] == sys.argv[3] and not s.get("closed") or sys.argv[3] in s.get("extra_blocks", [])) else 1)
+' "$RSTUB/state.json" "$1" "$2"
+}
+expect_refused_kill() {   # expect_refused_kill HANDLE WHY-PATTERN DESCRIPTION SID BID
+    : > "$RSTUB/calls"
+    local rc=0
+    rctl kill "$1" 2>"$WORK/rrefuse.err" || rc=$?
+    [[ $rc -eq 1 ]] && grep -q "REFUSED: rex kill: .*$2" "$WORK/rrefuse.err" && grep -q 'Nothing was closed' "$WORK/rrefuse.err" \
+        || fail "kill of $3 -> exit $rc: $(cat "$WORK/rrefuse.err")"
+    if grep -q '"kill"\|"close"' "$RSTUB/calls"; then fail "kill of $3 issued a close/kill: $(grep 'kill\|close' "$RSTUB/calls")"; fi
+    alive "$4" "$5" || fail "kill of $3 closed the block"
+}
+expect_refused_prompt() {   # expect_refused_prompt HANDLE PATTERN DESCRIPTION
+    : > "$RSTUB/events"
+    local rc=0
+    rctl prompt "$1" "typed into a foreign session?" 2>"$WORK/rpref.err" || rc=$?
+    [[ $rc -eq 1 && ! -s "$RSTUB/events" ]] && grep -q "$2" "$WORK/rpref.err" \
+        || fail "prompt with $3 -> exit $rc, events $(wc -c < "$RSTUB/events"): $(cat "$WORK/rpref.err")"
+}
+# A real session this driver did NOT launch: its true ids and pid make a
+# perfectly self-consistent handle — and it has no launch record.
+FOREIGN="$(RSTUB_DIR="$RSTUB" REX_PIN_FILE="$SB8/drivers/rex.env" "$RBIN/rex" --autostart=false -S "$RSOCK" new zach/own-work --json -- /bin/sleep 300)"
+FSID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["session_id"][8:])' <<<"$FOREIGN")"
+FBID="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["initial_windows"][0]["block_ids"][0][6:])' <<<"$FOREIGN")"
+sset "$FSID" '{"mode":"norecord"}'
+FPID="$(RSTUB_DIR="$RSTUB" REX_PIN_FILE="$SB8/drivers/rex.env" "$RBIN/rex" block call -s "session:$FSID" -b "block:$FBID" process | python3 -c 'import json,sys; print(json.load(sys.stdin)["child"]["pid"])')"
+FOREIGN_H="rex:${FSID}/${FBID}/${FPID}@${RSOCK}"
+expect_refused_kill   "$FOREIGN_H" "no fleet launch record for session:$FSID" "a real non-fleet session (true ids + pid, no record)" "$FSID" "$FBID"
+expect_refused_prompt "$FOREIGN_H" "REFUSED: rex prompt: no fleet launch record" "a real non-fleet session (no record)"
+FSET_EXITED='{"exit":{"exit_code":0}}'; sset "$FSID" "$FSET_EXITED"
+expect_refused_kill   "$FOREIGN_H" "no fleet launch record" "an exited single-block non-fleet session" "$FSID" "$FBID"
+NOBODY="00000000-0000-4000-8000-000000000000"
+expect_refused_kill   "rex:${VSID}/${NOBODY}/0@${RSOCK}"     "names block:$VBID, not the handle's block:$NOBODY" "a forged block on a fleet session" "$VSID" "$VBID"
+expect_refused_kill   "rex:${VSID}/${RBID}/${VPID}@${RSOCK}" "names block:$VBID, not the handle's block:$RBID"   "another session's block"            "$VSID" "$VBID"
+expect_refused_prompt "rex:${VSID}/${RBID}/${VPID}@${RSOCK}" "names block:$VBID, not the handle's"            "another session's block"
+expect_refused_kill   "rex:${VSID}/${VBID}/${VPID}@unix:///tmp/other-rex.sock" "names server '$RSOCK', not the handle's 'unix:///tmp/other-rex.sock'" "a handle naming another server" "$VSID" "$VBID"
+expect_refused_prompt "rex:${VSID}/${VBID}/${VPID}@unix:///tmp/other-rex.sock" "names server" "a handle naming another server"
+expect_refused_kill   "rex:${VSID}/${VBID}/0@${RSOCK}"       "records no agent pid"         "a pid-less handle while the agent runs" "$VSID" "$VBID"
+expect_refused_prompt "rex:${VSID}/${VBID}/0@${RSOCK}"       "REFUSED: rex prompt: the handle records no agent pid" "a pid-less handle"
+expect_refused_kill   "rex:${VSID}/${VBID}/77777@${RSOCK}"   "not the spawned pid"          "a handle whose pid is not the running program (restored session)" "$VSID" "$VBID"
+expect_refused_prompt "rex:${VSID}/${VBID}/77777@${RSOCK}"   "is gone"                      "a wrong pid"
+ok "kill and prompt REFUSE (exit 1; no close/kill, nothing pasted, block untouched): a real non-fleet session's true handle (running or exited) with no launch record; a record whose block or server differs from the handle; a pid-less or wrong-pid handle on a running agent"
+vset '{"exit":{"exit_code":0}}'
+rctl kill "rex:${VSID}/${VBID}/0@${RSOCK}" 2>"$WORK/rexitkill.err" || fail "kill of an exited fleet worker with a pid-less handle refused: $(cat "$WORK/rexitkill.err")"
+[[ "$(rctl state "$VICTIM_H" 2>/dev/null)" == dead && ! -e "$WORK/rex-state/$VSID" ]] || fail "exited worker not killed or its record kept"
+rctl kill "rex:${VSID}/${NOBODY}/0@${RSOCK}" 2>/dev/null || fail "kill naming a gone session (record removed) must stay exit 0"
+# FOLLOWUP-3 #1: a record is trusted only while it is private.
+RPERM_OUT="$(rspawn rperm 2>/dev/null)" || fail "spawn for the record-permission check failed"
+PH="$(sed -n 's/^handle: //p' <<<"$RPERM_OUT")"; PSID="$(cut -d/ -f1 <<<"${PH#rex:}")"; PBID="$(cut -d/ -f2 <<<"${PH#rex:}")"
+chmod 777 "$WORK/rex-state"
+expect_refused_kill   "$PH" "directory .* is group- or world-writable (mode 0777)" "a fleet worker whose record directory is 0777" "$PSID" "$PBID"
+expect_refused_prompt "$PH" "REFUSED: rex prompt: the launch record directory .* is group- or world-writable" "a 0777 record directory"
+chmod 700 "$WORK/rex-state"; chmod 666 "$WORK/rex-state/$PSID"
+expect_refused_kill   "$PH" "launch record .* is group- or world-writable (mode 0666)" "a fleet worker whose record is 0666" "$PSID" "$PBID"
+expect_refused_prompt "$PH" "REFUSED: rex prompt: the launch record .* is group- or world-writable" "a 0666 record"
+chmod 600 "$WORK/rex-state/$PSID"
+rctl prompt "$PH" "private again" || fail "prompt refused after the record was made private again"
+ok "a launch record is trusted only while private: a 0777 directory or a 0666 record -> kill and prompt REFUSED naming the permission; 0700/0600 -> accepted"
+
+# FOLLOWUP-2 #2: a block another client added survives; the session stays.
+REXTRA_OUT="$(rspawn rextra 2>/dev/null)" || fail "spawn for the extra-block check failed"
+XH="$(sed -n 's/^handle: //p' <<<"$REXTRA_OUT")"; XSID="$(cut -d/ -f1 <<<"${XH#rex:}")"; XBID="$(cut -d/ -f2 <<<"${XH#rex:}")"
+STRANGER="11111111-2222-4333-8444-555555555555"
+sset "$XSID" "{\"extra_blocks\":[\"$STRANGER\"]}"
+: > "$RSTUB/calls"
+rctl kill "$XH" 2>"$WORK/rxkill.err" || fail "kill of a worker whose session has another block -> non-zero: $(cat "$WORK/rxkill.err")"
+grep -q "\"block\", \"close\", \"-s\", \"session:$XSID\", \"block:$XBID\"" "$RSTUB/calls" || fail "kill did not close the worker's block by id: $(cat "$RSTUB/calls")"
+if grep -q '"kill"' "$RSTUB/calls"; then fail "kill removed a session that still holds another block"; fi
+alive "$XSID" "$STRANGER" || fail "the stranger's block was closed"
+! alive "$XSID" "$XBID" || fail "the worker's block is still open"
+grep -q 'kept because it still holds 1 block' "$WORK/rxkill.err" || fail "kill did not say the session was kept: $(cat "$WORK/rxkill.err")"
+[[ ! -e "$WORK/rex-state/$XSID" ]] || fail "record kept after the worker's block was closed"
+[[ "$(rctl state "$XH" 2>/dev/null)" == dead ]] || fail "worker with closed block not dead"
+rctl kill "$XH" 2>"$WORK/rxkill2.err" || fail "second kill (worker gone, session kept, record removed) -> non-zero: $(cat "$WORK/rxkill2.err")"
+alive "$XSID" "$STRANGER" || fail "second kill touched the stranger's block"
+# Already-gone path removes the record.
+RGONE_OUT="$(rspawn rgone 2>/dev/null)" || fail "spawn for the already-gone check failed"
+GH="$(sed -n 's/^handle: //p' <<<"$RGONE_OUT")"; GSID="$(cut -d/ -f1 <<<"${GH#rex:}")"
+[[ -f "$WORK/rex-state/$GSID" ]] || fail "no record for rgone"
+python3 -c 'import json,sys; f=sys.argv[1]; st=json.load(open(f)); del st["sessions"][sys.argv[2]]; json.dump(st, open(f,"w"))' "$RSTUB/state.json" "$GSID"
+rctl kill "$GH" 2>"$WORK/rgone.err" || fail "kill of a vanished session -> non-zero"
+grep -q 'already gone' "$WORK/rgone.err" && [[ ! -e "$WORK/rex-state/$GSID" ]] || fail "already-gone kill did not remove the record"
+ok "kill closes the worker's block by id: a block another client added survives with its session (exit 0, 'kept'); record removed; second kill exit 0 and leaves the stranger alone; already-gone kill removes the record; an exited fleet worker is closed even with a pid-less handle"
+
+# kill
+OTHER_H="$(sed -n 's/^handle: //p' <<<"$RBOUT")"
+: > "$RSTUB/calls"
+rctl kill "$RH" || fail "rex kill failed"
+grep -q "\"block\", \"close\", \"-s\", \"session:$RSID\", \"block:$RBID\"" "$RSTUB/calls" || fail "kill did not close the worker's block: $(cat "$RSTUB/calls")"
+grep -q "\"kill\", \"session:$RSID\"" "$RSTUB/calls" || fail "kill did not remove the emptied session: $(cat "$RSTUB/calls")"
+[[ ! -e "$WORK/rex-state/$RSID" ]] || fail "kill left the launch record"
+expect_rstate dead "after kill"
+: > "$RSTUB/calls"
+rctl kill "$RH" 2>"$WORK/rkill2.err" || fail "second rex kill not idempotent"
+grep -q 'already gone' "$WORK/rkill2.err" || fail "second kill note: $(cat "$WORK/rkill2.err")"
+[[ "$(grep -c '"kill"' "$RSTUB/calls")" -le 1 ]] || fail "second kill issued more than one kill"
+[[ -d "$RWT" ]] || fail "rex kill removed the worktree"
+rc=0; rctl prompt "$RH" "too late" 2>/dev/null || rc=$?; [[ $rc -eq 1 ]] || fail "prompt after kill -> exit $rc"
+rc=0; rctl output "$RH" >/dev/null 2>&1 || rc=$?; [[ $rc -eq 1 ]] || fail "output after kill -> exit $rc"
+[[ "$(rctl state "$OTHER_H" 2>/dev/null)" == "blocked" ]] || fail "another task's rex worker was disturbed by the kill"
+[[ "$(rctl state "$RNSH" 2>/dev/null)" == "working" ]] || fail "another task's rex worker (no-status) was disturbed"
+touch "$RSTUB/kill-fails"
+rc=0; rctl kill "$OTHER_H" 2>/dev/null || rc=$?
+rm -f "$RSTUB/kill-fails"
+[[ $rc -eq 1 ]] || fail "kill whose rex kill fails -> exit $rc, expected 1"
+ok "kill closes the worker's block, then removes the emptied session; record removed; second kill exits 0 with a note; worktree kept; prompt/output after kill exit 1; other sessions untouched; a failed kill exits 1"
+[[ ! -e "$WORK/TRIPPED" ]] || fail "a tripwire driver fired in the rex sandbox"
+[[ ! -e "$RSTUB/rex-server-env" ]] || fail "drivers/rex.sh let the caller's REX_SERVER reach rex: $(head -3 "$RSTUB/rex-server-env")"
+ok "no rex call from drivers/rex.sh ever saw the caller's REX_SERVER"
+
+echo "== 18. bin/t3-bump.sh rex section and rex-to (fake rex, no ssh, no live T3/herdr/Rex)" >&2
+SB9="$WORK/kit-bump-rex"
+mkdir -p "$SB9/bin" "$SB9/drivers" "$SB9/t3"
+cp "$KIT_ROOT/bin/t3-bump.sh" "$SB9/bin/"; chmod +x "$SB9/bin/t3-bump.sh"
+cp "$KIT_ROOT/drivers/_contract.sh" "$SB9/drivers/"
+cp "$SB5/drivers/herdr.env" "$SB9/drivers/"
+cp "$SB8/drivers/rex.env" "$SB9/drivers/"       # pin = the fake's fingerprint
+cp "$KIT_ROOT/t3/t3.env" "$SB9/t3/"
+printf '{"serverVersion":"%s"}\n' "$T3PIN" > "$WORK/t3home-bump/userdata/server-runtime.json"
+printf '{"version":"%s","protocol":22}\n' "$HPIN" > "$WORK/latest.json"
+RPIN="$(. "$SB9/drivers/rex.env"; echo "$REX_VERSION")"
+rbump() {
+    env PATH="$HBIN:$PATH" HSTUB_DIR="$HSTUB" HERDR_PIN_FILE="$SB9/drivers/herdr.env" T3CODE_HOME="$WORK/t3home-bump" \
+        T3_BUMP_LOCAL_URL=http://127.0.0.1:9 T3_BUMP_HOSTS_FILE="$WORK/no-hosts.md" T3_BUMP_HERDR_LATEST_URL="file://$WORK/latest.json" \
+        RSTUB_DIR="$RSTUB" REX_PIN_FILE="$SB9/drivers/rex.env" FLEET_REX_BIN="$RBIN/rex" FLEET_REX_SERVER="$RSOCK" \
+        "$SB9/bin/t3-bump.sh" "$@"
+}
+: > "$RSTUB/calls"
+rc=0; BOUT="$(rbump check)" || rc=$?
+[[ $rc -eq 0 && "$(tail -1 <<<"$BOUT")" == "RESULT: OK — t3, herdr and rex match their pins" ]] || fail "rex check, all matching -> exit $rc: $BOUT"
+grep -q "^rex server:    rex $RPIN (API revision [0-9]*), program_status yes" <<<"$BOUT" && grep -q "^OK: pin rex $RPIN matches" <<<"$BOUT" \
+    || fail "rex check lines: $BOUT"
+python3 -c '
+import json, sys
+for l in open(sys.argv[1]):
+    c = json.loads(l)
+    assert c[:2] == ["version", "--json"] or c[:3] == ["--autostart=false", "-S", sys.argv[2]], c
+' "$RSTUB/calls" "$RSOCK" || fail "t3-bump rex calls without --autostart=false -S: $(cat "$RSTUB/calls")"
+rbump_drift() {   # rbump_drift DESCRIPTION GREP-PATTERN
+    local rc=0 out
+    out="$(rbump check)" || rc=$?
+    [[ $rc -eq 1 ]] && tail -1 <<<"$out" | grep -q '^RESULT: DRIFT in rex' && grep -q "$2" <<<"$out" || fail "rex check $1 -> exit $rc: $out"
+}
+echo 0.1.0-preview.99 > "$RSTUB/cli-version"; echo 0.1.0-preview.99 > "$RSTUB/server-version"
+rbump_drift "CLI ahead" "^DRIFT: rex CLI 0.1.0-preview.99 is AHEAD of pin"
+rm -f "$RSTUB/server-version"; echo 0.1.0-preview.7 > "$RSTUB/server-version"
+rbump_drift "server older than CLI" "^DRIFT: the Rex server runs rex 0.1.0-preview.7, OLDER than the CLI"
+rm -f "$RSTUB/cli-version" "$RSTUB/server-version"; touch "$RSTUB/no-status"
+rbump_drift "no program_status" "^DRIFT: the Rex server (API revision [0-9]*) has no program_status method (lowest revision known to have it: 7)"
+rm -f "$RSTUB/no-status"; touch "$RSTUB/api-extra"
+rbump_drift "API fingerprint" "^DRIFT: the Rex server's API fingerprint"
+rm -f "$RSTUB/api-extra"; touch "$RSTUB/down"
+rc=0; BOUT="$(rbump check)" || rc=$?
+rm -f "$RSTUB/down"
+[[ $rc -eq 3 ]] && tail -1 <<<"$BOUT" | grep -q 'UNKNOWN for rex' && grep -q '^UNKNOWN: the Rex server is not running' <<<"$BOUT" || fail "rex server down -> exit $rc: $BOUT"
+rc=0; BOUT="$(env PATH="$HBIN:$PATH" HSTUB_DIR="$HSTUB" HERDR_PIN_FILE="$SB9/drivers/herdr.env" T3CODE_HOME="$WORK/t3home-bump" \
+    T3_BUMP_LOCAL_URL=http://127.0.0.1:9 T3_BUMP_HOSTS_FILE="$WORK/no-hosts.md" T3_BUMP_HERDR_LATEST_URL="file://$WORK/latest.json" \
+    FLEET_REX_BIN="$WORK/no-rex-here/rex" "$SB9/bin/t3-bump.sh" check)" || rc=$?
+[[ $rc -eq 0 && "$(tail -1 <<<"$BOUT")" == "RESULT: OK — t3 and herdr match their pins" ]] && ! grep -qi 'rex' <<<"$BOUT" \
+    || fail "rex absent must be skipped without a word (exit $rc): $BOUT"
+# FOLLOWUP-1 B5: api list unreadable -> UNKNOWN (exit 3), never the OK line.
+touch "$RSTUB/api-list-fails"
+rc=0; BOUT="$(rbump check)" || rc=$?
+rm -f "$RSTUB/api-list-fails"
+[[ $rc -eq 3 ]] && grep -q "^UNKNOWN: could not read the Rex server's API list" <<<"$BOUT" && ! grep -q '^OK: pin rex' <<<"$BOUT" \
+    && tail -1 <<<"$BOUT" | grep -q 'UNKNOWN for rex' || fail "api list failure -> exit $rc: $BOUT"
+echo 0.1.0-preview.7 > "$RSTUB/server-version"; touch "$RSTUB/api-list-fails"
+rc=0; BOUT="$(rbump check)" || rc=$?
+rm -f "$RSTUB/api-list-fails" "$RSTUB/server-version"
+[[ $rc -eq 1 ]] && tail -1 <<<"$BOUT" | grep -q '^RESULT: DRIFT in rex' || fail "drift + api list failure must still be drift (exit $rc): $BOUT"
+# FOLLOWUP-1 B4: an inherited REX_SERVER never reaches the pin check (local server = no -S).
+rm -f "$RSTUB/rex-server-env"
+rc=0; BOUT="$(env -u FLEET_REX_SERVER REX_SERVER=unix:///remote/elsewhere.sock REX_SESSION=session:x RSTUB_DIR="$RSTUB" \
+    REX_PIN_FILE="$SB9/drivers/rex.env" FLEET_REX_BIN="$RBIN/rex" PATH="$HBIN:$PATH" HSTUB_DIR="$HSTUB" HERDR_PIN_FILE="$SB9/drivers/herdr.env" \
+    T3CODE_HOME="$WORK/t3home-bump" T3_BUMP_LOCAL_URL=http://127.0.0.1:9 T3_BUMP_HOSTS_FILE="$WORK/no-hosts.md" \
+    T3_BUMP_HERDR_LATEST_URL="file://$WORK/latest.json" "$SB9/bin/t3-bump.sh" check)" || rc=$?
+[[ ! -e "$RSTUB/rex-server-env" ]] || fail "t3-bump.sh let REX_SERVER reach rex: $(head -3 "$RSTUB/rex-server-env")"
+grep -q '^rex server:    rex .*(local Rex server)$' <<<"$BOUT" || fail "local pin check with REX_SERVER set: $BOUT"
+# FOLLOWUP-1 B3: no predictable temp path.
+if grep -nE '\$\$|t3-bump-rex' "$KIT_ROOT/bin/t3-bump.sh" >&2; then fail "bin/t3-bump.sh uses a predictable temp path (lines above)"; fi
+ok "t3-bump rex: api list unreadable -> UNKNOWN exit 3 (no OK line; drift still wins); inherited REX_SERVER/REX_SESSION never reach rex; no predictable temp file"
+ok "t3-bump check rex: pin vs CLI vs server; CLI drift, server older than CLI, no program_status, API fingerprint -> exit 1 'DRIFT in rex'; server down -> 3 UNKNOWN; rex absent -> silent, t3/herdr lines unchanged"
+cp "$SB9/drivers/rex.env" "$WORK/rex.env.before"
+echo 0.1.0-preview.19 > "$RSTUB/cli-version"; echo 14 > "$RSTUB/cli-api"
+echo "$RPIN" > "$RSTUB/server-version"; echo 13 > "$RSTUB/server-api"
+rc=0; T3_BUMP_SELFTEST=true rbump rex-to 0.1.0-preview.19 >/dev/null 2>"$WORK/rexto1.err" || rc=$?
+[[ $rc -eq 1 ]] && grep -q 'restart it onto 0.1.0-preview.19 first' "$WORK/rexto1.err" && cmp -s "$SB9/drivers/rex.env" "$WORK/rex.env.before" \
+    || fail "rex-to with the server still on the old build -> exit $rc: $(cat "$WORK/rexto1.err")"
+echo 0.1.0-preview.19 > "$RSTUB/server-version"; echo 14 > "$RSTUB/server-api"
+rc=0; T3_BUMP_SELFTEST=true rbump rex-to 0.1.0-preview.20 >/dev/null 2>&1 || rc=$?
+[[ $rc -eq 1 ]] && cmp -s "$SB9/drivers/rex.env" "$WORK/rex.env.before" || fail "rex-to a version the CLI is not on must refuse"
+rc=0; T3_BUMP_SELFTEST=false rbump rex-to 0.1.0-preview.19 >/dev/null 2>&1 || rc=$?
+[[ $rc -eq 1 ]] && cmp -s "$SB9/drivers/rex.env" "$WORK/rex.env.before" || fail "rex-to with a red self-test -> exit $rc, pin not restored"
+touch "$RSTUB/api-extra"
+NEWRFP="$(RSTUB_DIR="$RSTUB" REX_PIN_FILE="$SB9/drivers/rex.env" "$RBIN/rex" api list --json | ( source "$KIT_ROOT/drivers/_contract.sh"; rex_api_fingerprint ))"
+T3_BUMP_SELFTEST=true rbump rex-to 0.1.0-preview.19 >/dev/null 2>&1 || fail "rex-to with a green self-test failed"
+( . "$SB9/drivers/rex.env"; [[ "$REX_VERSION" == 0.1.0-preview.19 && "$REX_CLI_API_REVISION" == 14 && "$REX_API_SHA256" == "$NEWRFP" \
+    && "$REX_MIN_STATUS_API_REVISION" == "$(. "$WORK/rex.env.before"; echo "$REX_MIN_STATUS_API_REVISION")" ]] ) \
+    || fail "rex-to did not rewrite version/API/fingerprint: $(grep ^REX "$SB9/drivers/rex.env")"
+rm -f "$RSTUB/cli-version" "$RSTUB/cli-api" "$RSTUB/server-version" "$RSTUB/server-api" "$RSTUB/api-extra"
+ok "t3-bump rex-to: refuses unless CLI and server both run the version; rewrites version / API revision / fingerprint from them on green; restores on red"
+
+echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty) verified" >&2

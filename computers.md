@@ -57,6 +57,36 @@ non-interactive-ready is skipped quietly).
   re-verify the state table in `drivers/herdr.sh` against upstream.
 - Between bumps, `drivers/herdr.sh spawn` prints `HERDR VERSION DRIFT`
   (never a refusal) when the installed herdr differs from the pin.
+## Rex pin and the server/CLI skew (LYS-725)
+
+- **Pinned Rex:** CLI `0.1.0-preview.18`, API revision 13, plus a sha256 of the
+  schemas of the server API methods the driver uses — `drivers/rex.env`
+  (also `REX_MIN_STATUS_API_REVISION=7`, the lowest revision KNOWN to have
+  `program_status` — an observed lower bound, not a proven minimum; below 7
+  is unverified).
+- **The skew:** Rex Beta.app updates the CLI inside its bundle on its own, but
+  the local server is a launchd job owned by the app and keeps running the
+  build it started with until it is restarted. On 2026-11-13 the MacBook's
+  server (0.0.1793047680-g2db882, API revision 7, started 2026-10-28) was
+  older than its CLI (0.1.0-preview.18, API 13). Status reporting WORKS on
+  that server — it has `program_status`, and a live dispatch read `done`
+  from it — so a restart is not required for `state`; it is RECOMMENDED, to
+  clear the skew (Rex > Settings > Server, or quit and reopen Rex; this ends
+  running sessions — do it between dispatches). `drivers/rex.sh spawn` warns
+  `REX SERVER OLDER THAN CLI` and `bin/t3-bump.sh check` reports the skew as
+  rex drift. Only a server that truly lacks the method (`REX SERVER HAS NO
+  program_status`) limits `state` to working/dead.
+- **Weekly:** `bin/t3-bump.sh check` covers Rex too (pin vs CLI vs the local
+  server; skipped silently where no rex CLI exists). To move the pin: let the
+  app update, restart the server, then `bin/t3-bump.sh rex-to <version>` on a
+  branch.
+- **Configured Rex hosts** (Rex's own host list, as of 2026-11-13; documented
+  only, nothing here changes them): `forge` — reachable, API revision 10;
+  `NUC` — connection refused.
+- **Remote workers: not yet.** `FLEET_REX_SERVER` accepts only a local
+  `unix://` socket; a host label or network address is refused ("remote Rex
+  hosts are not supported yet (LYS-725 phase 2)") because the worktree is cut
+  on the orchestrator's machine.
 
 ## MacBook
 
@@ -69,9 +99,17 @@ non-interactive-ready is skipped quietly).
   OFF → binds `127.0.0.1:3773` (LYS-696). Tailnet access via Tailscale Serve
   `https://zachs-macbook-pro-2.tail9ae670.ts.net` → `127.0.0.1:3773`. iOS via
   T3 Connect (mobile only — dispatch never uses it). Data dir `~/.t3`.
-- **Default `FLEET_BACKEND`:** `cmux` when the orchestrator runs in cmux,
-  else `t3code` (`bin/launch-worker.sh` selects it from the environment).
-  `herdr` only when set explicitly (`FLEET_BACKEND=herdr`).
+- **Default `FLEET_BACKEND`:** `rex` when the orchestrator runs in a Rex
+  terminal, else `cmux` when it runs in cmux, else `t3code`
+  (`bin/launch-worker.sh` selects it from the environment). `herdr` only when
+  set explicitly (`FLEET_BACKEND=herdr`).
+- **Rex:** `Rex Beta.app`. The CLI is NOT on PATH outside a Rex terminal; it is
+  `/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex`
+  (`drivers/rex.sh` finds it there; `FLEET_REX_BIN` overrides). Local server:
+  `unix:///Users/zachburns/Library/Application%20Support/rex/server.sock`,
+  a launchd job owned by the app — the fleet driver never starts, stops or
+  restarts it. Fleet workers are Rex sessions labelled `{client}/{slug}` on
+  this server, opened from the Mac or iOS app's session picker.
 - **herdr:** **0.9.5** via Homebrew (`/opt/homebrew/bin/herdr`), protocol 22.
   Config `~/.config/herdr/config.toml`; Zach's own `default` session stays
   his — fleet dispatches use the named session `fleet`
