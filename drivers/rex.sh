@@ -375,6 +375,27 @@ read_record() {
     if [[ -L "$f" || ! -f "$f" || ! -O "$f" ]]; then
         REC_WHY="the launch record $f is not a regular file owned by $(id -un)"; return 0
     fi
+    # Re-checked on every use, not only at spawn (FOLLOWUP-3 #1): a record is
+    # only trusted while nobody else could have written it — the directory a
+    # real directory owned by this user, neither it nor the file group- or
+    # world-writable.
+    local why
+    why="$(python3 -c '
+import os, stat, sys
+d, f = sys.argv[1], sys.argv[2]
+ds = os.lstat(d)
+if stat.S_ISLNK(ds.st_mode) or not stat.S_ISDIR(ds.st_mode):
+    print("the launch record directory %s is not a real directory" % d)
+elif ds.st_uid != os.getuid():
+    print("the launch record directory %s is not owned by you" % d)
+elif ds.st_mode & 0o022:
+    print("the launch record directory %s is group- or world-writable (mode %04o)" % (d, stat.S_IMODE(ds.st_mode)))
+elif os.lstat(f).st_mode & 0o022:
+    print("the launch record %s is group- or world-writable (mode %04o)" % (f, stat.S_IMODE(os.lstat(f).st_mode)))
+' "$REX_STATE_DIR" "$f" 2>/dev/null)" || why="the launch record $f could not be checked"
+    if [[ -n "$why" ]]; then
+        REC_WHY="$why — fix it with chmod 700 on the directory / 600 on the file, after checking nobody else wrote it"; return 0
+    fi
     rb="$(sed -n 's/^block=//p' "$f" | head -1)"; rs="$(sed -n 's/^server=//p' "$f" | head -1)"
     if [[ "$rb" != "$BID" ]]; then
         REC_WHY="the launch record for session:$SID names block:${rb:-?}, not the handle's block:$BID"; return 0
@@ -469,7 +490,8 @@ output)
         exit 1
     fi
     LINES_N="${FLEET_REX_OUTPUT_LINES:-1000}"
-    [[ "$LINES_N" =~ ^[0-9]+$ ]] || { echo "error: FLEET_REX_OUTPUT_LINES must be a number (0 = all), got '$LINES_N'" >&2; exit "$FLEET_EXIT_USAGE"; }
+    [[ "$LINES_N" =~ ^[0-9]{1,9}$ ]] || { echo "error: FLEET_REX_OUTPUT_LINES must be a number of at most 9 digits (0 = all), got '$LINES_N'" >&2; exit "$FLEET_EXIT_USAGE"; }
+    LINES_N=$((10#$LINES_N))   # 08 is eight, not an octal error (FOLLOWUP-3 #3)
     rx capture -s "session:$SID" -b "block:$BID" --trim --unwrap
     [[ $RX_RC -eq 0 ]] || rx_fail "capture (session:$SID block:$BID)"
     if [[ "$LINES_N" == 0 ]]; then
@@ -681,6 +703,15 @@ case "$AGENT" in
         ;;
 esac
 [[ -f "$SPEC" ]] || { echo "error: spec not found: $SPEC" >&2; exit 1; }
+# Numeric settings are validated here, before any rex call or worktree, and
+# read as base 10: a leading zero (08) must never become a bash octal error
+# after the session and its record exist (FOLLOWUP-3 #3).
+CONFIRM_SECS="${FLEET_REX_CONFIRM_SECS:-20}"
+if [[ ! "$CONFIRM_SECS" =~ ^[0-9]{1,4}$ ]]; then
+    echo "error: FLEET_REX_CONFIRM_SECS must be a whole number of seconds (at most 4 digits), got '$CONFIRM_SECS'. Nothing was created." >&2
+    exit "$FLEET_EXIT_USAGE"
+fi
+CONFIRM_SECS=$((10#$CONFIRM_SECS))
 HOOK_SCRIPT="$KIT_ROOT/drivers/rex-status.sh"
 HOOK_SETTINGS="$KIT_ROOT/drivers/rex-claude-settings.json"
 if [[ "$KIND" == claude ]]; then
@@ -897,8 +928,6 @@ REC_WRITTEN=1
 # hook fires when the preamble is submitted) or the folder-trust dialog. The
 # window ending with the agent still running is a launch (exit 0), never a
 # failure.
-CONFIRM_SECS="${FLEET_REX_CONFIRM_SECS:-20}"
-[[ "$CONFIRM_SECS" =~ ^[0-9]+$ ]] || CONFIRM_SECS=20
 SAMPLES=$(( CONFIRM_SECS * 2 ))
 (( SAMPLES < 6 )) && SAMPLES=6
 START_NOTE="" BLOCKED_AT_START=0 EXIT_INFO="" READ_FAILS=0 READ_OK=0 LAST_OK=0
@@ -920,12 +949,19 @@ for i in $(seq 1 "$SAMPLES"); do
         continue
     fi
     P="$(jfields last_exit child.pid child.name <<<"$RX_OUT" 2>/dev/null)" || { READ_FAILS=$((READ_FAILS + 1)); LAST_OK=0; continue; }
-    READ_OK=$((READ_OK + 1)); LAST_OK=1
     EXIT_INFO="$(sed -n 1p <<<"$P")"
+    CPID="$(sed -n 2p <<<"$P")"
+    # A reply with neither last_exit nor a child pid observes nothing: it
+    # counts as a failed read (FOLLOWUP-3 #2), so it can never confirm a
+    # launch from an older pid or leave a pid-less handle.
+    if [[ -z "$EXIT_INFO" && ! "$CPID" =~ ^[0-9]+$ ]]; then
+        READ_FAILS=$((READ_FAILS + 1)); LAST_OK=0
+        continue
+    fi
+    READ_OK=$((READ_OK + 1)); LAST_OK=1
     if [[ -n "$EXIT_INFO" ]]; then
         break
     fi
-    CPID="$(sed -n 2p <<<"$P")"
     if [[ "$CPID" =~ ^[0-9]+$ && "$HPID" == 0 ]]; then
         HPID="$CPID"
         HANDLE="rex:${SID}/${BID}/${HPID}${SRV_SUFFIX}"
@@ -974,10 +1010,13 @@ if [[ $LAST_OK -ne 1 && -z "$EXIT_INFO" ]]; then
         SID_GONE="session:$SID"; SID=""
         spawn_fail "Rex session $SID_GONE disappeared during launch"
     fi
-    if [[ $RX_RC -eq 0 ]] && P="$(jfields last_exit child.pid <<<"$RX_OUT" 2>/dev/null)"; then
+    P=""
+    [[ $RX_RC -eq 0 ]] && P="$(jfields last_exit child.pid <<<"$RX_OUT" 2>/dev/null)" || P=""
+    # Same rule as the window: only last_exit or a numeric child pid counts.
+    if [[ -n "$(sed -n 1p <<<"$P")" || "$(sed -n 2p <<<"$P")" =~ ^[0-9]+$ ]]; then
         EXIT_INFO="$(sed -n 1p <<<"$P")"
         CPID="$(sed -n 2p <<<"$P")"
-        if [[ -z "$EXIT_INFO" && "$CPID" =~ ^[0-9]+$ ]]; then
+        if [[ -z "$EXIT_INFO" ]]; then
             if [[ "$HPID" == 0 ]]; then HPID="$CPID"; HANDLE="rex:${SID}/${BID}/${HPID}${SRV_SUFFIX}"; fi
             if [[ $READ_OK -eq 0 ]]; then
                 START_NOTE="running (pid ${HPID}); observed only by a late read after $READ_FAILS failed reads — hooks not confirmed"
@@ -989,10 +1028,10 @@ if [[ $LAST_OK -ne 1 && -z "$EXIT_INFO" ]]; then
     else
         READ_FAILS=$((READ_FAILS + 1))
         if [[ $READ_OK -eq 0 ]]; then
-            AGENT_NOTE="UNKNOWN — every process read failed ($READ_FAILS reads, last: exit $RX_RC ${RX_ERR}); the session may still be running"
+            AGENT_NOTE="UNKNOWN — every process read failed or showed no process ($READ_FAILS reads, last: exit $RX_RC ${RX_ERR}); the session may still be running"
             spawn_fail "could not observe the $KIND process in Rex session session:$SID at all, so the launch is not confirmed"
         fi
-        AGENT_NOTE="UNKNOWN — was running (pid ${HPID}) at the last successful read; Rex has not answered since ($READ_FAILS failed reads, last: exit $RX_RC ${RX_ERR})"
+        AGENT_NOTE="UNKNOWN — was running (pid ${HPID}) at the last successful read; Rex has not shown it since ($READ_FAILS failed or pid-less reads, last: exit $RX_RC ${RX_ERR})"
         spawn_fail "could not confirm the $KIND process in Rex session session:$SID is still running"
     fi
 fi
@@ -1008,9 +1047,9 @@ if [[ -n "$EXIT_INFO" ]]; then
     spawn_fail "the $KIND process in Rex session session:$SID exited during launch"
 fi
 if [[ -z "$START_NOTE" ]]; then
-    if [[ "$HPID" == 0 ]]; then
-        START_NOTE="no exit reported, but Rex showed no child process to record ($READ_OK reads ok, $READ_FAILS failed) — check the session; fleet-ctl prompt/kill refuse this pid-less handle while something runs"
-    elif [[ "$HAS_STATUS" == true ]]; then
+    # Every read that counted carried a pid or an exit (FOLLOWUP-3 #2), so a
+    # launch reaching here always has HPID.
+    if [[ "$HAS_STATUS" == true ]]; then
         START_NOTE="running (pid ${HPID}); no status report within ${CONFIRM_SECS}s — hooks not confirmed yet (state reads working until one arrives)"
     else
         START_NOTE="running (pid ${HPID}); this server has no program_status, so state can only say working or dead"

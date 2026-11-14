@@ -1698,6 +1698,12 @@ if argv[:2] == ["block", "call"]:
             open(os.path.join(D, "process-fail-count"), "w").write(str(int(n) - 1))
             sys.stderr.write("Error: stub: process read failed\n"); sys.exit(1)
         ses["reads"] += 1
+        pl = rd("process-pidless-after")
+        if pl:
+            if int(pl) > 0:
+                open(os.path.join(D, "process-pidless-after"), "w").write(str(int(pl) - 1))
+            else:
+                save(); print(json.dumps({"last_exit": None, "home": "/h"})); sys.exit(0)
         if ses["mode"] == "exit" and ses["reads"] >= 2:
             ses["exit"] = {"exit_code": 127, "error": "exit status 127"}
         if ses["mode"] in ("ok",) and ses["reads"] >= 2 and not ses["records"]:
@@ -1966,7 +1972,7 @@ grep -q '^session: .*observed only by a late read' <<<"$RPLOUT" && grep -q '^han
 echo norecord > "$RSTUB/launch.mode"; echo 1 > "$RSTUB/process-ok-then-fail"
 rc=0; RSTALE="$(rspawn rstale 2>"$WORK/rstale.err")" || rc=$?
 rm -f "$RSTUB/process-ok-then-fail"
-[[ $rc -eq 1 ]] && grep -q 'agent:   UNKNOWN — was running (pid [0-9]*) at the last successful read; Rex has not answered since' "$WORK/rstale.err" \
+[[ $rc -eq 1 ]] && grep -q 'agent:   UNKNOWN — was running (pid [0-9]*) at the last successful read; Rex has not shown it since' "$WORK/rstale.err" \
     && grep -q 'LAUNCH FAILED: could not confirm the claude process' "$WORK/rstale.err" && grep -q 'exists:  Rex session session:' "$WORK/rstale.err" \
     && grep -q '^worktree: ' <<<"$RSTALE" || fail "stale running observation -> exit $rc: $RSTALE / $(cat "$WORK/rstale.err")"
 # (fail, fail, …, ok) -> the last read shows it running -> launched.
@@ -1974,6 +1980,28 @@ echo 5 > "$RSTUB/process-fail-count"
 RFRESH="$(rspawn rfresh 2>"$WORK/rfresh.err")" || fail "(fail…, ok) launch failed: $(cat "$WORK/rfresh.err")"
 rm -f "$RSTUB/process-fail-count" "$RSTUB/launch.mode"
 grep -q '^session: .*running (pid [0-9]*)' <<<"$RFRESH" || fail "(fail…, ok) session line: $RFRESH"
+# FOLLOWUP-3 #2: a reply with neither last_exit nor a child pid is not an observation.
+echo norecord > "$RSTUB/launch.mode"; echo 1 > "$RSTUB/process-pidless-after"
+rc=0; RPL1="$(rspawn rpidless1 2>"$WORK/rpidless1.err")" || rc=$?
+[[ $rc -eq 1 ]] && grep -q 'agent:   UNKNOWN — was running (pid [0-9]*) at the last successful read' "$WORK/rpidless1.err" \
+    || fail "earlier pid then pid-less replies -> exit $rc: $RPL1 / $(cat "$WORK/rpidless1.err")"
+echo 0 > "$RSTUB/process-pidless-after"
+rc=0; RPL2="$(rspawn rpidless2 2>"$WORK/rpidless2.err")" || rc=$?
+rm -f "$RSTUB/process-pidless-after" "$RSTUB/launch.mode"
+[[ $rc -eq 1 ]] && grep -q 'LAUNCH FAILED: could not observe the claude process' "$WORK/rpidless2.err" \
+    && ! grep -q '^session: ' <<<"$RPL2" || fail "replies that never carry a pid -> exit $rc: $RPL2 / $(cat "$WORK/rpidless2.err")"
+ok "spawn: process replies with neither last_exit nor a pid count as failed reads — earlier pid then pid-less -> exit 1 UNKNOWN; never a pid -> exit 1"
+# FOLLOWUP-3 #3: numeric env vars are base 10 and validated before any Rex call.
+R08="$(rspawn r08 FLEET_REX_CONFIRM_SECS=08 2>"$WORK/r08.err")" || fail "FLEET_REX_CONFIRM_SECS=08 spawn failed: $(cat "$WORK/r08.err")"
+grep -q '^session: ' <<<"$R08" || fail "08 spawn output: $R08"
+for bad in abc 12345 -1 '3 '; do
+    : > "$RSTUB/calls"
+    rc=0; rspawn rbadsecs FLEET_REX_CONFIRM_SECS="$bad" >/dev/null 2>"$WORK/rbadsecs.err" || rc=$?
+    [[ $rc -eq 2 && ! -s "$RSTUB/calls" ]] && grep -q 'FLEET_REX_CONFIRM_SECS must be a whole number' "$WORK/rbadsecs.err" \
+        || fail "FLEET_REX_CONFIRM_SECS='$bad' -> exit $rc, rex calls: $(wc -l < "$RSTUB/calls")"
+    no_rbranch rbadsecs
+done
+ok "FLEET_REX_CONFIRM_SECS=08 launches (base 10); non-numeric / too long -> exit 2 before any rex call, nothing created"
 ok "spawn: the last read decides — (ok, fail, fail, …) -> exit 1 'UNKNOWN — was running (pid N) at the last successful read'; (fail, …, ok) -> exit 0"
 ok "spawn: no successful process read at all -> one last read; still none -> exit 1 'could not observe … may still be running' + exists/missing; a late successful read of a running agent -> exit 0 with its pid"
 
@@ -2034,6 +2062,9 @@ RO="$(rctl output "$RH")" || fail "rex output failed"
 RO="$(rctl output "$RH" 2>/dev/null | cat; FLEET_REX_OUTPUT_LINES=2 rctl output "$RH")"
 [[ "$(tail -2 <<<"$RO")" == $'STUB-SCREEN line 2\nSTUB-SCREEN line 3' ]] && grep -q '(last 2 lines' <<<"$RO" || fail "FLEET_REX_OUTPUT_LINES=2: $RO"
 grep -q '"capture", "-s", "session:[^"]*", "-b", "block:[^"]*", "--trim", "--unwrap"' "$RSTUB/calls" || fail "capture call shape"
+RO="$(FLEET_REX_OUTPUT_LINES=02 rctl output "$RH")" || fail "FLEET_REX_OUTPUT_LINES=02 failed"
+[[ "$(tail -2 <<<"$RO")" == $'STUB-SCREEN line 2\nSTUB-SCREEN line 3' ]] && grep -q '(last 2 lines' <<<"$RO" || fail "FLEET_REX_OUTPUT_LINES=02: $RO"
+expect_rc 2 "FLEET_REX_OUTPUT_LINES=abc" rrun env FLEET_REX_OUTPUT_LINES=abc "$SB8/bin/fleet-ctl.sh" output "$RH"
 ok "output -> rex capture --trim --unwrap, last N lines (FLEET_REX_OUTPUT_LINES)"
 
 # prompt
@@ -2138,6 +2169,19 @@ vset '{"exit":{"exit_code":0}}'
 rctl kill "rex:${VSID}/${VBID}/0@${RSOCK}" 2>"$WORK/rexitkill.err" || fail "kill of an exited fleet worker with a pid-less handle refused: $(cat "$WORK/rexitkill.err")"
 [[ "$(rctl state "$VICTIM_H" 2>/dev/null)" == dead && ! -e "$WORK/rex-state/$VSID" ]] || fail "exited worker not killed or its record kept"
 rctl kill "rex:${VSID}/${NOBODY}/0@${RSOCK}" 2>/dev/null || fail "kill naming a gone session (record removed) must stay exit 0"
+# FOLLOWUP-3 #1: a record is trusted only while it is private.
+RPERM_OUT="$(rspawn rperm 2>/dev/null)" || fail "spawn for the record-permission check failed"
+PH="$(sed -n 's/^handle: //p' <<<"$RPERM_OUT")"; PSID="$(cut -d/ -f1 <<<"${PH#rex:}")"; PBID="$(cut -d/ -f2 <<<"${PH#rex:}")"
+chmod 777 "$WORK/rex-state"
+expect_refused_kill   "$PH" "directory .* is group- or world-writable (mode 0777)" "a fleet worker whose record directory is 0777" "$PSID" "$PBID"
+expect_refused_prompt "$PH" "REFUSED: rex prompt: the launch record directory .* is group- or world-writable" "a 0777 record directory"
+chmod 700 "$WORK/rex-state"; chmod 666 "$WORK/rex-state/$PSID"
+expect_refused_kill   "$PH" "launch record .* is group- or world-writable (mode 0666)" "a fleet worker whose record is 0666" "$PSID" "$PBID"
+expect_refused_prompt "$PH" "REFUSED: rex prompt: the launch record .* is group- or world-writable" "a 0666 record"
+chmod 600 "$WORK/rex-state/$PSID"
+rctl prompt "$PH" "private again" || fail "prompt refused after the record was made private again"
+ok "a launch record is trusted only while private: a 0777 directory or a 0666 record -> kill and prompt REFUSED naming the permission; 0700/0600 -> accepted"
+
 # FOLLOWUP-2 #2: a block another client added survives; the session stays.
 REXTRA_OUT="$(rspawn rextra 2>/dev/null)" || fail "spawn for the extra-block check failed"
 XH="$(sed -n 's/^handle: //p' <<<"$REXTRA_OUT")"; XSID="$(cut -d/ -f1 <<<"${XH#rex:}")"; XBID="$(cut -d/ -f2 <<<"${XH#rex:}")"
