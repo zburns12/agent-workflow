@@ -61,18 +61,21 @@ non-interactive-ready is skipped quietly).
 
 - **Pinned Rex:** CLI `0.1.0-preview.18`, API revision 13, plus a sha256 of the
   schemas of the server API methods the driver uses — `drivers/rex.env`
-  (also `REX_MIN_STATUS_API_REVISION=10`, the lowest revision known to have
-  `program_status`; 7 does not, 8–9 are unverified).
+  (also `REX_MIN_STATUS_API_REVISION=7`, the lowest revision KNOWN to have
+  `program_status` — an observed lower bound, not a proven minimum; below 7
+  is unverified).
 - **The skew:** Rex Beta.app updates the CLI inside its bundle on its own, but
   the local server is a launchd job owned by the app and keeps running the
   build it started with until it is restarted. On 2026-11-13 the MacBook's
-  CLI was preview.18 / API 13 while its server was still the 2026-10-28 build
-  at API revision 7 — no `program_status`, so fleet `state` could only say
-  working/dead there. Fix: restart the server (Rex > Settings > Server, or
-  quit and reopen Rex; this ends running sessions — do it between
-  dispatches). `drivers/rex.sh spawn` warns (`REX SERVER OLDER THAN CLI`,
-  `REX SERVER HAS NO program_status`) and `bin/t3-bump.sh check` reports it as
-  rex drift.
+  server (0.0.1793047680-g2db882, API revision 7, started 2026-10-28) was
+  older than its CLI (0.1.0-preview.18, API 13). Status reporting WORKS on
+  that server — it has `program_status`, and a live dispatch read `done`
+  from it — so a restart is not required for `state`; it is RECOMMENDED, to
+  clear the skew (Rex > Settings > Server, or quit and reopen Rex; this ends
+  running sessions — do it between dispatches). `drivers/rex.sh spawn` warns
+  `REX SERVER OLDER THAN CLI` and `bin/t3-bump.sh check` reports the skew as
+  rex drift. Only a server that truly lacks the method (`REX SERVER HAS NO
+  program_status`) limits `state` to working/dead.
 - **Weekly:** `bin/t3-bump.sh check` covers Rex too (pin vs CLI vs the local
   server; skipped silently where no rex CLI exists). To move the pin: let the
   app update, restart the server, then `bin/t3-bump.sh rex-to <version>` on a

@@ -119,9 +119,10 @@ scripts so they cannot drift.
    it and STOP, as for t3. A `FLEET_REX_SERVER` naming another host
    (`forge`, `NUC`) is refused: remote Rex workers are phase 2 of LYS-725.
    Warnings to act on: `REX CLI VERSION DRIFT` / `REX API DRIFT` →
-   `bin/t3-bump.sh check`; `REX SERVER OLDER THAN CLI` or `HAS NO
-   program_status` → restart the Rex server (Rex > Settings > Server)
-   between dispatches — until then state reads only working/dead.
+   `bin/t3-bump.sh check`; `REX SERVER OLDER THAN CLI` → restarting the
+   Rex server (Rex > Settings > Server) between dispatches is recommended,
+   but status still works; `REX SERVER HAS NO program_status` → restart it,
+   because until then state reads only working/dead.
 
    **cmux path** — the script cuts the worktree via `dispatch.sh` and
    prints the worktree path and the model pin; the launch itself is yours:

@@ -94,6 +94,11 @@ HERDR_LATEST_URL="${T3_BUMP_HERDR_LATEST_URL:-https://herdr.dev/latest.json}"
 REX_ENV_FILE="$KIT_ROOT/drivers/rex.env"
 # shellcheck source=../drivers/rex.env
 source "$REX_ENV_FILE"
+# Never let an inherited Rex context pick the server the pin is checked
+# against (exactly as drivers/rex.sh does): REX_SERVER would make every
+# no-`-S` rex call — the local-server check and rex-to — read whatever server
+# it names (possibly a remote host) and report it as local. FOLLOWUP-1 B4.
+unset REX_SERVER REX_SESSION REX_BLOCK REX_CLIENT
 SELFTEST="${T3_BUMP_SELFTEST:-$KIT_ROOT/bin/fleet-selftest.sh}"
 
 usage() { echo "usage: t3-bump.sh check | t3-bump.sh to <version> | t3-bump.sh herdr-to <version> | t3-bump.sh rex-to <version>" >&2; exit 2; }
@@ -306,7 +311,7 @@ rex_check() {
     rex_read
     [[ -n "$REX_B" ]] || return 4
     where="${REX_ADDR:-local Rex server}"
-    echo "rex pin:       rex ${REX_VERSION} (CLI API revision ${REX_CLI_API_REVISION}), program_status from API revision ${REX_MIN_STATUS_API_REVISION}, API sha ${REX_API_SHA256:0:12}…  (drivers/rex.env)"
+    echo "rex pin:       rex ${REX_VERSION} (CLI API revision ${REX_CLI_API_REVISION}), program_status known from API revision ${REX_MIN_STATUS_API_REVISION}, API sha ${REX_API_SHA256:0:12}…  (drivers/rex.env)"
     echo "rex CLI:       rex ${REX_CV:-unknown} (API revision ${REX_CA:-unknown})  ($REX_B)"
     if [[ $REX_ADDR_OK -ne 1 ]]; then
         echo "UNKNOWN: FLEET_REX_SERVER='${FLEET_REX_SERVER:-}' is not a local unix:// server — remote Rex hosts are not supported yet (LYS-725 phase 2)"
@@ -338,12 +343,19 @@ rex_check() {
             rc=1
         fi
         if [[ "$REX_HS" == no ]]; then
-            echo "DRIFT: the Rex server has no program_status method (API revision ${REX_SA:-?} < ${REX_MIN_STATUS_API_REVISION}) — fleet state reads only working/dead; restart it onto the current build"
+            echo "DRIFT: the Rex server (API revision ${REX_SA:-?}) has no program_status method (lowest revision known to have it: ${REX_MIN_STATUS_API_REVISION}) — fleet state reads only working/dead; restart it onto the current build"
             rc=1
         fi
         if [[ -n "$REX_FP" && "$REX_FP" != "$REX_API_SHA256" ]]; then
             echo "DRIFT: the Rex server's API fingerprint ${REX_FP:0:12}… differs from the pin ${REX_API_SHA256:0:12}… — review drivers/rex.sh against it, then bin/t3-bump.sh rex-to <version>"
             rc=1
+        fi
+        # The server answered server.version but its API list could not be
+        # read: program_status and the fingerprint are unchecked, so this is
+        # UNKNOWN, never OK (FOLLOWUP-1 B5). Drift found above still wins.
+        if [[ -z "$REX_HS" || -z "$REX_FP" ]]; then
+            echo "UNKNOWN: could not read the Rex server's API list ($where) — program_status and the API fingerprint are unchecked"
+            [[ $rc -eq 0 ]] && rc=3
         fi
     fi
     [[ $rc -eq 0 ]] && echo "OK: pin rex ${REX_VERSION} matches the CLI and the server (version, API revision, program_status, API fingerprint)"
@@ -355,9 +367,11 @@ cmd_check() {
     t3_check || t3rc=$?
     echo
     herdr_check || hrc=$?
-    rex_check > "${TMPDIR:-/tmp}/t3-bump-rex.$$" || rrc=$?
-    if [[ $rrc -ne 4 ]]; then echo; cat "${TMPDIR:-/tmp}/t3-bump-rex.$$"; fi
-    rm -f "${TMPDIR:-/tmp}/t3-bump-rex.$$"
+    # Captured in a variable (no temp file, FOLLOWUP-1 B3) so an absent rex
+    # (rc 4) prints nothing at all.
+    local rex_out
+    rex_out="$(rex_check)" || rrc=$?
+    if [[ $rrc -ne 4 ]]; then echo; printf '%s\n' "$rex_out"; fi
     [[ $t3rc -eq 1 ]] && drift+=(t3)
     [[ $hrc -eq 1 ]] && drift+=(herdr)
     [[ $rrc -eq 1 ]] && drift+=(rex)
@@ -467,7 +481,7 @@ cmd_rex_to() {
     fi
     [[ "$REX_CA" =~ ^[0-9]+$ && "$REX_FP" =~ ^[0-9a-f]{64}$ ]] \
         || { echo "error: could not read the CLI API revision ('$REX_CA') / server API fingerprint ('$REX_FP') — pin unchanged" >&2; exit 1; }
-    [[ "$REX_HS" == yes ]] || echo "warn: the server has no program_status method — fleet state will read only working/dead" >&2
+    [[ "$REX_HS" != no ]] || echo "warn: the server has no program_status method — fleet state will read only working/dead" >&2
     restore_rex() {
         [[ $restored == 1 ]] && return 0
         restored=1

@@ -1447,6 +1447,24 @@ F4="$(rfp <<<'{"methods":[],"block_types":[]}')"
 [[ "$F1" =~ ^[0-9a-f]{64}$ && "$F1" == "$F2" && "$F1" != "$F3" && "$F1" != "$F4" ]] || fail "rex_api_fingerprint: $F1 / $F2 / $F3 / $F4"
 rc=0; rfp <<<'not json' >/dev/null || rc=$?; [[ $rc -ne 0 ]] || fail "fingerprint of junk must fail"
 ok "rex_api_fingerprint: ignores descriptions, changes with a schema or a missing method, fails on junk"
+# FOLLOWUP-1 A: revision 7 HAS program_status (Zach's server, read live); the
+# pin and the docs must not claim otherwise.
+[[ "$(. "$KIT_ROOT/drivers/rex.env"; echo "$REX_MIN_STATUS_API_REVISION")" == 7 ]] || fail "REX_MIN_STATUS_API_REVISION must be 7 (lowest known revision with program_status)"
+grep -q 'lower bound, NOT a proven minimum' "$KIT_ROOT/drivers/rex.env" || fail "rex.env must call the revision a lower bound, not a minimum"
+# The docs exist in the repo, not in the partial kit copy the nested herdr-to
+# self-test runs from; check whichever of them are present.
+A_FILES=()
+for f in computers.md drivers/rex.sh bin/t3-bump.sh skills/dispatch/SKILL.md; do
+    [[ -f "$KIT_ROOT/$f" ]] && A_FILES+=("$KIT_ROOT/$f")
+done
+if grep -n 'revision 7 — no\|7 does not\|older than revision\|>= ${REX_MIN_STATUS_API_REVISION}\|< ${REX_MIN_STATUS_API_REVISION}' "${A_FILES[@]}" >&2; then
+    fail "a doc or message still says revision 7 lacks program_status or treats the revision as a hard minimum (lines above)"
+fi
+if [[ -f "$KIT_ROOT/computers.md" ]]; then
+    grep -q 'Status reporting WORKS on' "$KIT_ROOT/computers.md" && grep -q 'RECOMMENDED, to' "$KIT_ROOT/computers.md" \
+        || fail "computers.md must say status works on the MacBook's older server and a restart is recommended, not required"
+fi
+ok "pin: program_status known from API revision 7 (a lower bound); no doc or message says revision 7 lacks it or that a restart is required for state"
 
 echo "== 16. drivers/rex-status.sh hook (real pty, no Rex)" >&2
 HOOK="$KIT_ROOT/drivers/rex-status.sh"
@@ -1581,6 +1599,10 @@ D = os.environ["RSTUB_DIR"]
 argv = sys.argv[1:]
 with open(os.path.join(D, "calls"), "a") as fh:
     fh.write(json.dumps(argv) + "\n")
+# The real CLI honours REX_SERVER when no -S is given; record any that leaks in.
+if os.environ.get("REX_SERVER"):
+    with open(os.path.join(D, "rex-server-env"), "a") as fh:
+        fh.write(os.environ["REX_SERVER"] + " " + json.dumps(argv) + "\n")
 def rd(name, default=""):
     try:
         with open(os.path.join(D, name)) as fh:
@@ -1624,6 +1646,8 @@ def api_doc():
 if argv[:3] == ["api", "call", "server.version"]:
     print(json.dumps({"rex_version": srv_v, "api_revision": srv_a})); sys.exit(0)
 if argv[:2] == ["api", "list"]:
+    if has("api-list-fails"):
+        sys.stderr.write("Error: stub: api list failed\n"); sys.exit(1)
     print(json.dumps(api_doc())); sys.exit(0)
 if argv[:2] == ["ls", "--json"]:
     print(json.dumps({"sessions": [{"session_id": "session:" + k, "label": v["label"]} for k, v in st["sessions"].items()]}))
@@ -1661,6 +1685,10 @@ if argv[:2] == ["block", "call"]:
     if has("fail"):
         sys.stderr.write("Error: stub: injected failure\n"); sys.exit(1)
     if meth == "process":
+        n = rd("process-fail-count")
+        if n and int(n) > 0:
+            open(os.path.join(D, "process-fail-count"), "w").write(str(int(n) - 1))
+            sys.stderr.write("Error: stub: process read failed\n"); sys.exit(1)
         ses["reads"] += 1
         if ses["mode"] == "exit" and ses["reads"] >= 2:
             ses["exit"] = {"exit_code": 127, "error": "exit status 127"}
@@ -1683,6 +1711,14 @@ if argv[:2] == ["block", "call"]:
                           {"name": "bracketed_paste", "number": 2004, "set": not has("no-bracketed")}]}))
         sys.exit(0)
     sys.stderr.write('Error: block has no method "%s"\n' % meth); sys.exit(1)
+if argv[:2] == ["block", "ls"]:
+    sid = (opt("-s") or "").replace("session:", "")
+    if sid not in st["sessions"]:
+        sys.stderr.write('Error: session target "%s" not found\n' % opt("-s")); sys.exit(3)
+    ses = st["sessions"][sid]
+    blocks = [{"block_id": "block:" + ses["block"], "placement": "placed"}]
+    blocks += [{"block_id": "block:" + b, "placement": "detached"} for b in ses.get("extra_blocks", [])]
+    print(json.dumps({"blocks": blocks})); sys.exit(0)
 if argv[:1] == ["capture"]:
     sid, ses = target()
     print(ses["screen"]); sys.exit(0)
@@ -1882,6 +1918,19 @@ rspawn rdrift4 >/dev/null 2>"$WORK/rdrift4.err" || fail "API-drifted spawn refus
 grep -q 'WARNING: REX API DRIFT' "$WORK/rdrift4.err" || fail "no API fingerprint warning: $(cat "$WORK/rdrift4.err")"
 rm -f "$RSTUB/api-extra"
 ok "drift -> loud warning, launch continues: CLI != pin, server older than CLI, server without program_status, API fingerprint != pin"
+# FOLLOWUP-1 B2: no successful process read at all -> not a launch.
+echo 999 > "$RSTUB/process-fail-count"
+rc=0; RPFOUT="$(rspawn rpfail 2>"$WORK/rpfail.err")" || rc=$?
+rm -f "$RSTUB/process-fail-count"
+[[ $rc -eq 1 ]] && grep -q 'LAUNCH FAILED: could not observe the claude process' "$WORK/rpfail.err" \
+    && grep -q 'every process read failed' "$WORK/rpfail.err" && grep -q 'the session may still be running' "$WORK/rpfail.err" \
+    && grep -q 'exists:  Rex session session:' "$WORK/rpfail.err" && grep -q 'check session:.* in the Rex app and close it there' "$WORK/rpfail.err" \
+    && grep -q '^worktree: ' <<<"$RPFOUT" || fail "every confirmation read failed -> exit $rc: $RPFOUT / $(cat "$WORK/rpfail.err")"
+echo 6 > "$RSTUB/process-fail-count"     # the whole 3 s window fails, the last read succeeds
+RPLOUT="$(rspawn rplate 2>"$WORK/rplate.err")" || fail "an agent observed running by the late read was failed: $(cat "$WORK/rplate.err")"
+rm -f "$RSTUB/process-fail-count"
+grep -q '^session: .*observed only by a late read' <<<"$RPLOUT" && grep -q '^handle: rex:.*/[1-9][0-9]*@' <<<"$RPLOUT" || fail "late-read launch: $RPLOUT"
+ok "spawn: no successful process read at all -> one last read; still none -> exit 1 'could not observe … may still be running' + exists/missing; a late successful read of a running agent -> exit 0 with its pid"
 
 # state
 rctl() { rrun "$SB8/bin/fleet-ctl.sh" "$@"; }
@@ -1981,6 +2030,48 @@ rc=0; printf '' | rctl prompt "$RH" - 2>/dev/null || rc=$?
 [[ $rc -eq 1 ]] || fail "empty prompt -> exit $rc"
 ok "prompt refused (exit 1, nothing sent) when the worker reports blocked, when a multi-line turn meets bracketed paste off, and when empty"
 
+# FOLLOWUP-1 B1: kill / prompt only act on a handle the server proves.
+VICTIM_H="$(sed -n 's/^handle: //p' <<<"$RNOUT")"        # a live worker (norecord launch)
+VSID="$(cut -d/ -f1 <<<"${VICTIM_H#rex:}")"; VBID="$(cut -d/ -f2 <<<"${VICTIM_H#rex:}")"; VPID="$(cut -d/ -f3 <<<"${VICTIM_H%@*}")"
+RBID="$(cut -d/ -f2 <<<"${RH#rex:}")"
+vset() {   # vset JSON — merge into the victim session's record
+    python3 -c '
+import json, sys
+f, sid, patch = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
+st = json.load(open(f)); st["sessions"][sid].update(patch); json.dump(st, open(f, "w"))
+' "$RSTUB/state.json" "$VSID" "$1"
+}
+expect_refused_kill() {   # expect_refused_kill HANDLE WHY-PATTERN DESCRIPTION
+    : > "$RSTUB/calls"
+    local rc=0
+    rctl kill "$1" 2>"$WORK/rrefuse.err" || rc=$?
+    [[ $rc -eq 1 ]] && grep -q "REFUSED: rex kill: .*$2" "$WORK/rrefuse.err" && grep -q 'Nothing was killed' "$WORK/rrefuse.err" \
+        || fail "kill of $3 -> exit $rc: $(cat "$WORK/rrefuse.err")"
+    if grep -q '"kill"' "$RSTUB/calls"; then fail "kill of $3 issued rex kill"; fi
+    [[ "$(rctl state "$VICTIM_H" 2>/dev/null)" != dead ]] || fail "kill of $3 ended the victim session"
+}
+NOBODY="00000000-0000-4000-8000-000000000000"
+expect_refused_kill "rex:${VSID}/${NOBODY}/0@${RSOCK}"        "is not in session"            "a forged handle (real session, made-up block, pid 0)"
+expect_refused_kill "rex:${VSID}/${RBID}/${VPID}@${RSOCK}"    "is not in session"            "a handle pairing another session's block"
+expect_refused_kill "rex:${VSID}/${VBID}/0@${RSOCK}"          "records no agent pid"         "a pid-less handle while the agent runs"
+expect_refused_kill "rex:${VSID}/${VBID}/77777@${RSOCK}"      "not the spawned pid"          "a handle whose pid is not the running program"
+vset '{"extra_blocks":["11111111-2222-4333-8444-555555555555"]}'
+expect_refused_kill "$VICTIM_H"                               "holds 2 blocks"               "a session with a block added to it"
+vset '{"extra_blocks":[]}'
+: > "$RSTUB/events"
+rc=0; rctl prompt "rex:${VSID}/${VBID}/0@${RSOCK}" "typed into a foreign session?" 2>"$WORK/rpref.err" || rc=$?
+[[ $rc -eq 1 && ! -s "$RSTUB/events" ]] && grep -q 'REFUSED: rex prompt: the handle records no agent pid' "$WORK/rpref.err" \
+    || fail "prompt with a pid-less handle -> exit $rc: $(cat "$WORK/rpref.err")"
+rc=0; rctl prompt "rex:${VSID}/${RBID}/${VPID}@${RSOCK}" "x" 2>/dev/null || rc=$?
+[[ $rc -eq 1 && ! -s "$RSTUB/events" ]] || fail "prompt with another session's block -> exit $rc"
+rc=0; rctl prompt "rex:${VSID}/${VBID}/77777@${RSOCK}" "x" 2>/dev/null || rc=$?
+[[ $rc -eq 1 && ! -s "$RSTUB/events" ]] || fail "prompt with a wrong pid -> exit $rc"
+vset '{"exit":{"exit_code":0}}'
+rctl kill "rex:${VSID}/${VBID}/0@${RSOCK}" 2>"$WORK/rexitkill.err" || fail "kill of an exited single-block worker with a pid-less handle refused: $(cat "$WORK/rexitkill.err")"
+[[ "$(rctl state "$VICTIM_H" 2>/dev/null)" == dead ]] || fail "exited worker not killed"
+rctl kill "rex:${VSID}/${NOBODY}/0@${RSOCK}" 2>/dev/null || fail "kill of a gone session must stay exit 0"
+ok "kill refuses (exit 1, no rex kill, victim untouched) a forged block, another session's block, a pid-less or wrong-pid handle on a running agent, and a session with an added block; prompt refuses the same handles and sends nothing; an exited single-block worker is killed even pid-less; gone stays exit 0"
+
 # kill
 OTHER_H="$(sed -n 's/^handle: //p' <<<"$RBOUT")"
 : > "$RSTUB/calls"
@@ -2002,6 +2093,8 @@ rm -f "$RSTUB/kill-fails"
 [[ $rc -eq 1 ]] || fail "kill whose rex kill fails -> exit $rc, expected 1"
 ok "kill ends only the worker's session (rex kill session:<id>); second kill exits 0 with a note; worktree kept; prompt/output after kill exit 1; other sessions untouched; a failed kill exits 1"
 [[ ! -e "$WORK/TRIPPED" ]] || fail "a tripwire driver fired in the rex sandbox"
+[[ ! -e "$RSTUB/rex-server-env" ]] || fail "drivers/rex.sh let the caller's REX_SERVER reach rex: $(head -3 "$RSTUB/rex-server-env")"
+ok "no rex call from drivers/rex.sh ever saw the caller's REX_SERVER"
 
 echo "== 18. bin/t3-bump.sh rex section and rex-to (fake rex, no ssh, no live T3/herdr/Rex)" >&2
 SB9="$WORK/kit-bump-rex"
@@ -2041,7 +2134,7 @@ rbump_drift "CLI ahead" "^DRIFT: rex CLI 0.1.0-preview.99 is AHEAD of pin"
 rm -f "$RSTUB/server-version"; echo 0.1.0-preview.7 > "$RSTUB/server-version"
 rbump_drift "server older than CLI" "^DRIFT: the Rex server runs rex 0.1.0-preview.7, OLDER than the CLI"
 rm -f "$RSTUB/cli-version" "$RSTUB/server-version"; touch "$RSTUB/no-status"
-rbump_drift "no program_status" "^DRIFT: the Rex server has no program_status method"
+rbump_drift "no program_status" "^DRIFT: the Rex server (API revision [0-9]*) has no program_status method (lowest revision known to have it: 7)"
 rm -f "$RSTUB/no-status"; touch "$RSTUB/api-extra"
 rbump_drift "API fingerprint" "^DRIFT: the Rex server's API fingerprint"
 rm -f "$RSTUB/api-extra"; touch "$RSTUB/down"
@@ -2053,6 +2146,27 @@ rc=0; BOUT="$(env PATH="$HBIN:$PATH" HSTUB_DIR="$HSTUB" HERDR_PIN_FILE="$SB9/dri
     FLEET_REX_BIN="$WORK/no-rex-here/rex" "$SB9/bin/t3-bump.sh" check)" || rc=$?
 [[ $rc -eq 0 && "$(tail -1 <<<"$BOUT")" == "RESULT: OK — t3 and herdr match their pins" ]] && ! grep -qi 'rex' <<<"$BOUT" \
     || fail "rex absent must be skipped without a word (exit $rc): $BOUT"
+# FOLLOWUP-1 B5: api list unreadable -> UNKNOWN (exit 3), never the OK line.
+touch "$RSTUB/api-list-fails"
+rc=0; BOUT="$(rbump check)" || rc=$?
+rm -f "$RSTUB/api-list-fails"
+[[ $rc -eq 3 ]] && grep -q "^UNKNOWN: could not read the Rex server's API list" <<<"$BOUT" && ! grep -q '^OK: pin rex' <<<"$BOUT" \
+    && tail -1 <<<"$BOUT" | grep -q 'UNKNOWN for rex' || fail "api list failure -> exit $rc: $BOUT"
+echo 0.1.0-preview.7 > "$RSTUB/server-version"; touch "$RSTUB/api-list-fails"
+rc=0; BOUT="$(rbump check)" || rc=$?
+rm -f "$RSTUB/api-list-fails" "$RSTUB/server-version"
+[[ $rc -eq 1 ]] && tail -1 <<<"$BOUT" | grep -q '^RESULT: DRIFT in rex' || fail "drift + api list failure must still be drift (exit $rc): $BOUT"
+# FOLLOWUP-1 B4: an inherited REX_SERVER never reaches the pin check (local server = no -S).
+rm -f "$RSTUB/rex-server-env"
+rc=0; BOUT="$(env -u FLEET_REX_SERVER REX_SERVER=unix:///remote/elsewhere.sock REX_SESSION=session:x RSTUB_DIR="$RSTUB" \
+    REX_PIN_FILE="$SB9/drivers/rex.env" FLEET_REX_BIN="$RBIN/rex" PATH="$HBIN:$PATH" HSTUB_DIR="$HSTUB" HERDR_PIN_FILE="$SB9/drivers/herdr.env" \
+    T3CODE_HOME="$WORK/t3home-bump" T3_BUMP_LOCAL_URL=http://127.0.0.1:9 T3_BUMP_HOSTS_FILE="$WORK/no-hosts.md" \
+    T3_BUMP_HERDR_LATEST_URL="file://$WORK/latest.json" "$SB9/bin/t3-bump.sh" check)" || rc=$?
+[[ ! -e "$RSTUB/rex-server-env" ]] || fail "t3-bump.sh let REX_SERVER reach rex: $(head -3 "$RSTUB/rex-server-env")"
+grep -q '^rex server:    rex .*(local Rex server)$' <<<"$BOUT" || fail "local pin check with REX_SERVER set: $BOUT"
+# FOLLOWUP-1 B3: no predictable temp path.
+if grep -nE '\$\$|t3-bump-rex' "$KIT_ROOT/bin/t3-bump.sh" >&2; then fail "bin/t3-bump.sh uses a predictable temp path (lines above)"; fi
+ok "t3-bump rex: api list unreadable -> UNKNOWN exit 3 (no OK line; drift still wins); inherited REX_SERVER/REX_SESSION never reach rex; no predictable temp file"
 ok "t3-bump check rex: pin vs CLI vs server; CLI drift, server older than CLI, no program_status, API fingerprint -> exit 1 'DRIFT in rex'; server down -> 3 UNKNOWN; rex absent -> silent, t3/herdr lines unchanged"
 cp "$SB9/drivers/rex.env" "$WORK/rex.env.before"
 echo 0.1.0-preview.19 > "$RSTUB/cli-version"; echo 14 > "$RSTUB/cli-api"

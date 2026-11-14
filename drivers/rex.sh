@@ -44,9 +44,12 @@
 #           types the text and every newline would submit (tested live, see
 #           SUMMARY). Refused when the program has bracketed paste off and the
 #           turn has a newline, and when the worker reports `blocked`.
-#   kill    `rex kill session:<uuid>`: ends the worker's session (its agent and
-#           any block someone added to it). Idempotent. Never touches the
-#           worktree, the Rex server, or any other session.
+#   kill    `rex kill session:<uuid>`: ends the worker's session, only after
+#           prove_worker shows the handle describes a fleet worker session on
+#           the server (block in that session, the session's only block, its
+#           program the handle's pid or exited); otherwise REFUSED, exit 1,
+#           nothing killed. Idempotent (a gone session -> exit 0). Never
+#           touches the worktree, the Rex server, or any other session.
 #
 # Handle: rex:<sessionUuid>/<blockUuid>/<pid>[@unix://<socket>]
 #   Rex ids never change and are never reused (Rex docs, "The CLI"), so the
@@ -306,8 +309,53 @@ print("; ".join(notes))
     STATUS_NOTE="$(sed -n 3p <<<"$parsed")"
 }
 
+# prove_worker — is the handle self-consistent against the server, and does it
+# describe a fleet worker session? Sets PROOF=ok|gone|refused and PROOF_WHY.
+# The rule (spawn creates exactly this shape):
+#   1. the session exists                       (else gone)
+#   2. the handle's block is in that session    (else refused: the handle
+#      pairs a block with a session it does not belong to)
+#   3. the session holds exactly ONE block (placed or detached) — a fleet
+#      worker session is created with one; more means someone added a block,
+#      or it is not a fleet session (refused: close it by hand)
+#   4. the block's program is the handle's pid (pid != 0), OR it has exited
+#      (a kept-open block whose agent ended: no running program can be lost).
+#      A different live pid (e.g. a session restored after a Rex server
+#      restart, possibly running an agent without its pinned model) and a
+#      handle with no recorded pid (0) while something runs are refused: the
+#      running program cannot be proven to be the spawned agent.
+# Rex records no launch command on a block (block ls / session inspect carry
+# none, checked live), so an exited block is proven by rules 1-3 only.
+PROOF="" PROOF_WHY=""
+prove_worker() {
+    PROOF=refused PROOF_WHY=""
+    rx block ls -s "session:$SID" --json
+    if [[ $RX_RC -eq 3 ]]; then PROOF=gone; return 0; fi
+    [[ $RX_RC -eq 0 ]] || rx_fail "block ls (session:$SID)"
+    local shape
+    shape="$(python3 -c '
+import json, sys
+ids = [b.get("block_id") for b in (json.load(sys.stdin).get("blocks") or []) if isinstance(b, dict)]
+print("member" if sys.argv[1] in ids else "foreign", len(ids))
+' "block:$BID" <<<"$RX_OUT")" || { echo "error: rex block ls: unreadable response: ${RX_OUT:0:300}" >&2; exit 1; }
+    if [[ "${shape% *}" != member ]]; then
+        PROOF_WHY="block:$BID is not in session:$SID — the handle does not describe this session"; return 0
+    fi
+    if [[ "${shape#* }" != 1 ]]; then
+        PROOF_WHY="session:$SID holds ${shape#* } blocks; a fleet worker session holds exactly one (a block was added, or this is not a fleet session)"; return 0
+    fi
+    locate
+    if [[ "$PRESENT" != true && -z "$OTHER_NOTE" ]]; then PROOF=gone; return 0; fi
+    if [[ -n "$OTHER_NOTE" ]]; then PROOF_WHY="$OTHER_NOTE"; return 0; fi
+    if [[ "$EXITED" == true ]]; then PROOF=ok; return 0; fi
+    if [[ "$HPID" == 0 ]]; then
+        PROOF_WHY="the handle records no agent pid (0) and block:$BID is running pid ${CHILD_PID:-?} — it cannot be proven to be the spawned agent"; return 0
+    fi
+    PROOF=ok   # locate matched the running pid to the handle's
+}
+
 no_status_note() {
-    echo "note: $SERVER_DESC has no program_status method (Rex API older than revision ${REX_MIN_STATUS_API_REVISION}); state can only say working or dead. Restart the Rex server onto the current build (computers.md)." >&2
+    echo "note: $SERVER_DESC has no program_status method (the lowest API revision known to have it is ${REX_MIN_STATUS_API_REVISION}); state can only say working or dead. Restart the Rex server onto the current build (computers.md)." >&2
 }
 
 case "$OP" in
@@ -362,6 +410,14 @@ prompt)
     if [[ "$PRESENT" != true || "$EXITED" == true ]]; then
         [[ -n "$OTHER_NOTE" ]] && echo "warn: $OTHER_NOTE" >&2
         echo "error: rex prompt: rex:$HID is gone (session, block or agent process no longer exists)" >&2
+        exit 1
+    fi
+    # Same self-consistency rule as kill (prove_worker): locate already proved
+    # the block is in the handle's session (else rex exit 3 -> gone) and that a
+    # recorded pid matches the running program; a handle without a recorded
+    # pid cannot prove the program is ours, so nothing is typed into it.
+    if [[ "$HPID" == 0 ]]; then
+        echo "REFUSED: rex prompt: the handle records no agent pid (0); block:$BID runs pid ${CHILD_PID:-?}, which cannot be proven to be the spawned agent. Nothing was sent." >&2
         exit 1
     fi
     read_status
@@ -434,10 +490,23 @@ kill)
     # Rex ids are never reused (Rex docs, "The CLI": "an ID that never changes
     # and is never reused"), and `rex kill` takes the full session id in ONE
     # request. So the pane-id-reuse race documented in drivers/herdr.sh (a pane
-    # id reissued between the identity check and the close) cannot happen here:
-    # the id we kill can only ever name this worker's session. If the server
-    # was restarted and restored the session under the same id, it is still
-    # this worker's session, and ending it is still right.
+    # id reissued between the identity check and the close) cannot happen here.
+    #
+    # But a handle is only a string: before killing, prove it describes a
+    # fleet worker session ON THE SERVER (FOLLOWUP-1 B1; prove_worker above).
+    # A handle that fails the proof is REFUSED with exit 1 and nothing is
+    # killed — exit 1 ("failed in the backend"), not 4, because the
+    # contract's 4 means "invoked outside a sanctioned entry point". A
+    # session that no longer exists is "already gone" (exit 0, idempotent).
+    prove_worker
+    if [[ "$PROOF" == gone ]]; then
+        echo "note: rex:$HID already gone — nothing to stop" >&2
+        exit 0
+    fi
+    if [[ "$PROOF" != ok ]]; then
+        echo "REFUSED: rex kill: $PROOF_WHY. Nothing was killed. If this session really is the worker, check it in the Rex app and close it there (or: rex --autostart=false${SERVER:+ -S $SERVER} kill session:$SID)." >&2
+        exit 1
+    fi
     rx kill "session:$SID"
     if [[ $RX_RC -eq 3 ]]; then
         echo "note: rex:$HID already gone — nothing to stop" >&2
@@ -533,13 +602,14 @@ if [[ -n "$SERVER_VERSION" && -n "$CLI_VERSION" ]] && [[ "$(rex_vcmp "$SERVER_VE
     {
         echo "WARNING: REX SERVER OLDER THAN CLI — $SERVER_DESC runs rex ${SERVER_VERSION} (API revision ${SERVER_API:-?}), the CLI is rex ${CLI_VERSION}."
         echo "  The app updated the CLI but the server keeps its old build until restarted (Rex > Settings > Server, or quit and"
-        echo "  reopen Rex — that ends running sessions; do it between dispatches). Continuing."
+        echo "  reopen Rex — that ends running sessions; do it between dispatches). Recommended, not required: status reporting"
+        echo "  still works as long as the server has program_status (checked separately). Continuing."
     } >&2
 fi
 if [[ "$HAS_STATUS" != true ]]; then
     {
         echo "WARNING: REX SERVER HAS NO program_status — $SERVER_DESC (rex ${SERVER_VERSION:-unknown}, API revision ${SERVER_API:-unknown})"
-        echo "  predates OSC 7501 status records (pin: API revision >= ${REX_MIN_STATUS_API_REVISION}). This worker's state will read only"
+        echo "  does not offer OSC 7501 status records (lowest API revision known to have them: ${REX_MIN_STATUS_API_REVISION}). This worker's state will read only"
         echo "  working or dead — never blocked or done. Restart the Rex server onto the current build. Continuing."
     } >&2
 fi
@@ -598,7 +668,13 @@ spawn_fail() {
         if [[ -n "$SID" ]]; then
             echo "  exists:  Rex session session:$SID labelled '$LABEL' on $SERVER_DESC (kept open so its screen can be read)"
             echo "  agent:   ${AGENT_NOTE:-not confirmed}"
-            [[ -n "$HANDLE" ]] && echo "  Remove it with: bin/fleet-ctl.sh kill $HANDLE   (worktree stays)"
+            if [[ -n "$HANDLE" && ( "$HPID" != 0 || -n "${EXIT_INFO:-}" ) ]]; then
+                echo "  Remove it with: bin/fleet-ctl.sh kill $HANDLE   (worktree stays)"
+            else
+                # fleet-ctl kill refuses a pid-less handle while something runs (prove_worker).
+                echo "  Remove it: check session:$SID in the Rex app and close it there, or"
+                echo "  rex --autostart=false${SERVER:+ -S $SERVER} kill session:$SID   (worktree stays)"
+            fi
         else
             echo "  missing: Rex session and agent (never created)"
         fi
@@ -696,7 +772,7 @@ CONFIRM_SECS="${FLEET_REX_CONFIRM_SECS:-20}"
 [[ "$CONFIRM_SECS" =~ ^[0-9]+$ ]] || CONFIRM_SECS=20
 SAMPLES=$(( CONFIRM_SECS * 2 ))
 (( SAMPLES < 6 )) && SAMPLES=6
-START_NOTE="" BLOCKED_AT_START=0 EXIT_INFO="" READ_FAILS=0
+START_NOTE="" BLOCKED_AT_START=0 EXIT_INFO="" READ_FAILS=0 READ_OK=0
 # trust_on_screen — Claude Code's workspace-trust dialog is up.
 trust_on_screen() {
     rx capture -s "session:$SID" -b "block:$BID" --trim --unwrap
@@ -715,6 +791,7 @@ for i in $(seq 1 "$SAMPLES"); do
         continue
     fi
     P="$(jfields last_exit child.pid child.name <<<"$RX_OUT" 2>/dev/null)" || { READ_FAILS=$((READ_FAILS + 1)); continue; }
+    READ_OK=$((READ_OK + 1))
     EXIT_INFO="$(sed -n 1p <<<"$P")"
     if [[ -n "$EXIT_INFO" ]]; then
         break
@@ -755,6 +832,24 @@ print("blocked" if "blocked" in states else ("some" if states else ""))
         break
     fi
 done
+# No successful process read at all: one last read. Still nothing -> there is
+# no observation that the agent is alive, so this is NOT a launch
+# (FOLLOWUP-1 B2). An agent that WAS observed running is never failed here.
+if [[ $READ_OK -eq 0 && -z "$EXIT_INFO" ]]; then
+    block_call process
+    if [[ $RX_RC -eq 0 ]] && P="$(jfields last_exit child.pid <<<"$RX_OUT" 2>/dev/null)"; then
+        READ_OK=1
+        EXIT_INFO="$(sed -n 1p <<<"$P")"
+        CPID="$(sed -n 2p <<<"$P")"
+        if [[ -z "$EXIT_INFO" && "$CPID" =~ ^[0-9]+$ ]]; then
+            HPID="$CPID"; HANDLE="rex:${SID}/${BID}/${HPID}${SRV_SUFFIX}"
+            START_NOTE="running (pid ${HPID}); observed only by a late read after $READ_FAILS failed reads — hooks not confirmed"
+        fi
+    else
+        AGENT_NOTE="UNKNOWN — every process read failed ($((READ_FAILS + 1)) reads, last: exit $RX_RC ${RX_ERR}); the session may still be running"
+        spawn_fail "could not observe the $KIND process in Rex session session:$SID at all, so the launch is not confirmed"
+    fi
+fi
 if [[ -n "$EXIT_INFO" ]]; then
     AGENT_NOTE="exited during launch: last_exit $EXIT_INFO"
     rx capture -s "session:$SID" -b "block:$BID" --trim --unwrap
@@ -768,7 +863,7 @@ if [[ -n "$EXIT_INFO" ]]; then
 fi
 if [[ -z "$START_NOTE" ]]; then
     if [[ "$HPID" == 0 ]]; then
-        START_NOTE="running per Rex (no exit reported), but its process could not be read ($READ_FAILS failed reads) — check the session"
+        START_NOTE="no exit reported, but Rex showed no child process to record ($READ_OK reads ok, $READ_FAILS failed) — check the session; fleet-ctl prompt/kill refuse this pid-less handle while something runs"
     elif [[ "$HAS_STATUS" == true ]]; then
         START_NOTE="running (pid ${HPID}); no status report within ${CONFIRM_SECS}s — hooks not confirmed yet (state reads working until one arrives)"
     else
