@@ -61,7 +61,7 @@
 # ── Handles ──────────────────────────────────────────────────────────────────
 # Opaque string `<backend>:<backend-id>` — `t3code:<threadId>`,
 # `cmux:<client>/<slug>`, `herdr:<session>/<paneId>/<terminalId>`,
-# `mock:<id>`. The prefix alone selects the driver, so a later call never
+# `rex:<sessionUuid>/<blockUuid>/<pid>[@unix://<socket>]`, `mock:<id>`. The prefix alone selects the driver, so a later call never
 # depends on FLEET_BACKEND being set the way it was at spawn. Callers store
 # and pass handles verbatim; only the owning driver interprets what follows
 # the first colon.
@@ -90,7 +90,7 @@
 # violation under SP-7 just like calling ws-client.mjs or a provider CLI
 # directly.
 
-FLEET_BACKENDS="t3code cmux herdr mock"
+FLEET_BACKENDS="t3code cmux herdr rex mock"
 
 FLEET_EXIT_FAILED=1
 FLEET_EXIT_USAGE=2
@@ -235,4 +235,157 @@ herdr_agent_name() {
         name="${name:0:23}-${hash}"
     fi
     echo "$name"
+}
+
+# ── Rex (LYS-725) — shared, testable pieces of drivers/rex.sh ────────────────
+# The app-bundle CLI on the MacBook: `rex` is on PATH only inside a Rex
+# terminal. FLEET_REX_APP_BIN overrides the path (bin/fleet-selftest.sh).
+REX_APP_BIN_DEFAULT="/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+
+# rex_resolve_bin — print the rex CLI to use, the ONE resolution rule:
+# FLEET_REX_BIN if set (it must be executable; there is no fallback from a
+# set-but-wrong value), else `rex` on PATH, else the app-bundle path.
+# Returns 1 (prints nothing) when none is usable.
+rex_resolve_bin() {
+    local b
+    if [[ -n "${FLEET_REX_BIN:-}" ]]; then
+        [[ -f "$FLEET_REX_BIN" && -x "$FLEET_REX_BIN" ]] || return 1
+        echo "$FLEET_REX_BIN"; return 0
+    fi
+    if b="$(command -v rex 2>/dev/null)" && [[ -n "$b" ]]; then
+        echo "$b"; return 0
+    fi
+    b="${FLEET_REX_APP_BIN:-$REX_APP_BIN_DEFAULT}"
+    [[ -f "$b" && -x "$b" ]] || return 1
+    echo "$b"
+}
+
+# rex_server_address — validate FLEET_REX_SERVER and print the address every
+# rex call passes with -S. Empty (the default) = the machine's LOCAL Rex server
+# (rex's own default socket; REX_SERVER is never consulted). A `unix://` socket
+# address is accepted (private servers: tests, development). Anything else — a
+# host label (forge, NUC), an http(s)/tcp/tailnet address — is refused in phase 1:
+# the worktree is cut on THIS machine, so a worker on another host could not
+# see it. Returns 2 with the reason on stderr.
+rex_server_address() {
+    local v="${FLEET_REX_SERVER:-}"
+    [[ -z "$v" ]] && return 0
+    if [[ "$v" =~ ^unix:///[A-Za-z0-9._/%~+-]+$ ]]; then
+        echo "$v"; return 0
+    fi
+    if [[ "$v" == unix://* ]]; then
+        echo "error: FLEET_REX_SERVER '$v' is not a usable unix socket address (unix:///absolute/path, characters A-Z a-z 0-9 . _ / % ~ + -; percent-encode a space as %20)" >&2
+        return 2
+    fi
+    echo "error: FLEET_REX_SERVER '$v': remote Rex hosts are not supported yet (LYS-725 phase 2) — the worktree is cut on this machine. Unset it to use the local Rex server, or give a unix:// socket address." >&2
+    return 2
+}
+
+# rex_session_label CLIENT SLUG — the Rex session label for a task:
+# `{client}/{slug}` with every byte outside [A-Za-z0-9._/-] mapped to `-`
+# (Rex accepts any label of at most 128 characters without control
+# characters; this keeps it plain ASCII so it reads the same in the app, the
+# iOS picker and a shell). A label that would exceed 128 characters keeps a
+# 119-character prefix plus `-` and the first 8 hex of
+# sha256("{client}/{slug}"). Display only: every later call uses ids. Pure.
+rex_session_label() {
+    local label hash
+    label="$(printf '%s/%s' "$1" "$2" | LC_ALL=C tr -c 'A-Za-z0-9._/-' '-')"
+    if (( ${#label} > 128 )); then
+        hash="$(printf '%s/%s' "$1" "$2" | shasum -a 256 | cut -c1-8)"
+        label="${label:0:119}-${hash}"
+    fi
+    echo "$label"
+}
+
+# rex_map_state PRESENT EXITED ROOT OTHERS — the Rex state mapping (table and
+# evidence: drivers/rex.sh). Pure: no rex call, no environment;
+# bin/fleet-selftest.sh feeds it every row.
+#   PRESENT  true when the session and the handle's block still exist and the
+#            block's program is still the process spawn started (pid match)
+#   EXITED   true when Rex reports the block's program has exited (last_exit)
+#   ROOT     state of the ROOT OSC 7501 record ('' = no root record): idle |
+#            working | done | blocked | error | anything else
+#   OTHERS   space-separated states of the child records (ids like build/test)
+# Prints one contract word.
+rex_map_state() {
+    local present="${1:-}" exited="${2:-}" root="${3:-}" others="${4:-}" s
+    if [[ "$present" != "true" || "$exited" == "true" ]]; then
+        echo dead; return 0
+    fi
+    for s in $root $others; do
+        [[ "$s" == "blocked" ]] && { echo blocked; return 0; }
+    done
+    case "$root" in
+        error) echo blocked ;;   # the program says it failed and stopped: it waits on someone
+        done)  echo done ;;
+        *)     echo working ;;   # idle, working, no record, unknown
+    esac
+}
+
+# REX_API_METHODS — the server API methods drivers/rex.sh depends on, directly
+# (`rex api call`, `rex block call`) or through the CLI commands it runs
+# (new -> session.create, kill -> session.destroy, capture -> terminal.format,
+# send-key -> block.event / client.key).
+REX_API_METHODS="server.version session.create session.destroy block.event client.key
+com.superlogical.terminal.process com.superlogical.terminal.program_status
+com.superlogical.terminal.format com.superlogical.terminal.write com.superlogical.terminal.modes"
+
+# rex_api_fingerprint — read `rex api list --json` on stdin and print the
+# sha256 of the input/args/output schemas of REX_API_METHODS, with every
+# `description` removed (wording changes are not drift; a field, type or
+# method appearing or disappearing is). A missing method contributes
+# `MISSING <name>`. Prints nothing (exit 1) on unreadable input.
+rex_api_fingerprint() {
+    python3 -c '
+import hashlib, json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+want = sys.argv[1].split()
+found = {}
+def take(m):
+    name = (m.get("invoke") or {}).get("method") or m.get("name")
+    if name in want:
+        found[name] = {k: m.get(k) for k in ("input_schema", "args_schema", "output_schema")}
+for m in d.get("methods") or []:
+    take(m)
+for bt in d.get("block_types") or []:
+    for m in bt.get("methods") or []:
+        take(m)
+def strip(v):
+    if isinstance(v, dict):
+        return {k: strip(x) for k, x in v.items() if k != "description"}
+    if isinstance(v, list):
+        return [strip(x) for x in v]
+    return v
+h = hashlib.sha256()
+for name in sorted(want):
+    if name in found:
+        h.update((name + " " + json.dumps(strip(found[name]), sort_keys=True) + "\n").encode())
+    else:
+        h.update(("MISSING " + name + "\n").encode())
+print(h.hexdigest())
+' "$REX_API_METHODS"
+}
+
+# rex_vcmp A B — print -1, 0 or 1 comparing two Rex versions such as
+# 0.1.0-preview.18: numeric dotted core, then a pre-release sorts before its
+# release, and pre-release fields compare numerically when both are numbers
+# (preview.9 < preview.18), as text otherwise. Prints nothing (exit 1) when
+# either value is empty.
+rex_vcmp() {
+    [[ -n "${1:-}" && -n "${2:-}" ]] || return 1
+    python3 -c '
+import sys
+def key(v):
+    core, _, pre = v.partition("-")
+    nums = [int(x) if x.isdigit() else 0 for x in core.split(".")]
+    nums += [0] * (4 - len(nums))
+    fields = [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in pre.split(".")] if pre else []
+    return nums, (0 if pre else 1), fields
+a, b = key(sys.argv[1]), key(sys.argv[2])
+print((a > b) - (a < b))
+' "$1" "$2"
 }

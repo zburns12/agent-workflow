@@ -22,6 +22,22 @@ screen-heuristic, so `state` reads `working` until the worker blocks or
 exits — it never reports `done` (mapping table in `drivers/herdr.sh`). Pin:
 `drivers/herdr.env`.
 
+**Rex (fourth backend, LYS-725 phase 1: the Mac's local Rex server).**
+Selected by `FLEET_BACKEND=rex`, and automatically when the orchestrator runs
+inside a Rex terminal (`REX_SESSION` set; checked before the cmux and T3
+signals). It does the full launch: worktree via `bin/dispatch.sh`, then ONE
+Rex session per worker labelled `{client}/{slug}` (cwd = the worktree) running
+the tier's CLI with its pinned `--model` and permission mode
+`${FLEET_REX_PERMISSION_MODE:-auto}`. Open a worker from the Rex app's or the
+iOS app's session picker. claude workers report `working / blocked / done`
+themselves through OSC 7501 (Rex's Program Status Protocol) via the hooks in
+`drivers/rex-status.sh` + `drivers/rex-claude-settings.json`, passed per launch
+with `claude --settings` — nothing global is edited — so `bin/fleet-ctl.sh
+state` can positively say `blocked` and `done` (mapping table in
+`drivers/rex.sh`). `done` is still a claim: completion is verified on the
+filesystem (SUMMARY.md, git log, gates). The driver never starts a Rex server
+(open Rex), and refuses remote Rex hosts until phase 2. Pin: `drivers/rex.env`.
+
 Everything for Zach's agentic development system: per-repo agent standards
 (formerly phase 1), and the dispatch/intake fleet machinery (formerly
 phase 2). Kit directories were promoted to the repo root in the 2026-08
@@ -44,14 +60,17 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   fallback worktree creation), `fleet-ctl.sh` (state / output / prompt /
   kill on a launched worker, by handle), `fleet-selftest.sh` (mock-backend
   proof of the driver seam, the t3code and herdr state mappings, the t3code
-  driver against a stub WS client and the herdr driver against a fake
-  `herdr`; run by `gates.sh`), `t3-bump.sh` (T3 and herdr pin drift check
+  driver against a stub WS client, the herdr driver against a fake
+  `herdr`, the rex driver against a fake `rex` and the rex status hook on a
+  real pty; run by `gates.sh`), `t3-bump.sh` (T3, herdr and Rex pin drift check
   and pin bumps — see "Pins" below)
 - `drivers/` — one file per control-plane backend (`t3code.sh`, `cmux.sh`,
-  `herdr.sh`, `mock.sh`) behind the five-operation fleet driver contract
+  `herdr.sh`, `rex.sh`, `mock.sh`) behind the five-operation fleet driver contract
   defined in `drivers/_contract.sh` (spawn / prompt / state / output / kill,
   handle format, exit codes, launch-path guard); `herdr.env` is the herdr
-  version / protocol / API-schema pin
+  version / protocol / API-schema pin, `rex.env` the Rex CLI version / API
+  revision / API-fingerprint pin; `rex-status.sh` + `rex-claude-settings.json`
+  are the OSC 7501 status hooks a Rex claude worker runs
 - `gates.sh` — this kit's own gates: syntax checks + the driver self-test
 - `ci/agent-ci.yml` — CI for agent-written branches; install at
   `.github/workflows/agent-ci.yml` per repo, trimmed per tier
@@ -88,7 +107,7 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
 - `archive/` — completed task artifacts (specs, summaries) and
   `phase1-bootstrap.md`, the historical one-shot bootstrap spec
 
-## Pins (weekly): T3 and herdr
+## Pins (weekly): T3, herdr and Rex
 
 The T3 Code desktop app auto-updates; the WS contract is not stable across
 versions, so `t3/t3.env` pins `T3_VERSION` and follows the desktop app
@@ -98,19 +117,27 @@ pins `HERDR_VERSION`, the socket protocol and a sha256 of
 (`computers.md`). Once a week (a habit — nothing is scheduled):
 
 ```
-bin/t3-bump.sh check                # both tools: pin vs local, latest, remote hosts
+bin/t3-bump.sh check                # all three: pin vs local, latest, remote hosts (Rex: CLI + local server)
 bin/t3-bump.sh to <version>         # T3, on a branch: rewrite pin, smoke, restore on red
 bin/t3-bump.sh herdr-to <version>   # herdr, on a branch, after installing it locally:
                                     # re-pin from the installed binary, self-test, restore on red
+bin/t3-bump.sh rex-to <version>     # Rex, on a branch, once the app's CLI AND the restarted local
+                                    # server run it: re-pin, self-test, restore on red
 ```
 
-`check` exits 0 when both pins match, 1 on drift in either tool (the last
+Rex Beta.app updates its CLI by itself while the local server keeps the build
+it started with, so after an app update `check` reports the server as OLDER
+than the CLI until the server is restarted (Rex > Settings > Server).
+
+`check` exits 0 when every pin matches, 1 on drift in any tool (the last
 line names which), 3 when a local version cannot be read. After a green `to`, follow the steps it prints:
 re-mint the token (`bin/t3-serve.sh token --store` — tokens are only
 accepted by the t3 version that minted them), restart remote servers
 (`computers.md`), commit on the branch. Between bumps,
 `drivers/t3code.sh spawn` warns loudly on drift but never refuses;
-`drivers/herdr.sh spawn` does the same for herdr (`HERDR VERSION DRIFT`).
+`drivers/herdr.sh spawn` does the same for herdr (`HERDR VERSION DRIFT`), and
+`drivers/rex.sh spawn` for Rex (`REX CLI VERSION DRIFT`, `REX SERVER OLDER THAN
+CLI`, `REX SERVER HAS NO program_status`, `REX API DRIFT`).
 
 ## One-time machine setup
 

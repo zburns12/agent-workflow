@@ -9,12 +9,20 @@
 # backend-specific call; each control plane is one file in drivers/.
 #
 # Backend selection, in order:
-#   1. explicit FLEET_BACKEND=t3code|cmux|herdr|mock
+#   1. explicit FLEET_BACKEND=t3code|cmux|herdr|rex|mock
 #   2. legacy FLEET_CONTROL_PLANE=t3|cmux (t3 -> t3code, cmux -> cmux)
-#   3. the app the orchestrator is running in — cmux env (CMUX_WORKSPACE_ID /
-#      CMUX_SURFACE_ID) -> cmux; T3 Code env (__CFBundleIdentifier
-#      com.t3tools.t3code) -> t3code
+#   3. the app the orchestrator is running in — Rex terminal env (REX_SESSION)
+#      -> rex; cmux env (CMUX_WORKSPACE_ID / CMUX_SURFACE_ID) -> cmux; T3 Code
+#      env (__CFBundleIdentifier com.t3tools.t3code) -> t3code
 #   4. default t3code
+# Rex is checked FIRST of the environment signals. Rex sets REX_SESSION in
+# each terminal it opens, and its terminals take their environment from the
+# Rex server, not from the client app. That server can carry stale CMUX_* /
+# T3 variables (a `rex` CLI call autostarts the local server from whatever
+# shell ran it, e.g. a cmux pane), so inside Rex those are the stale ones;
+# the reverse — a cmux or T3 terminal carrying REX_SESSION — needs cmux or T3
+# launched from a Rex terminal's own process tree, which a GUI app opened from
+# the Dock never is. LYS-725.
 # herdr is never auto-detected: it is selected by FLEET_BACKEND=herdr only.
 # Unknown backend or missing driver file -> exit 2.
 #   t3code — T3 thread with T3-owned worktree isolation and a hard model pin
@@ -25,6 +33,12 @@
 #            with its pinned model in a pane of the dedicated herdr session
 #            ${FLEET_HERDR_SESSION:-fleet} (drivers/herdr.sh; pin in
 #            drivers/herdr.env). Attach with `herdr session attach fleet`.
+#   rex    — the full launch: worktree cut, then the tier's agent CLI started
+#            with its pinned model in its own Rex session on this machine's
+#            local Rex server, labelled {client}/{slug}; claude workers report
+#            working / blocked / done through OSC 7501 status hooks
+#            (drivers/rex.sh, drivers/rex-status.sh; pin in drivers/rex.env).
+#            Open it from the Rex app's (or iOS app's) session picker.
 #   mock   — no backend; proves the seam (drivers/mock.sh, bin/fleet-selftest.sh).
 # Every real plane gives the same result: isolated worktree on
 # agent/{client}-{slug}, pinned model per tier.
@@ -36,8 +50,9 @@
 # provides them. Later operations on the worker go through bin/fleet-ctl.sh
 # with the handle.
 # --plan prints the resolved plane / backend / repo / tier / model (and, for
-# herdr, the session and permission mode it would use) and exits 0 without
-# touching anything.
+# herdr, the session and permission mode it would use; for rex, the resolved
+# rex CLI, server and permission mode) and exits 0 without touching anything
+# (for rex it contacts no server).
 #
 # Usage:
 #   launch-worker.sh \
@@ -71,9 +86,11 @@ elif [[ -n "${FLEET_CONTROL_PLANE:-}" ]]; then
     case "$FLEET_CONTROL_PLANE" in
         t3)   FLEET_BACKEND=t3code ;;
         cmux) FLEET_BACKEND=cmux ;;
-        *)    echo "error: FLEET_CONTROL_PLANE must be 'cmux' or 't3' (got '$FLEET_CONTROL_PLANE'); prefer FLEET_BACKEND=t3code|cmux|herdr|mock" >&2; exit 2 ;;
+        *)    echo "error: FLEET_CONTROL_PLANE must be 'cmux' or 't3' (got '$FLEET_CONTROL_PLANE'); prefer FLEET_BACKEND=t3code|cmux|herdr|rex|mock" >&2; exit 2 ;;
     esac
     BACKEND_SOURCE="explicit FLEET_CONTROL_PLANE (legacy)"
+elif [[ -n "${REX_SESSION:-}" ]]; then
+    FLEET_BACKEND=rex; BACKEND_SOURCE="detected Rex environment"
 elif [[ -n "${CMUX_WORKSPACE_ID:-}${CMUX_SURFACE_ID:-}" ]]; then
     FLEET_BACKEND=cmux; BACKEND_SOURCE="detected cmux environment"
 elif [[ "${__CFBundleIdentifier:-}" == "com.t3tools.t3code" ]]; then
@@ -135,6 +152,18 @@ if [[ "$PLAN_ONLY" == 1 ]]; then
     if [[ "$FLEET_BACKEND" == "herdr" ]]; then
         echo "herdr-session: ${FLEET_HERDR_SESSION:-fleet}"
         echo "herdr-permission-mode: ${FLEET_HERDR_PERMISSION_MODE:-auto}"
+    fi
+    if [[ "$FLEET_BACKEND" == "rex" ]]; then
+        # Resolution only — no server is contacted.
+        echo "rex-bin: $(rex_resolve_bin || echo "NOT FOUND${FLEET_REX_BIN:+ (FLEET_REX_BIN=$FLEET_REX_BIN)}")"
+        if [[ -z "${FLEET_REX_SERVER:-}" ]]; then
+            echo "rex-server: local (the Rex app's server)"
+        elif REX_ADDR="$(rex_server_address 2>/dev/null)"; then
+            echo "rex-server: $REX_ADDR"
+        else
+            echo "rex-server: REFUSED '$FLEET_REX_SERVER' — remote Rex hosts are not supported yet (LYS-725 phase 2); spawn would exit 2"
+        fi
+        echo "rex-permission-mode: ${FLEET_REX_PERMISSION_MODE:-auto}"
     fi
     exit 0
 fi
