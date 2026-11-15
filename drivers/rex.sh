@@ -2,8 +2,9 @@
 #
 # drivers/rex.sh — fleet driver for Rex, "the multiplexer for all work"
 # (superlogical.com/rex), LYS-725 phase 1: workers on THIS machine's LOCAL Rex
-# server. Contract: drivers/_contract.sh. Pin: drivers/rex.env (rex
-# 0.1.0-preview.18, API revision 13). Implements all five operations with the
+# server. Contract: drivers/_contract.sh. Compatibility record: drivers/rex.env
+# (API fingerprint + program_status; the version is information only,
+# LYS-727). Implements all five operations with the
 # rex CLI; every call passes --autostart=false (this driver never starts,
 # stops or restarts a Rex server — the Rex app owns it) and names its target
 # by full id (-s session:<uuid> -b block:<uuid>), never by label or by the
@@ -191,7 +192,7 @@ if ! REX_BIN="$(rex_resolve_bin)"; then
     if [[ -n "${FLEET_REX_BIN:-}" ]]; then
         echo "error: FLEET_REX_BIN='$FLEET_REX_BIN' is not an executable rex CLI" >&2
     else
-        echo "error: rex CLI not found: not on PATH and not at '${FLEET_REX_APP_BIN:-$REX_APP_BIN_DEFAULT}'. Install Rex Beta.app (pinned rex ${REX_VERSION}; see computers.md), or set FLEET_REX_BIN." >&2
+        echo "error: rex CLI not found: not on PATH and not at '${FLEET_REX_APP_BIN:-$REX_APP_BIN_DEFAULT}'. Install Rex Beta.app (last verified with rex ${REX_VERIFIED_VERSION}; see computers.md), or set FLEET_REX_BIN." >&2
     fi
     exit 1
 fi
@@ -731,28 +732,21 @@ fi
 SV="$(jfields rex_version api_revision <<<"$RX_OUT" 2>/dev/null)" || SV=""
 SERVER_VERSION="$(sed -n 1p <<<"$SV")"; SERVER_API="$(sed -n 2p <<<"$SV")"
 CV="$("$REX_BIN" version --json 2>/dev/null | jfields rex_version api_revision 2>/dev/null)" || CV=""
-CLI_VERSION="$(sed -n 1p <<<"$CV")"; CLI_API="$(sed -n 2p <<<"$CV")"
+CLI_VERSION="$(sed -n 1p <<<"$CV")"
 rx api list --json
 API_FP="" HAS_STATUS=false
 if [[ $RX_RC -eq 0 ]]; then
     API_FP="$(rex_api_fingerprint <<<"$RX_OUT" 2>/dev/null)" || API_FP=""
     grep -q '"com.superlogical.terminal.program_status"' <<<"$RX_OUT" && HAS_STATUS=true
 fi
-# Drift: warn loudly, never refuse (bin/t3-bump.sh check is the hard signal).
-if [[ "$CLI_VERSION" != "$REX_VERSION" || "$CLI_API" != "$REX_CLI_API_REVISION" ]]; then
-    {
-        echo "WARNING: REX CLI VERSION DRIFT — $REX_BIN is rex ${CLI_VERSION:-unknown} (API revision ${CLI_API:-unknown});"
-        echo "  drivers/rex.env pins rex ${REX_VERSION} (API revision ${REX_CLI_API_REVISION}). The CLI surface is not stable across"
-        echo "  preview builds; this launch may misbehave. Run bin/t3-bump.sh check, then bin/t3-bump.sh rex-to <version>. Continuing."
-    } >&2
-fi
+# Compatibility (LYS-727): the API fingerprint and program_status are the
+# alarm — warn loudly, never refuse (bin/t3-bump.sh check is the hard
+# signal). The CLI / server VERSION is information only: Rex Beta updates
+# itself about daily, so a version that differs from drivers/rex.env says
+# nothing on its own and prints nothing here. A server older than its CLI
+# gets one quiet note (a restart picks up the update).
 if [[ -n "$SERVER_VERSION" && -n "$CLI_VERSION" ]] && [[ "$(rex_vcmp "$SERVER_VERSION" "$CLI_VERSION")" == "-1" ]]; then
-    {
-        echo "WARNING: REX SERVER OLDER THAN CLI — $SERVER_DESC runs rex ${SERVER_VERSION} (API revision ${SERVER_API:-?}), the CLI is rex ${CLI_VERSION}."
-        echo "  The app updated the CLI but the server keeps its old build until restarted (Rex > Settings > Server, or quit and"
-        echo "  reopen Rex — that ends running sessions; do it between dispatches). Recommended, not required: status reporting"
-        echo "  still works as long as the server has program_status (checked separately). Continuing."
-    } >&2
+    echo "note: $SERVER_DESC runs rex ${SERVER_VERSION}, older than the CLI rex ${CLI_VERSION} — restart Rex from the app (Settings > Server, or quit and reopen; ends running sessions) between dispatches to pick up the update." >&2
 fi
 if [[ "$HAS_STATUS" != true ]]; then
     {
@@ -762,7 +756,11 @@ if [[ "$HAS_STATUS" != true ]]; then
     } >&2
 fi
 if [[ -n "$API_FP" && "$API_FP" != "$REX_API_SHA256" ]]; then
-    echo "WARNING: REX API DRIFT — the schemas of the methods this driver uses on $SERVER_DESC (sha256 ${API_FP:0:12}…) differ from the pin (${REX_API_SHA256:0:12}…, drivers/rex.env). Run bin/t3-bump.sh check. Continuing." >&2
+    {
+        echo "WARNING: REX API DRIFT — the schemas of the server methods this driver calls on $SERVER_DESC (sha256 ${API_FP:0:12}…) differ from"
+        echo "  drivers/rex.env (${REX_API_SHA256:0:12}…, last verified with rex ${REX_VERIFIED_VERSION}). A method was removed or its inputs changed;"
+        echo "  this launch may misbehave. Run bin/t3-bump.sh check, review drivers/rex.sh against the new schemas, then bin/t3-bump.sh rex-refresh. Continuing."
+    } >&2
 fi
 
 # One session per task: a live session already carrying this label is almost

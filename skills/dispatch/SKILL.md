@@ -64,6 +64,17 @@ scripts so they cannot drift.
    origin's default branch, running the tier's pinned model. Record
    whichever path ran on the Linear issue, plus the `handle:` line the
    script prints — every later operation on the worker takes that handle.
+
+   **`WARNING: FLEET KIT IS STALE`** (stderr, before anything else; also on
+   `--plan`) means the kit checkout you are launching from is behind its
+   origin's default branch, so a merged change is not active here: pull the
+   kit (`git -C ~/code/agent-workflow pull --ff-only`) and launch again
+   before dispatching more. Why: in LYS-726 the Rex driver was merged on
+   GitHub but not pulled, and a dispatch from a Rex terminal silently fell
+   through to t3code. The check never blocks the launch; `note: the fleet
+   kit … is on branch X` means you are running a kit branch (fine for
+   testing). It is read-only (`git ls-remote`, cut off after
+   `FLEET_KIT_CHECK_SECS`, default 5; `0` disables it) and silent offline.
    Never invoke a driver directly; it refuses (exit 4) by design.
 
    **t3 path** — the script creates the T3 thread (titled
@@ -118,11 +129,14 @@ scripts so they cannot drift.
    screen tail and what exists, with the `fleet-ctl.sh kill` line; record
    it and STOP, as for t3. A `FLEET_REX_SERVER` naming another host
    (`forge`, `NUC`) is refused: remote Rex workers are phase 2 of LYS-725.
-   Warnings to act on: `REX CLI VERSION DRIFT` / `REX API DRIFT` →
-   `bin/t3-bump.sh check`; `REX SERVER OLDER THAN CLI` → restarting the
-   Rex server (Rex > Settings > Server) between dispatches is recommended,
-   but status still works; `REX SERVER HAS NO program_status` → restart it,
-   because until then state reads only working/dead.
+   Warnings to act on: `REX API DRIFT` (a method the driver calls was
+   removed or its inputs changed) → `bin/t3-bump.sh check` and tell Zach;
+   `REX SERVER HAS NO program_status` → restart the Rex server, because
+   until then state reads only working/dead. A new Rex version alone prints
+   nothing (the beta updates daily; the version is not pinned, LYS-727). A
+   `note: … older than the CLI` line means restart Rex from the app
+   (Settings > Server) between dispatches when it suits — status still
+   works. The fingerprint does not catch a method that behaves differently.
 
    **cmux path** — the script cuts the worktree via `dispatch.sh` and
    prints the worktree path and the model pin; the launch itself is yours:

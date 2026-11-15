@@ -2,8 +2,9 @@
 #
 # t3-bump.sh — keep the T3 pin (t3/t3.env T3_VERSION) in step with the T3 Code
 # servers the fleet dispatches to, the herdr pin (drivers/herdr.env) in
-# step with the herdr installed on each host, and the Rex pin (drivers/rex.env)
-# in step with the local Rex CLI and server. The T3 desktop app auto-updates
+# step with the herdr installed on each host, and the Rex compatibility record
+# (drivers/rex.env: API fingerprint + program_status; no version pin, LYS-727)
+# in step with the local Rex server. The T3 desktop app auto-updates
 # and herdr has no pin of its own, so both drift; drivers/t3code.sh and
 # drivers/herdr.sh only WARN on drift at spawn — this is the hard signal.
 # Cadence: run `check` weekly (README, computers.md); it is not scheduled
@@ -21,14 +22,16 @@
 #       drift = local binary != pin in any of the three, or a remote host that
 #       answered with another version. A newer latest.json is a note, not
 #       drift.
-#       rex (LYS-725; skipped without a word when no rex CLI resolves — see
-#       rex_resolve_bin in drivers/_contract.sh): prints the pin, the CLI's
-#       version / API revision, and the local Rex server's version / API
-#       revision / program_status / API fingerprint (server: FLEET_REX_SERVER,
-#       a unix:// address, else the local server; never a remote host). rex
-#       drift = CLI != pin, server build != CLI build (the app updated the CLI
-#       but the server still runs the old build until restarted), server
-#       without program_status, or server API fingerprint != pin.
+#       rex (LYS-725, LYS-727; skipped without a word when no rex CLI
+#       resolves — see rex_resolve_bin in drivers/_contract.sh): prints the
+#       record, the CLI's version / API revision, and the local Rex server's
+#       version / API revision / program_status / API fingerprint (server:
+#       FLEET_REX_SERVER, a unix:// address, else the local server; never a
+#       remote host). rex drift = server without program_status, or server
+#       API fingerprint != drivers/rex.env. Versions are information only (Rex
+#       Beta updates itself daily): a CLI or server version other than the one
+#       recorded, or a server older than its CLI, is a `note:` line and never
+#       changes the exit code.
 #       The LAST line names the tool(s) that drifted. Exit 0 when all match;
 #       1 on drift in any; 3 when nothing drifted but a local version
 #       cannot be read (T3 server down, herdr not installed, Rex server not
@@ -45,19 +48,22 @@
 #       runs bin/fleet-selftest.sh, restores the old pin on red (or
 #       interrupt), and prints the manual steps. Never installs, updates,
 #       commits or restarts anything.
-#   t3-bump.sh rex-to <version>
-#       Rex's counterpart. The CLI AND the local Rex server must both already
-#       run <version> (let the app update, restart the server); rewrites
-#       REX_VERSION, REX_CLI_API_REVISION and REX_API_SHA256 in drivers/rex.env
-#       from them, runs bin/fleet-selftest.sh, restores the old pin on red (or
-#       interrupt). Never installs, updates, commits or restarts anything.
+#   t3-bump.sh rex-refresh
+#       Re-takes the Rex compatibility record after a real API change (REX API
+#       DRIFT, once drivers/rex.sh is ported): reads the API fingerprint,
+#       version and API revision from the reachable local Rex server, rewrites
+#       REX_API_SHA256, REX_VERIFIED_VERSION and REX_VERIFIED_API_REVISION in
+#       drivers/rex.env, runs bin/fleet-selftest.sh, restores the old file on
+#       red (or interrupt). No version argument: whatever build is running is
+#       recorded. Refuses (file unchanged) when the server or its API list
+#       cannot be read. Never installs, updates, commits or restarts anything.
 #
 # Env (tests / unusual setups):
 #   T3_BUMP_LOCAL_URL  local server base URL (default http://127.0.0.1:$T3_PORT)
 #   T3_BUMP_HOSTS_FILE host list (default computers.md at the repo root)
 #   T3_BUMP_SMOKE      smoke command for `to` (default bin/t3-smoke.sh)
 #   T3_BUMP_HERDR_LATEST_URL  herdr release manifest (default https://herdr.dev/latest.json)
-#   T3_BUMP_SELFTEST   test command for `herdr-to` (default bin/fleet-selftest.sh)
+#   T3_BUMP_SELFTEST   test command for `herdr-to` / `rex-refresh` (default bin/fleet-selftest.sh)
 #
 # Local version: GET <url>/.well-known/t3/environment (unauthenticated
 # descriptor, serverVersion), else $T3CODE_HOME/userdata/server-runtime.json.
@@ -96,12 +102,12 @@ REX_ENV_FILE="$KIT_ROOT/drivers/rex.env"
 source "$REX_ENV_FILE"
 # Never let an inherited Rex context pick the server the pin is checked
 # against (exactly as drivers/rex.sh does): REX_SERVER would make every
-# no-`-S` rex call — the local-server check and rex-to — read whatever server
+# no-`-S` rex call — the local-server check and rex-refresh — read whatever server
 # it names (possibly a remote host) and report it as local. FOLLOWUP-1 B4.
 unset REX_SERVER REX_SESSION REX_BLOCK REX_CLIENT
 SELFTEST="${T3_BUMP_SELFTEST:-$KIT_ROOT/bin/fleet-selftest.sh}"
 
-usage() { echo "usage: t3-bump.sh check | t3-bump.sh to <version> | t3-bump.sh herdr-to <version> | t3-bump.sh rex-to <version>" >&2; exit 2; }
+usage() { echo "usage: t3-bump.sh check | t3-bump.sh to <version> | t3-bump.sh herdr-to <version> | t3-bump.sh rex-refresh" >&2; exit 2; }
 
 # version_from_json — read serverVersion from a JSON document on stdin.
 version_from_json() {
@@ -306,12 +312,16 @@ except Exception: print("")' <<<"$s")"
 }
 
 # rex_check — returns 0 ok, 1 drift, 3 unknown, 4 skipped (no rex CLI: prints nothing).
+# Drift is only what breaks the driver: no program_status, or an API
+# fingerprint other than drivers/rex.env's. Versions are `note:` lines
+# (LYS-727): Rex Beta updates itself daily, so "the version moved" carries no
+# signal by itself and must not share a channel with a real break.
 rex_check() {
     local rc=0 where
     rex_read
     [[ -n "$REX_B" ]] || return 4
     where="${REX_ADDR:-local Rex server}"
-    echo "rex pin:       rex ${REX_VERSION} (CLI API revision ${REX_CLI_API_REVISION}), program_status known from API revision ${REX_MIN_STATUS_API_REVISION}, API sha ${REX_API_SHA256:0:12}…  (drivers/rex.env)"
+    echo "rex record:    API sha ${REX_API_SHA256:0:12}…, last verified with rex ${REX_VERIFIED_VERSION} (API revision ${REX_VERIFIED_API_REVISION}), program_status known from API revision ${REX_MIN_STATUS_API_REVISION}  (drivers/rex.env)"
     echo "rex CLI:       rex ${REX_CV:-unknown} (API revision ${REX_CA:-unknown})  ($REX_B)"
     if [[ $REX_ADDR_OK -ne 1 ]]; then
         echo "UNKNOWN: FLEET_REX_SERVER='${FLEET_REX_SERVER:-}' is not a local unix:// server — remote Rex hosts are not supported yet (LYS-725 phase 2)"
@@ -323,31 +333,22 @@ rex_check() {
     else
         echo "rex server:    rex ${REX_SV} (API revision ${REX_SA:-unknown}), program_status ${REX_HS:-unknown}, API sha ${REX_FP:0:12}…  ($where)"
     fi
-    if [[ "$REX_CV" != "$REX_VERSION" || "$REX_CA" != "$REX_CLI_API_REVISION" ]]; then
-        local c
-        c="$(rex_vcmp "${REX_CV:-0}" "$REX_VERSION" 2>/dev/null || echo 0)"
-        if [[ "$c" == "1" ]]; then
-            echo "DRIFT: rex CLI ${REX_CV} is AHEAD of pin rex ${REX_VERSION} — restart the Rex server onto it, then run bin/t3-bump.sh rex-to ${REX_CV} on a branch"
-        else
-            echo "DRIFT: rex CLI ${REX_CV:-unknown} (API ${REX_CA:-?}) differs from pin rex ${REX_VERSION} (API ${REX_CLI_API_REVISION})"
-        fi
-        rc=1
+    # Information only — never drift, never the exit code.
+    if [[ "$REX_CV" != "$REX_VERIFIED_VERSION" || "$REX_CA" != "$REX_VERIFIED_API_REVISION" ]]; then
+        echo "note: the rex CLI is rex ${REX_CV:-unknown} (API revision ${REX_CA:-unknown}); drivers/rex.env was last verified with rex ${REX_VERIFIED_VERSION} (API revision ${REX_VERIFIED_API_REVISION}) — information only, the API fingerprint is the check"
     fi
     if [[ -n "$REX_SV" ]]; then
-        if [[ -n "$REX_CV" && "$REX_SV" != "$REX_CV" ]]; then
-            if [[ "$(rex_vcmp "$REX_SV" "$REX_CV")" == "-1" ]]; then
-                echo "DRIFT: the Rex server runs rex ${REX_SV}, OLDER than the CLI rex ${REX_CV} — the app updated the CLI but the server keeps its build until restarted (Rex > Settings > Server, or quit and reopen Rex; ends running sessions)"
-            else
-                echo "DRIFT: the Rex server runs rex ${REX_SV}, the CLI is rex ${REX_CV}"
-            fi
-            rc=1
+        if [[ -n "$REX_CV" ]] && [[ "$(rex_vcmp "$REX_SV" "$REX_CV" 2>/dev/null)" == "-1" ]]; then
+            echo "note: the Rex server runs rex ${REX_SV}, older than the CLI rex ${REX_CV} — restart Rex from the app (Settings > Server, or quit and reopen; ends running sessions) between dispatches to pick up the update"
+        elif [[ "$REX_SV" != "$REX_VERIFIED_VERSION" ]]; then
+            echo "note: the Rex server runs rex ${REX_SV}; drivers/rex.env was last verified with rex ${REX_VERIFIED_VERSION} — information only"
         fi
         if [[ "$REX_HS" == no ]]; then
             echo "DRIFT: the Rex server (API revision ${REX_SA:-?}) has no program_status method (lowest revision known to have it: ${REX_MIN_STATUS_API_REVISION}) — fleet state reads only working/dead; restart it onto the current build"
             rc=1
         fi
         if [[ -n "$REX_FP" && "$REX_FP" != "$REX_API_SHA256" ]]; then
-            echo "DRIFT: the Rex server's API fingerprint ${REX_FP:0:12}… differs from the pin ${REX_API_SHA256:0:12}… — review drivers/rex.sh against it, then bin/t3-bump.sh rex-to <version>"
+            echo "DRIFT: the Rex server's API fingerprint ${REX_FP:0:12}… differs from drivers/rex.env ${REX_API_SHA256:0:12}… — a method the driver calls was removed or its inputs changed; review drivers/rex.sh against it, then bin/t3-bump.sh rex-refresh on a branch"
             rc=1
         fi
         # The server answered server.version but its API list could not be
@@ -358,7 +359,7 @@ rex_check() {
             [[ $rc -eq 0 ]] && rc=3
         fi
     fi
-    [[ $rc -eq 0 ]] && echo "OK: pin rex ${REX_VERSION} matches the CLI and the server (version, API revision, program_status, API fingerprint)"
+    [[ $rc -eq 0 ]] && echo "OK: the Rex server has program_status and its API fingerprint matches drivers/rex.env (${REX_API_SHA256:0:12}…); versions are information only"
     return "$rc"
 }
 
@@ -452,60 +453,63 @@ EOF
 }
 
 
-set_rex_pin() {   # set_rex_pin VERSION API SHA — rewrite drivers/rex.env.
+set_rex_record() {   # set_rex_record VERSION API SHA — rewrite drivers/rex.env.
     local tmp
     tmp="$(mktemp "${REX_ENV_FILE}.XXXXXX")"
-    sed -e "s/^REX_VERSION=.*/REX_VERSION=$1/" \
-        -e "s/^REX_CLI_API_REVISION=.*/REX_CLI_API_REVISION=$2/" \
+    sed -e "s/^REX_VERIFIED_VERSION=.*/REX_VERIFIED_VERSION=$1/" \
+        -e "s/^REX_VERIFIED_API_REVISION=.*/REX_VERIFIED_API_REVISION=$2/" \
         -e "s/^REX_API_SHA256=.*/REX_API_SHA256=$3/" "$REX_ENV_FILE" > "$tmp"
-    if ! grep -qx "REX_VERSION=$1" "$tmp" || ! grep -qx "REX_CLI_API_REVISION=$2" "$tmp" \
+    if ! grep -qx "REX_VERIFIED_VERSION=$1" "$tmp" || ! grep -qx "REX_VERIFIED_API_REVISION=$2" "$tmp" \
         || ! grep -qx "REX_API_SHA256=$3" "$tmp"; then
-        rm -f "$tmp"; echo "error: could not rewrite the pin in $REX_ENV_FILE" >&2; exit 1
+        rm -f "$tmp"; echo "error: could not rewrite the record in $REX_ENV_FILE" >&2; exit 1
     fi
     mv "$tmp" "$REX_ENV_FILE"
 }
 
-cmd_rex_to() {
-    local new="$1" restored=0
-    local old_v="$REX_VERSION" old_a="$REX_CLI_API_REVISION" old_s="$REX_API_SHA256"
-    [[ "$new" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "error: not a rex version: '$new'" >&2; exit 2; }
+# cmd_rex_refresh — re-take the fingerprint (and the "last verified with"
+# build) from the running local server after a real API change. No version
+# argument (LYS-727): the beta updates itself, so whatever build the server
+# runs is what gets recorded.
+cmd_rex_refresh() {
+    local restored=0
+    local old_v="$REX_VERIFIED_VERSION" old_a="$REX_VERIFIED_API_REVISION" old_s="$REX_API_SHA256"
     rex_read
-    [[ -n "$REX_B" ]] || { echo "error: no rex CLI found (rex_resolve_bin) — pin unchanged (rex ${old_v})" >&2; exit 1; }
-    if [[ "$REX_CV" != "$new" ]]; then
-        echo "error: the rex CLI is '${REX_CV:-unknown}', not ${new} — let Rex update first; the pin is taken from the installed CLI and the running server. Pin unchanged (rex ${old_v})." >&2
-        exit 1
-    fi
-    if [[ "$REX_SV" != "$new" ]]; then
-        echo "error: the Rex server (${REX_ADDR:-local}) runs '${REX_SV:-not reachable}', not ${new} — restart it onto ${new} first (the API fingerprint is taken from it). Pin unchanged (rex ${old_v})." >&2
-        exit 1
-    fi
-    [[ "$REX_CA" =~ ^[0-9]+$ && "$REX_FP" =~ ^[0-9a-f]{64}$ ]] \
-        || { echo "error: could not read the CLI API revision ('$REX_CA') / server API fingerprint ('$REX_FP') — pin unchanged" >&2; exit 1; }
+    [[ -n "$REX_B" ]] || { echo "error: no rex CLI found (rex_resolve_bin) — drivers/rex.env unchanged" >&2; exit 1; }
+    [[ $REX_ADDR_OK -eq 1 ]] \
+        || { echo "error: FLEET_REX_SERVER='${FLEET_REX_SERVER:-}' is not a local unix:// server — drivers/rex.env unchanged" >&2; exit 1; }
+    [[ -n "$REX_SV" ]] \
+        || { echo "error: the Rex server (${REX_ADDR:-local}) is not reachable — open Rex; the fingerprint is taken from it. drivers/rex.env unchanged." >&2; exit 1; }
+    [[ "$REX_SV" =~ ^[0-9A-Za-z][0-9A-Za-z.+-]*$ && "$REX_SA" =~ ^[0-9]+$ && "$REX_FP" =~ ^[0-9a-f]{64}$ ]] \
+        || { echo "error: could not read the server version ('$REX_SV') / API revision ('$REX_SA') / API list fingerprint ('$REX_FP') — drivers/rex.env unchanged" >&2; exit 1; }
     [[ "$REX_HS" != no ]] || echo "warn: the server has no program_status method — fleet state will read only working/dead" >&2
+    if [[ -n "$REX_CV" ]] && [[ "$(rex_vcmp "$REX_SV" "$REX_CV" 2>/dev/null)" == "-1" ]]; then
+        echo "note: the server runs rex ${REX_SV}, older than the CLI rex ${REX_CV}; the record is taken from the server (restart Rex and refresh again to record the newer build)" >&2
+    fi
     restore_rex() {
         [[ $restored == 1 ]] && return 0
         restored=1
-        set_rex_pin "$old_v" "$old_a" "$old_s"
-        echo "restored: drivers/rex.env pins rex ${old_v} (API revision ${old_a})" >&2
+        set_rex_record "$old_v" "$old_a" "$old_s"
+        echo "restored: drivers/rex.env (sha ${old_s:0:12}…, last verified with rex ${old_v}, API revision ${old_a})" >&2
     }
     trap 'restore_rex; exit 130' INT TERM
-    echo "pin: rex ${old_v} (API ${old_a}) -> rex ${new} (API ${REX_CA}, sha ${REX_FP:0:12}…) (drivers/rex.env)" >&2
-    set_rex_pin "$new" "$REX_CA" "$REX_FP"
+    echo "record: sha ${old_s:0:12}… (rex ${old_v}, API ${old_a}) -> sha ${REX_FP:0:12}… (rex ${REX_SV}, API ${REX_SA}) (drivers/rex.env)" >&2
+    set_rex_record "$REX_SV" "$REX_SA" "$REX_FP"
     echo "self-test: $SELFTEST" >&2
     if ! "$SELFTEST" >&2; then
-        echo "RED: the self-test failed with rex ${new} pinned. Compare \`rex api describe\` of the methods in REX_API_METHODS (drivers/_contract.sh) between the builds, port drivers/rex.sh, then retry." >&2
+        echo "RED: the self-test failed with the new record. Compare \`rex api describe\` of the methods in REX_API_METHODS (drivers/_contract.sh) between the builds, port drivers/rex.sh, then retry." >&2
         restore_rex
         trap - INT TERM
         exit 1
     fi
     trap - INT TERM
     cat <<EOF
-GREEN: drivers/rex.env now pins rex ${new} (API revision ${REX_CA}) — uncommitted.
-The self-test exercises drivers/rex.sh against a STUB rex only. Before relying on it:
+GREEN: drivers/rex.env now records API sha ${REX_FP:0:12}…, last verified with rex ${REX_SV} (API revision ${REX_SA}) — uncommitted.
+The self-test exercises drivers/rex.sh against a STUB rex only, and the fingerprint only catches a
+removed method or changed inputs, not changed behaviour. Before relying on it:
   1. Re-verify the state mapping table in drivers/rex.sh (program_status / process output, OSC 7501 states).
   2. One live spawn -> state -> prompt -> kill against a PRIVATE server
      (rex server run --listen unix://<tmp>/rex.sock ...; FLEET_REX_SERVER=unix://<tmp>/rex.sock).
-  3. Commit on a feature branch (e.g. fix(fleet): pin rex ${new}) and open a PR — never on main.
+  3. Commit on a feature branch (e.g. fix(fleet): refresh the rex API record) and open a PR — never on main.
 EOF
 }
 
@@ -559,6 +563,6 @@ case "${1:-}" in
     check)    [[ $# -eq 1 ]] || usage; cmd_check ;;
     to)       [[ $# -eq 2 ]] || usage; cmd_to "$2" ;;
     herdr-to) [[ $# -eq 2 ]] || usage; cmd_herdr_to "$2" ;;
-    rex-to)   [[ $# -eq 2 ]] || usage; cmd_rex_to "$2" ;;
+    rex-refresh) [[ $# -eq 1 ]] || usage; cmd_rex_refresh ;;
     *)        usage ;;
 esac

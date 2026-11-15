@@ -12,7 +12,8 @@
 # controlled per case.
 #
 # Covers: no backend-specific call in launch-worker.sh (grep); backend
-# selection order; --plan is side-effect free; spawn -> prompt -> state
+# selection order; --plan is side-effect free; the stale-kit warning
+# (LYS-728) against a git sandbox kit and a local bare origin; spawn -> prompt -> state
 # (working / blocked / done / dead, plus unrecognised -> working) -> output ->
 # kill through launch-worker.sh + fleet-ctl.sh; direct-driver refusal;
 # fleet-ctl cannot spawn; unsupported exit code; the t3code state-mapping
@@ -27,7 +28,7 @@
 # refusal, CLI resolution, version compare, API fingerprint), drivers/rex.sh's
 # five operations against a fake `rex` (FLEET_REX_BIN; temp HOME), the
 # drivers/rex-status.sh hook's exact bytes on a real pty and its inertness,
-# and bin/t3-bump.sh's rex section and rex-to (LYS-725). The real rex CLI is
+# and bin/t3-bump.sh's rex section and rex-refresh (LYS-725, LYS-727). The real rex CLI is
 # never invoked: FLEET_REX_BIN points at a missing file for every other
 # section, so nothing can fall back to the app bundle or reach a Rex server.
 #
@@ -276,6 +277,183 @@ GIT_DIR="$DECOY/.git" GIT_WORK_TREE="$DECOY" FLEET_BACKEND=mock \
 [[ "$(decoy_fingerprint "$DECOY")" == "$DECOY_BEFORE" ]] || fail "mock spawn changed the decoy repo"
 git -C "$REPO" show-ref --verify --quiet refs/heads/agent/selftest-gitenv || fail "mock spawn did not branch in the target repo"
 ok "mock spawn with inherited GIT_DIR/GIT_WORK_TREE branched the target repo, not the decoy"
+
+echo "== 6c. stale-kit warning (LYS-728; sandbox kit with its own git + local bare origin)" >&2
+# The kit copies above have no .git, so they never warn; this section gives a
+# copy of the mock sandbox kit its own history and a bare origin in $WORK.
+kg() { git -C "$1" -c user.email=selftest@local -c user.name=selftest "${@:2}"; }
+SBK="$WORK/kit-git"
+cp -R "$SB" "$SBK"
+git -C "$SBK" init -q -b main && kg "$SBK" add -A && kg "$SBK" commit -qm "kit v1"
+git clone -q --bare "$SBK" "$WORK/kit-origin.git"
+git -C "$SBK" remote add origin "$WORK/kit-origin.git"
+git -C "$SBK" fetch -q origin && git -C "$SBK" remote set-head origin --auto >/dev/null
+git -C "$SBK" branch -q --set-upstream-to=origin/main main
+git clone -q "$WORK/kit-origin.git" "$WORK/kit-upstream"
+kg "$WORK/kit-upstream" commit -q --allow-empty -m "merged change 1"
+kg "$WORK/kit-upstream" commit -q --allow-empty -m "merged change 2"
+git -C "$WORK/kit-upstream" push -q origin main
+git -C "$SBK" fetch -q origin          # origin's tip is local; main is 2 behind
+SBK_LW="$SBK/bin/launch-worker.sh"
+kit_refs() {   # every ref file, packed-refs and FETCH_HEAD, byte for byte
+    ( cd "$SBK/.git" && find refs packed-refs FETCH_HEAD -type f 2>/dev/null | LC_ALL=C sort | xargs shasum )
+    git -C "$SBK" for-each-ref --format='%(refname) %(objectname)'
+}
+# kplan ERRFILE [ENV=VAL...] — --plan from the git sandbox kit; stdout on stdout.
+kplan() { local err="$1"; shift; env "$@" FLEET_BACKEND=mock "$SBK_LW" "${LAUNCH_ARGS[@]}" --plan 2>"$err"; }
+KLOCAL="$(git -C "$SBK" rev-parse HEAD)"; KTIP="$(git -C "$SBK" rev-parse origin/main)"
+STALE_RE="^WARNING: FLEET KIT IS STALE — $SBK is 2 commit(s) behind origin/main (local ${KLOCAL:0:12}, origin ${KTIP:0:12}). A merged change is not active here. Fix: git -C $SBK pull --ff-only\$"
+REFS_BEFORE="$(kit_refs)"
+rc=0; KOUT="$(kplan "$WORK/kstale.err")" || rc=$?
+REFS_AFTER="$(kit_refs)"
+KOUT0="$(kplan "$WORK/kstale0.err" FLEET_KIT_CHECK_SECS=0)" || fail "--plan with the check disabled failed"
+[[ $rc -eq 0 && "$KOUT" == "$KOUT0" && "$KOUT" == "$(FLEET_BACKEND=mock "$SB_LW" "${LAUNCH_ARGS[@]}" --plan 2>/dev/null)" ]] \
+    || fail "stale kit --plan: exit $rc / stdout changed: $KOUT"
+[[ "$(grep -c . "$WORK/kstale.err")" == 1 ]] && grep -q "$STALE_RE" "$WORK/kstale.err" \
+    || fail "stale kit --plan: expected exactly the warning with count 2: $(cat "$WORK/kstale.err")"
+[[ ! -s "$WORK/kstale0.err" ]] || fail "FLEET_KIT_CHECK_SECS=0 still printed: $(cat "$WORK/kstale0.err")"
+[[ "$REFS_BEFORE" == "$REFS_AFTER" ]] || fail "--plan changed the kit's refs (a fetch happened):"$'\n'"$REFS_BEFORE"$'\n'"---"$'\n'"$REFS_AFTER"
+ok "behind its origin by 2 -> --plan prints exactly one 'FLEET KIT IS STALE … 2 commit(s) behind origin/main (local, origin) … pull --ff-only' on stderr; stdout and exit code identical to an unchecked run; kit refs byte-identical (no fetch)"
+# A real (mock) launch: the warning is the FIRST thing on stderr, before any
+# driver output; stdout is the launch record, exit 0.
+rc=0; KLOUT="$(FLEET_BACKEND=mock "$SBK_LW" --client selftest --task-slug kitstale --tier T3 --spec "$SPEC" --repo "$REPO" 2>"$WORK/kstale-launch.err")" || rc=$?
+[[ $rc -eq 0 && "$(sed -n 1p <<<"$KLOUT")" == "control-plane: mock (explicit FLEET_BACKEND)" ]] && grep -q '^handle: mock:' <<<"$KLOUT" \
+    && ! grep -q 'STALE\|WARNING' <<<"$KLOUT" || fail "stale kit launch: exit $rc, stdout: $KLOUT"
+sed -n 1p "$WORK/kstale-launch.err" | grep -q "$STALE_RE" && [[ "$(grep -c 'FLEET KIT IS STALE' "$WORK/kstale-launch.err")" == 1 ]] \
+    || fail "stale kit launch: the warning is not the first stderr line: $(cat "$WORK/kstale-launch.err")"
+git -C "$REPO" show-ref --verify --quiet refs/heads/agent/selftest-kitstale || fail "stale kit launch did not launch"
+ok "stale kit + mock launch -> warning first on stderr (before the driver's output), exit 0, stdout unchanged in shape, launch went ahead"
+# Inherited GIT_DIR / GIT_WORK_TREE (a decoy with no origin) cannot redirect the check.
+GIT_DIR="$DECOY/.git" GIT_WORK_TREE="$DECOY" kplan "$WORK/kstale-gitenv.err" >/dev/null || fail "--plan with inherited GIT_DIR failed"
+grep -q "$STALE_RE" "$WORK/kstale-gitenv.err" || fail "inherited GIT_DIR redirected the stale-kit check: $(cat "$WORK/kstale-gitenv.err")"
+[[ "$(decoy_fingerprint "$DECOY")" == "$DECOY_BEFORE" ]] || fail "the stale-kit check touched the decoy repo"
+ok "inherited GIT_DIR / GIT_WORK_TREE -> the check still reads the kit (isolate_git), decoy untouched"
+# FLEET_KIT_CHECK_SECS=0 -> no remote call at all (control: the default makes one).
+kplan /dev/null GIT_TRACE="$WORK/ktrace-on" >/dev/null
+grep -q 'ls-remote' "$WORK/ktrace-on" || fail "control: GIT_TRACE did not see the ls-remote — this check proves nothing"
+kplan /dev/null GIT_TRACE="$WORK/ktrace-off" FLEET_KIT_CHECK_SECS=0 >/dev/null
+if [[ -e "$WORK/ktrace-off" ]] && grep -q 'ls-remote\|git-upload-pack' "$WORK/ktrace-off"; then fail "FLEET_KIT_CHECK_SECS=0 still called the remote: $(grep ls-remote "$WORK/ktrace-off")"; fi
+kplan "$WORK/k08.err" FLEET_KIT_CHECK_SECS=08 >/dev/null && grep -q 'FLEET KIT IS STALE' "$WORK/k08.err" || fail "FLEET_KIT_CHECK_SECS=08 must read as 8"
+ok "FLEET_KIT_CHECK_SECS=0 -> no git ls-remote at all (control: the default makes one); 08 reads as 8"
+# Bad values -> usage error (exit 2) before anything is created.
+for bad in abc -1 1234 5s " 5" 0x5; do
+    rc=0; FLEET_KIT_CHECK_SECS="$bad" FLEET_BACKEND=mock "$SBK_LW" --client selftest --task-slug kitbad --tier T3 --spec "$SPEC" --repo "$REPO" \
+        >"$WORK/kbad.out" 2>"$WORK/kbad.err" || rc=$?
+    [[ $rc -eq 2 && ! -s "$WORK/kbad.out" ]] && grep -q 'FLEET_KIT_CHECK_SECS must be a whole number' "$WORK/kbad.err" \
+        || fail "FLEET_KIT_CHECK_SECS='$bad' -> exit $rc: $(cat "$WORK/kbad.err")"
+done
+! git -C "$REPO" show-ref --verify --quiet refs/heads/agent/selftest-kitbad || fail "a bad FLEET_KIT_CHECK_SECS still created the branch"
+ok "bad FLEET_KIT_CHECK_SECS (abc, -1, 1234, 5s, ' 5', 0x5) -> exit 2 before anything is created"
+# Origin's tip not fetched locally -> 'behind' without a number.
+kg "$WORK/kit-upstream" commit -q --allow-empty -m "merged change 3"
+git -C "$WORK/kit-upstream" push -q origin main
+kplan "$WORK/kunk.err" >/dev/null || fail "--plan with an unfetched tip failed"
+[[ "$(grep -c . "$WORK/kunk.err")" == 1 ]] && grep -q "^WARNING: FLEET KIT IS STALE — $SBK is behind origin/main (commit count unknown: origin's tip is not fetched here) (local ${KLOCAL:0:12}, origin $(git -C "$WORK/kit-upstream" rev-parse --short=12 HEAD))" "$WORK/kunk.err" \
+    || fail "unfetched origin tip: $(cat "$WORK/kunk.err")"
+ok "origin's tip not present locally -> 'is behind origin/main (commit count unknown …)', no number"
+# Up to date and ahead -> no output at all.
+git -C "$SBK" fetch -q origin && git -C "$SBK" merge -q --ff-only origin/main
+kplan "$WORK/kuptodate.err" >/dev/null || fail "--plan up to date failed"
+[[ ! -s "$WORK/kuptodate.err" ]] || fail "up-to-date kit printed: $(cat "$WORK/kuptodate.err")"
+kg "$SBK" commit -q --allow-empty -m "local work"
+kplan "$WORK/kahead.err" >/dev/null || fail "--plan ahead failed"
+[[ ! -s "$WORK/kahead.err" ]] || fail "kit ahead of origin printed: $(cat "$WORK/kahead.err")"
+ok "kit up to date with origin, or ahead of it -> silent"
+# A feature branch: one note; then the same behind check on that branch's HEAD.
+git -C "$SBK" checkout -q -b kit-feature origin/main
+kplan "$WORK/kfeat.err" >/dev/null || fail "--plan on a feature branch failed"
+[[ "$(cat "$WORK/kfeat.err")" == "note: the fleet kit $SBK is on branch kit-feature, not origin's default branch main; checking it against origin/main." ]] \
+    || fail "feature branch at origin's tip -> exactly one note: $(cat "$WORK/kfeat.err")"
+git -C "$SBK" reset -q --hard HEAD~1
+kplan "$WORK/kfeat2.err" >/dev/null || fail "--plan on a behind feature branch failed"
+[[ "$(grep -c . "$WORK/kfeat2.err")" == 2 ]] && grep -q '^note: the fleet kit .* is on branch kit-feature' "$WORK/kfeat2.err" \
+    && grep -q "^WARNING: FLEET KIT IS STALE — $SBK is 1 commit(s) behind origin/main .*Fix: bring kit-feature up to date with origin/main" "$WORK/kfeat2.err" \
+    || fail "behind feature branch -> note + warning: $(cat "$WORK/kfeat2.err")"
+git -C "$SBK" checkout -q main
+ok "kit on a feature branch -> one note line; that branch's HEAD behind origin -> the warning too"
+# Unreachable origin, hanging origin, no origin, not its own checkout -> silent.
+git -C "$SBK" reset -q --hard HEAD~2           # behind again, so silence means the check gave up
+git -C "$SBK" remote set-url origin "$WORK/no-such-origin.git"
+kplan "$WORK/kunreach.err" >/dev/null || fail "--plan with an unreachable origin failed"
+[[ ! -s "$WORK/kunreach.err" ]] || fail "unreachable origin printed: $(cat "$WORK/kunreach.err")"
+printf '#!/bin/sh\necho $$ >> "%s/khang.pids"\nexec sleep 30\n' "$WORK" > "$WORK/khang.sh"; chmod +x "$WORK/khang.sh"
+git -C "$SBK" config protocol.ext.allow always
+git -C "$SBK" remote set-url origin "ext::$WORK/khang.sh"
+now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
+T0="$(now_ms)"
+rc=0; KHOUT="$(kplan "$WORK/khang.err" FLEET_KIT_CHECK_SECS=1)" || rc=$?
+T1="$(now_ms)"
+KHANG_MS=$((T1 - T0))
+[[ $rc -eq 0 && "$KHOUT" == "$KOUT" && ! -s "$WORK/khang.err" ]] || fail "hanging origin: exit $rc, stderr: $(cat "$WORK/khang.err")"
+[[ -s "$WORK/khang.pids" ]] || fail "control: the hanging remote never ran — this check proves nothing"
+(( KHANG_MS < 2500 )) || fail "hanging origin with FLEET_KIT_CHECK_SECS=1 took ${KHANG_MS} ms"
+while read -r hp; do
+    if kill -0 "$hp" 2>/dev/null; then kill "$hp" 2>/dev/null; fail "the hanging remote (pid $hp) outlived the launcher"; fi
+done < "$WORK/khang.pids"
+git -C "$SBK" config --unset protocol.ext.allow
+git -C "$SBK" remote remove origin
+kplan "$WORK/knoorigin.err" >/dev/null || fail "--plan without an origin failed"
+[[ ! -s "$WORK/knoorigin.err" ]] || fail "kit without origin printed: $(cat "$WORK/knoorigin.err")"
+git -C "$SBK" remote add origin "$WORK/kit-origin.git"
+# A kit copy without .git inside another checkout is not "its own checkout".
+cp -R "$SB" "$SBK/nested-kit"
+FLEET_BACKEND=mock "$SBK/nested-kit/bin/launch-worker.sh" "${LAUNCH_ARGS[@]}" --plan >/dev/null 2>"$WORK/knested.err" || fail "nested kit --plan failed"
+[[ ! -s "$WORK/knested.err" ]] || fail "kit copy inside another checkout printed: $(cat "$WORK/knested.err")"
+rm -rf "$SBK/nested-kit"
+FLEET_BACKEND=mock "$SB_LW" "${LAUNCH_ARGS[@]}" --plan >/dev/null 2>"$WORK/knogit.err" || fail "sandbox kit --plan failed"
+[[ ! -s "$WORK/knogit.err" ]] || fail "sandbox kit without .git printed: $(cat "$WORK/knogit.err")"
+ok "unreachable origin, hanging origin (FLEET_KIT_CHECK_SECS=1: returned in ${KHANG_MS} ms, remote process killed), no origin, a kit copy inside another checkout, a kit without .git -> silent, stdout and exit unchanged"
+
+# FOLLOWUP-1 #2: a launcher cancelled while ls-remote stalls leaves no git /
+# transport behind (the wrapper kills the process group on every exit path).
+git -C "$SBK" config protocol.ext.allow always
+git -C "$SBK" remote set-url origin "ext::$WORK/khang.sh"
+: > "$WORK/khang.pids"
+FLEET_KIT_CHECK_SECS=120 FLEET_BACKEND=mock "$SBK_LW" "${LAUNCH_ARGS[@]}" --plan >/dev/null 2>&1 &
+KLPID=$!
+for _ in $(seq 1 100); do [[ -s "$WORK/khang.pids" ]] && break; sleep 0.05; done
+KHPID="$(head -1 "$WORK/khang.pids")"
+[[ -n "$KHPID" ]] && kill -0 "$KHPID" 2>/dev/null || { kill "$KLPID" 2>/dev/null; fail "control: the hanging remote never started"; }
+kill -TERM "$KLPID"
+wait "$KLPID" 2>/dev/null || true
+for _ in $(seq 1 40); do kill -0 "$KHPID" 2>/dev/null || break; sleep 0.05; done
+if kill -0 "$KHPID" 2>/dev/null; then kill "$KHPID" 2>/dev/null; fail "SIGTERM to the launcher left the hanging remote (pid $KHPID) running"; fi
+# A SIGINT straight to the wrapper's process group (Ctrl-C in a terminal) too.
+: > "$WORK/khang.pids"
+( set -m; FLEET_KIT_CHECK_SECS=120 FLEET_BACKEND=mock "$SBK_LW" "${LAUNCH_ARGS[@]}" --plan >/dev/null 2>&1 & echo $! > "$WORK/kint.pid"; wait ) &
+KSUB=$!
+for _ in $(seq 1 100); do [[ -s "$WORK/khang.pids" && -s "$WORK/kint.pid" ]] && break; sleep 0.05; done
+KHPID="$(head -1 "$WORK/khang.pids")"; KIPID="$(cat "$WORK/kint.pid")"
+[[ -n "$KHPID" ]] && kill -0 "$KHPID" 2>/dev/null || fail "control: the hanging remote never started (SIGINT case)"
+kill -INT -- "-$KIPID" 2>/dev/null || fail "could not signal the launcher's process group"
+wait "$KSUB" 2>/dev/null || true
+for _ in $(seq 1 40); do kill -0 "$KHPID" 2>/dev/null || break; sleep 0.05; done
+if kill -0 "$KHPID" 2>/dev/null; then kill "$KHPID" 2>/dev/null; fail "SIGINT to the launcher's group left the hanging remote (pid $KHPID) running"; fi
+git -C "$SBK" config --unset protocol.ext.allow
+git -C "$SBK" remote set-url origin "$WORK/kit-origin.git"
+ok "launcher cancelled (SIGTERM to it; SIGINT to its process group) while ls-remote hangs -> the remote process is gone within 2 s"
+# FOLLOWUP-1 #1: a partial-clone kit never lazily fetches during --plan.
+git -C "$WORK/kit-origin.git" config uploadpack.allowFilter true
+git -C "$WORK/kit-origin.git" config uploadpack.allowAnySHA1InWant true
+git clone -q --filter=blob:none "file://$WORK/kit-origin.git" "$WORK/kit-partial" 2>/dev/null || fail "could not build a partial clone"
+[[ "$(git -C "$WORK/kit-partial" config --get remote.origin.promisor)" == true ]] || fail "control: kit-partial is not a partial clone"
+kg "$WORK/kit-upstream" pull -q --rebase origin main 2>/dev/null || true
+kg "$WORK/kit-upstream" commit -q --allow-empty -m "merged change after the partial clone"
+git -C "$WORK/kit-upstream" push -q origin main
+PTIP="$(git -C "$WORK/kit-upstream" rev-parse HEAD)"
+kit_objs() { ( cd "$1/.git/objects" && find . -type f | LC_ALL=C sort | xargs shasum ); }
+# Control: without GIT_NO_LAZY_FETCH, cat-file of the missing tip DOES fetch.
+cp -R "$WORK/kit-partial" "$WORK/kit-partial-control"
+CB="$(kit_objs "$WORK/kit-partial-control")"
+git -C "$WORK/kit-partial-control" cat-file -e "${PTIP}^{commit}" 2>/dev/null || true
+[[ "$(kit_objs "$WORK/kit-partial-control")" != "$CB" ]] || fail "control: cat-file in the partial clone did not lazy-fetch — this check proves nothing"
+rm -rf "$WORK/kit-partial-control"
+PB="$(kit_objs "$WORK/kit-partial")"
+rc=0; FLEET_BACKEND=mock "$WORK/kit-partial/bin/launch-worker.sh" "${LAUNCH_ARGS[@]}" --plan >/dev/null 2>"$WORK/kpartial.err" || rc=$?
+[[ $rc -eq 0 && "$(kit_objs "$WORK/kit-partial")" == "$PB" ]] || fail "partial-clone kit --plan (exit $rc) added objects or packs to the kit"
+grep -q "^WARNING: FLEET KIT IS STALE — $WORK/kit-partial is behind origin/main (commit count unknown" "$WORK/kpartial.err" \
+    || fail "partial-clone kit: expected 'behind' without a count: $(cat "$WORK/kpartial.err")"
+ok "partial-clone kit (blob:none) behind its origin -> 'behind' (count unknown), and --plan adds no objects or packs (control: plain cat-file lazy-fetches there)"
 
 echo "== 7. prompt / state / output / kill via fleet-ctl.sh" >&2
 MOCK_STATE="$FLEET_MOCK_DIR/${HANDLE#mock:}/state"
@@ -1622,7 +1800,7 @@ if argv and argv[0] == "--autostart=false":
     argv = argv[1:]
 if argv[:1] == ["-S"]:
     server, argv = argv[1], argv[2:]
-cli_v = rd("cli-version", pin["REX_VERSION"]); cli_a = int(rd("cli-api", pin["REX_CLI_API_REVISION"]))
+cli_v = rd("cli-version", pin["REX_VERIFIED_VERSION"]); cli_a = int(rd("cli-api", pin["REX_VERIFIED_API_REVISION"]))
 srv_v = rd("server-version", cli_v); srv_a = int(rd("server-api", str(cli_a)))
 if argv[:2] == ["version", "--json"]:
     print(json.dumps({"rex_version": cli_v, "api_revision": cli_a})); sys.exit(0)
@@ -1842,7 +2020,7 @@ assert len(agent) == 8, agent
 for want in (".agent/SPEC.md is your spec", "do not rename this Rex session", "agent/selftest-rstub", wt, "selftest/rstub"):
     assert want in pre, (want, pre)
 PY
-if grep -q 'DRIFT\|OLDER THAN CLI\|HAS NO program_status' "$WORK/rspawn.err"; then fail "drift warning with a matching pin: $(cat "$WORK/rspawn.err")"; fi
+if grep -q 'WARNING\|DRIFT\|older than the CLI\|HAS NO program_status' "$WORK/rspawn.err"; then fail "drift warning or note with a matching record: $(cat "$WORK/rspawn.err")"; fi
 # FOLLOWUP-2 #1: spawn writes the launch record (0700 dir, 0600 file).
 RREC="$WORK/rex-state/$(cut -d/ -f1 <<<"${RH#rex:}")"
 [[ -f "$RREC" && "$(stat -f %Lp "$WORK/rex-state")" == 700 && "$(stat -f %Lp "$RREC")" == 600 ]] \
@@ -1937,25 +2115,32 @@ assert "--settings" not in a
 ' || fail "codex argv"
 ok "codex: --model pin + sandbox/approval flags (auto), no --settings; launch confirmed from the process after the settle window"
 
-# Drift warnings (warn, never refuse).
-echo 0.1.0-preview.99 > "$RSTUB/cli-version"
-rspawn rdrift1 >/dev/null 2>"$WORK/rdrift1.err" || fail "CLI-drifted spawn refused (must only warn)"
-grep -q 'WARNING: REX CLI VERSION DRIFT .* rex 0.1.0-preview.99' "$WORK/rdrift1.err" && grep -q 'bin/t3-bump.sh rex-to' "$WORK/rdrift1.err" \
-    || fail "no CLI drift warning: $(cat "$WORK/rdrift1.err")"
-echo 0.1.0-preview.7 > "$RSTUB/server-version"
+# Compatibility warnings (warn, never refuse; LYS-727): only the API
+# fingerprint and program_status warn. A version other than drivers/rex.env's
+# is information only — no output at all — and a server older than its CLI is
+# one quiet note.
+echo 0.1.0-preview.99 > "$RSTUB/cli-version"; echo 99 > "$RSTUB/cli-api"
+rspawn rdrift1 >/dev/null 2>"$WORK/rdrift1.err" || fail "CLI-newer spawn refused"
+if grep -q 'WARNING\|DRIFT\|^note: ' "$WORK/rdrift1.err"; then fail "newer CLI + server version / API revision, same fingerprint -> must print nothing: $(cat "$WORK/rdrift1.err")"; fi
+echo 0.1.0-preview.7 > "$RSTUB/server-version"; echo 7 > "$RSTUB/server-api"
 rspawn rdrift2 >/dev/null 2>"$WORK/rdrift2.err" || fail "server-older spawn refused"
-grep -q 'WARNING: REX SERVER OLDER THAN CLI .* runs rex 0.1.0-preview.7' "$WORK/rdrift2.err" || fail "no server-older warning: $(cat "$WORK/rdrift2.err")"
-rm -f "$RSTUB/cli-version" "$RSTUB/server-version"; touch "$RSTUB/no-status"
+[[ "$(grep -c '^note: ' "$WORK/rdrift2.err")" == 1 ]] && ! grep -q 'WARNING\|DRIFT' "$WORK/rdrift2.err" \
+    && grep -q '^note: .* runs rex 0.1.0-preview.7, older than the CLI rex 0.1.0-preview.99 — restart Rex from the app .* between dispatches' "$WORK/rdrift2.err" \
+    || fail "server older than CLI -> exactly one note line, no WARNING: $(cat "$WORK/rdrift2.err")"
+rm -f "$RSTUB/cli-version" "$RSTUB/cli-api" "$RSTUB/server-version" "$RSTUB/server-api"; touch "$RSTUB/no-status"
 RNSOUT="$(rspawn rdrift3 2>"$WORK/rdrift3.err")" || fail "no-program_status spawn refused"
 grep -q 'WARNING: REX SERVER HAS NO program_status' "$WORK/rdrift3.err" && grep -q 'WARNING: REX API DRIFT' "$WORK/rdrift3.err" \
     || fail "no program_status warning: $(cat "$WORK/rdrift3.err")"
 grep -q "^session: .*no program_status, so state can only say working or dead" <<<"$RNSOUT" || fail "no-status launch note: $RNSOUT"
 RNSH="$(sed -n 's/^handle: //p' <<<"$RNSOUT")"
 rm -f "$RSTUB/no-status"; touch "$RSTUB/api-extra"
+echo 0.1.0-preview.99 > "$RSTUB/cli-version"; echo 99 > "$RSTUB/cli-api"
 rspawn rdrift4 >/dev/null 2>"$WORK/rdrift4.err" || fail "API-drifted spawn refused"
-grep -q 'WARNING: REX API DRIFT' "$WORK/rdrift4.err" || fail "no API fingerprint warning: $(cat "$WORK/rdrift4.err")"
-rm -f "$RSTUB/api-extra"
-ok "drift -> loud warning, launch continues: CLI != pin, server older than CLI, server without program_status, API fingerprint != pin"
+grep -q 'WARNING: REX API DRIFT' "$WORK/rdrift4.err" && grep -q 'bin/t3-bump.sh rex-refresh' "$WORK/rdrift4.err" \
+    || fail "no API fingerprint warning: $(cat "$WORK/rdrift4.err")"
+rm -f "$RSTUB/api-extra" "$RSTUB/cli-version" "$RSTUB/cli-api"
+if grep -n 'REX CLI VERSION DRIFT' "$KIT_ROOT/drivers/rex.sh" >&2; then fail "drivers/rex.sh still has the version-drift warning"; fi
+ok "spawn: newer CLI/server version + API revision with the same fingerprint -> silent; server older than CLI -> one note line; no program_status / API fingerprint != record -> loud WARNING; launch always continues"
 # FOLLOWUP-1 B2: no successful process read at all -> not a launch.
 echo 999 > "$RSTUB/process-fail-count"
 rc=0; RPFOUT="$(rspawn rpfail 2>"$WORK/rpfail.err")" || rc=$?
@@ -2233,7 +2418,7 @@ ok "kill closes the worker's block, then removes the emptied session; record rem
 [[ ! -e "$RSTUB/rex-server-env" ]] || fail "drivers/rex.sh let the caller's REX_SERVER reach rex: $(head -3 "$RSTUB/rex-server-env")"
 ok "no rex call from drivers/rex.sh ever saw the caller's REX_SERVER"
 
-echo "== 18. bin/t3-bump.sh rex section and rex-to (fake rex, no ssh, no live T3/herdr/Rex)" >&2
+echo "== 18. bin/t3-bump.sh rex section and rex-refresh (fake rex, no ssh, no live T3/herdr/Rex)" >&2
 SB9="$WORK/kit-bump-rex"
 mkdir -p "$SB9/bin" "$SB9/drivers" "$SB9/t3"
 cp "$KIT_ROOT/bin/t3-bump.sh" "$SB9/bin/"; chmod +x "$SB9/bin/t3-bump.sh"
@@ -2243,7 +2428,7 @@ cp "$SB8/drivers/rex.env" "$SB9/drivers/"       # pin = the fake's fingerprint
 cp "$KIT_ROOT/t3/t3.env" "$SB9/t3/"
 printf '{"serverVersion":"%s"}\n' "$T3PIN" > "$WORK/t3home-bump/userdata/server-runtime.json"
 printf '{"version":"%s","protocol":22}\n' "$HPIN" > "$WORK/latest.json"
-RPIN="$(. "$SB9/drivers/rex.env"; echo "$REX_VERSION")"
+RPIN="$(. "$SB9/drivers/rex.env"; echo "$REX_VERIFIED_VERSION")"
 rbump() {
     env PATH="$HBIN:$PATH" HSTUB_DIR="$HSTUB" HERDR_PIN_FILE="$SB9/drivers/herdr.env" T3CODE_HOME="$WORK/t3home-bump" \
         T3_BUMP_LOCAL_URL=http://127.0.0.1:9 T3_BUMP_HOSTS_FILE="$WORK/no-hosts.md" T3_BUMP_HERDR_LATEST_URL="file://$WORK/latest.json" \
@@ -2253,7 +2438,9 @@ rbump() {
 : > "$RSTUB/calls"
 rc=0; BOUT="$(rbump check)" || rc=$?
 [[ $rc -eq 0 && "$(tail -1 <<<"$BOUT")" == "RESULT: OK — t3, herdr and rex match their pins" ]] || fail "rex check, all matching -> exit $rc: $BOUT"
-grep -q "^rex server:    rex $RPIN (API revision [0-9]*), program_status yes" <<<"$BOUT" && grep -q "^OK: pin rex $RPIN matches" <<<"$BOUT" \
+grep -q "^rex server:    rex $RPIN (API revision [0-9]*), program_status yes" <<<"$BOUT" \
+    && grep -q "^OK: the Rex server has program_status and its API fingerprint matches drivers/rex.env" <<<"$BOUT" \
+    && grep -q "^rex record:    API sha .*, last verified with rex $RPIN" <<<"$BOUT" && ! grep -q '^note: ' <<<"$BOUT" \
     || fail "rex check lines: $BOUT"
 python3 -c '
 import json, sys
@@ -2266,14 +2453,26 @@ rbump_drift() {   # rbump_drift DESCRIPTION GREP-PATTERN
     out="$(rbump check)" || rc=$?
     [[ $rc -eq 1 ]] && tail -1 <<<"$out" | grep -q '^RESULT: DRIFT in rex' && grep -q "$2" <<<"$out" || fail "rex check $1 -> exit $rc: $out"
 }
-echo 0.1.0-preview.99 > "$RSTUB/cli-version"; echo 0.1.0-preview.99 > "$RSTUB/server-version"
-rbump_drift "CLI ahead" "^DRIFT: rex CLI 0.1.0-preview.99 is AHEAD of pin"
-rm -f "$RSTUB/server-version"; echo 0.1.0-preview.7 > "$RSTUB/server-version"
-rbump_drift "server older than CLI" "^DRIFT: the Rex server runs rex 0.1.0-preview.7, OLDER than the CLI"
-rm -f "$RSTUB/cli-version" "$RSTUB/server-version"; touch "$RSTUB/no-status"
+# rbump_ok DESCRIPTION NOTE-PATTERN — a version-only difference: exit 0, the
+# OK line, the note, the unchanged RESULT line.
+rbump_ok() {
+    local rc=0 out
+    out="$(rbump check)" || rc=$?
+    [[ $rc -eq 0 && "$(tail -1 <<<"$out")" == "RESULT: OK — t3, herdr and rex match their pins" ]] \
+        && grep -q '^OK: the Rex server has program_status and its API fingerprint matches' <<<"$out" \
+        && grep -q "$2" <<<"$out" && ! grep -q '^DRIFT\|^UNKNOWN' <<<"$out" || fail "rex check $1 -> exit $rc: $out"
+}
+echo 0.1.0-preview.99 > "$RSTUB/cli-version"; echo 99 > "$RSTUB/cli-api"
+echo 0.1.0-preview.99 > "$RSTUB/server-version"; echo 99 > "$RSTUB/server-api"
+rbump_ok "CLI + server newer, same fingerprint" "^note: the rex CLI is rex 0.1.0-preview.99 (API revision 99); drivers/rex.env was last verified with rex $RPIN"
+grep -q '^rex CLI:       rex 0.1.0-preview.99 (API revision 99)' <<<"$(rbump check)" || fail "rex check must print the CLI version"
+echo 0.1.0-preview.7 > "$RSTUB/server-version"; echo 7 > "$RSTUB/server-api"
+rbump_ok "server older than CLI" "^note: the Rex server runs rex 0.1.0-preview.7, older than the CLI rex 0.1.0-preview.99 — restart Rex from the app"
+[[ "$(rbump check | grep -c 'older than the CLI')" == 1 ]] || fail "server older than CLI must be a single note line"
+rm -f "$RSTUB/cli-version" "$RSTUB/cli-api" "$RSTUB/server-version" "$RSTUB/server-api"; touch "$RSTUB/no-status"
 rbump_drift "no program_status" "^DRIFT: the Rex server (API revision [0-9]*) has no program_status method (lowest revision known to have it: 7)"
 rm -f "$RSTUB/no-status"; touch "$RSTUB/api-extra"
-rbump_drift "API fingerprint" "^DRIFT: the Rex server's API fingerprint"
+rbump_drift "API fingerprint" "^DRIFT: the Rex server's API fingerprint .* bin/t3-bump.sh rex-refresh"
 rm -f "$RSTUB/api-extra"; touch "$RSTUB/down"
 rc=0; BOUT="$(rbump check)" || rc=$?
 rm -f "$RSTUB/down"
@@ -2287,12 +2486,13 @@ rc=0; BOUT="$(env PATH="$HBIN:$PATH" HSTUB_DIR="$HSTUB" HERDR_PIN_FILE="$SB9/dri
 touch "$RSTUB/api-list-fails"
 rc=0; BOUT="$(rbump check)" || rc=$?
 rm -f "$RSTUB/api-list-fails"
-[[ $rc -eq 3 ]] && grep -q "^UNKNOWN: could not read the Rex server's API list" <<<"$BOUT" && ! grep -q '^OK: pin rex' <<<"$BOUT" \
+[[ $rc -eq 3 ]] && grep -q "^UNKNOWN: could not read the Rex server's API list" <<<"$BOUT" && ! grep -q '^OK: the Rex server' <<<"$BOUT" \
     && tail -1 <<<"$BOUT" | grep -q 'UNKNOWN for rex' || fail "api list failure -> exit $rc: $BOUT"
 echo 0.1.0-preview.7 > "$RSTUB/server-version"; touch "$RSTUB/api-list-fails"
 rc=0; BOUT="$(rbump check)" || rc=$?
 rm -f "$RSTUB/api-list-fails" "$RSTUB/server-version"
-[[ $rc -eq 1 ]] && tail -1 <<<"$BOUT" | grep -q '^RESULT: DRIFT in rex' || fail "drift + api list failure must still be drift (exit $rc): $BOUT"
+[[ $rc -eq 3 ]] && tail -1 <<<"$BOUT" | grep -q 'UNKNOWN for rex' && grep -q '^note: the Rex server runs rex 0.1.0-preview.7, older' <<<"$BOUT" \
+    || fail "server older than CLI + api list failure -> UNKNOWN (the note never makes it drift) (exit $rc): $BOUT"
 # FOLLOWUP-1 B4: an inherited REX_SERVER never reaches the pin check (local server = no -S).
 rm -f "$RSTUB/rex-server-env"
 rc=0; BOUT="$(env -u FLEET_REX_SERVER REX_SERVER=unix:///remote/elsewhere.sock REX_SESSION=session:x RSTUB_DIR="$RSTUB" \
@@ -2304,25 +2504,38 @@ grep -q '^rex server:    rex .*(local Rex server)$' <<<"$BOUT" || fail "local pi
 # FOLLOWUP-1 B3: no predictable temp path.
 if grep -nE '\$\$|t3-bump-rex' "$KIT_ROOT/bin/t3-bump.sh" >&2; then fail "bin/t3-bump.sh uses a predictable temp path (lines above)"; fi
 ok "t3-bump rex: api list unreadable -> UNKNOWN exit 3 (no OK line; drift still wins); inherited REX_SERVER/REX_SESSION never reach rex; no predictable temp file"
-ok "t3-bump check rex: pin vs CLI vs server; CLI drift, server older than CLI, no program_status, API fingerprint -> exit 1 'DRIFT in rex'; server down -> 3 UNKNOWN; rex absent -> silent, t3/herdr lines unchanged"
+ok "t3-bump check rex: versions are notes (newer CLI/server, server older than CLI -> exit 0, OK line); no program_status, API fingerprint -> exit 1 'DRIFT in rex'; server down -> 3 UNKNOWN; rex absent -> silent, t3/herdr lines unchanged"
 cp "$SB9/drivers/rex.env" "$WORK/rex.env.before"
-echo 0.1.0-preview.19 > "$RSTUB/cli-version"; echo 14 > "$RSTUB/cli-api"
-echo "$RPIN" > "$RSTUB/server-version"; echo 13 > "$RSTUB/server-api"
-rc=0; T3_BUMP_SELFTEST=true rbump rex-to 0.1.0-preview.19 >/dev/null 2>"$WORK/rexto1.err" || rc=$?
-[[ $rc -eq 1 ]] && grep -q 'restart it onto 0.1.0-preview.19 first' "$WORK/rexto1.err" && cmp -s "$SB9/drivers/rex.env" "$WORK/rex.env.before" \
-    || fail "rex-to with the server still on the old build -> exit $rc: $(cat "$WORK/rexto1.err")"
+# rex-refresh refuses (file unchanged) when it cannot read what it records.
+for why in down api-list-fails; do
+    touch "$RSTUB/$why"
+    rc=0; T3_BUMP_SELFTEST=true rbump rex-refresh >/dev/null 2>"$WORK/rexref-$why.err" || rc=$?
+    rm -f "$RSTUB/$why"
+    [[ $rc -eq 1 ]] && cmp -s "$SB9/drivers/rex.env" "$WORK/rex.env.before" \
+        || fail "rex-refresh with $why -> exit $rc, must refuse and leave rex.env: $(cat "$WORK/rexref-$why.err")"
+done
+rc=0; T3_BUMP_SELFTEST=true rbump rex-refresh 0.1.0-preview.19 >/dev/null 2>&1 || rc=$?
+[[ $rc -eq 2 ]] && cmp -s "$SB9/drivers/rex.env" "$WORK/rex.env.before" || fail "rex-refresh takes no argument (exit $rc)"
+rc=0; T3_BUMP_SELFTEST=true rbump rex-to 0.1.0-preview.19 >/dev/null 2>&1 || rc=$?
+[[ $rc -eq 2 ]] || fail "rex-to is gone (usage, exit 2), got $rc"
+# A new build with a changed API, CLI ahead of the server: no version argument
+# needed, the record is taken from the server.
+echo 0.1.0-preview.20 > "$RSTUB/cli-version"; echo 15 > "$RSTUB/cli-api"
 echo 0.1.0-preview.19 > "$RSTUB/server-version"; echo 14 > "$RSTUB/server-api"
-rc=0; T3_BUMP_SELFTEST=true rbump rex-to 0.1.0-preview.20 >/dev/null 2>&1 || rc=$?
-[[ $rc -eq 1 ]] && cmp -s "$SB9/drivers/rex.env" "$WORK/rex.env.before" || fail "rex-to a version the CLI is not on must refuse"
-rc=0; T3_BUMP_SELFTEST=false rbump rex-to 0.1.0-preview.19 >/dev/null 2>&1 || rc=$?
-[[ $rc -eq 1 ]] && cmp -s "$SB9/drivers/rex.env" "$WORK/rex.env.before" || fail "rex-to with a red self-test -> exit $rc, pin not restored"
 touch "$RSTUB/api-extra"
 NEWRFP="$(RSTUB_DIR="$RSTUB" REX_PIN_FILE="$SB9/drivers/rex.env" "$RBIN/rex" api list --json | ( source "$KIT_ROOT/drivers/_contract.sh"; rex_api_fingerprint ))"
-T3_BUMP_SELFTEST=true rbump rex-to 0.1.0-preview.19 >/dev/null 2>&1 || fail "rex-to with a green self-test failed"
-( . "$SB9/drivers/rex.env"; [[ "$REX_VERSION" == 0.1.0-preview.19 && "$REX_CLI_API_REVISION" == 14 && "$REX_API_SHA256" == "$NEWRFP" \
+rc=0; T3_BUMP_SELFTEST=false rbump rex-refresh >/dev/null 2>"$WORK/rexref-red.err" || rc=$?
+[[ $rc -eq 1 ]] && cmp -s "$SB9/drivers/rex.env" "$WORK/rex.env.before" && grep -q '^restored: ' "$WORK/rexref-red.err" \
+    || fail "rex-refresh with a red self-test -> exit $rc, record not restored: $(cat "$WORK/rexref-red.err")"
+rc=0; T3_BUMP_SELFTEST=true rbump rex-refresh >"$WORK/rexref-green.out" 2>"$WORK/rexref-green.err" || rc=$?
+[[ $rc -eq 0 ]] && grep -q '^GREEN: ' "$WORK/rexref-green.out" || fail "rex-refresh with a green self-test -> exit $rc: $(cat "$WORK/rexref-green.err")"
+( . "$SB9/drivers/rex.env"; [[ "$REX_VERIFIED_VERSION" == 0.1.0-preview.19 && "$REX_VERIFIED_API_REVISION" == 14 && "$REX_API_SHA256" == "$NEWRFP" \
     && "$REX_MIN_STATUS_API_REVISION" == "$(. "$WORK/rex.env.before"; echo "$REX_MIN_STATUS_API_REVISION")" ]] ) \
-    || fail "rex-to did not rewrite version/API/fingerprint: $(grep ^REX "$SB9/drivers/rex.env")"
+    || fail "rex-refresh did not rewrite version/API/fingerprint from the server: $(grep ^REX "$SB9/drivers/rex.env")"
+[[ "$(diff "$WORK/rex.env.before" "$SB9/drivers/rex.env" | grep -c '^>')" == 3 ]] || fail "rex-refresh changed more than the three record lines"
+rc=0; BOUT="$(rbump check)" || rc=$?
+[[ $rc -eq 0 ]] || fail "check after rex-refresh -> exit $rc: $BOUT"
 rm -f "$RSTUB/cli-version" "$RSTUB/cli-api" "$RSTUB/server-version" "$RSTUB/server-api" "$RSTUB/api-extra"
-ok "t3-bump rex-to: refuses unless CLI and server both run the version; rewrites version / API revision / fingerprint from them on green; restores on red"
+ok "t3-bump rex-refresh: no version argument (rex-to gone); refuses with the server down or its API list unreadable; re-takes fingerprint + last-verified build from the server on green (CLI ahead is fine); restores on red"
 
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty) verified" >&2
