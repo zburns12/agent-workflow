@@ -12,7 +12,8 @@
 # controlled per case.
 #
 # Covers: no backend-specific call in launch-worker.sh (grep); backend
-# selection order; --plan is side-effect free; spawn -> prompt -> state
+# selection order; --plan is side-effect free; the stale-kit warning
+# (LYS-728) against a git sandbox kit and a local bare origin; spawn -> prompt -> state
 # (working / blocked / done / dead, plus unrecognised -> working) -> output ->
 # kill through launch-worker.sh + fleet-ctl.sh; direct-driver refusal;
 # fleet-ctl cannot spawn; unsupported exit code; the t3code state-mapping
@@ -276,6 +277,132 @@ GIT_DIR="$DECOY/.git" GIT_WORK_TREE="$DECOY" FLEET_BACKEND=mock \
 [[ "$(decoy_fingerprint "$DECOY")" == "$DECOY_BEFORE" ]] || fail "mock spawn changed the decoy repo"
 git -C "$REPO" show-ref --verify --quiet refs/heads/agent/selftest-gitenv || fail "mock spawn did not branch in the target repo"
 ok "mock spawn with inherited GIT_DIR/GIT_WORK_TREE branched the target repo, not the decoy"
+
+echo "== 6c. stale-kit warning (LYS-728; sandbox kit with its own git + local bare origin)" >&2
+# The kit copies above have no .git, so they never warn; this section gives a
+# copy of the mock sandbox kit its own history and a bare origin in $WORK.
+kg() { git -C "$1" -c user.email=selftest@local -c user.name=selftest "${@:2}"; }
+SBK="$WORK/kit-git"
+cp -R "$SB" "$SBK"
+git -C "$SBK" init -q -b main && kg "$SBK" add -A && kg "$SBK" commit -qm "kit v1"
+git clone -q --bare "$SBK" "$WORK/kit-origin.git"
+git -C "$SBK" remote add origin "$WORK/kit-origin.git"
+git -C "$SBK" fetch -q origin && git -C "$SBK" remote set-head origin --auto >/dev/null
+git -C "$SBK" branch -q --set-upstream-to=origin/main main
+git clone -q "$WORK/kit-origin.git" "$WORK/kit-upstream"
+kg "$WORK/kit-upstream" commit -q --allow-empty -m "merged change 1"
+kg "$WORK/kit-upstream" commit -q --allow-empty -m "merged change 2"
+git -C "$WORK/kit-upstream" push -q origin main
+git -C "$SBK" fetch -q origin          # origin's tip is local; main is 2 behind
+SBK_LW="$SBK/bin/launch-worker.sh"
+kit_refs() {   # every ref file, packed-refs and FETCH_HEAD, byte for byte
+    ( cd "$SBK/.git" && find refs packed-refs FETCH_HEAD -type f 2>/dev/null | LC_ALL=C sort | xargs shasum )
+    git -C "$SBK" for-each-ref --format='%(refname) %(objectname)'
+}
+# kplan ERRFILE [ENV=VAL...] — --plan from the git sandbox kit; stdout on stdout.
+kplan() { local err="$1"; shift; env "$@" FLEET_BACKEND=mock "$SBK_LW" "${LAUNCH_ARGS[@]}" --plan 2>"$err"; }
+KLOCAL="$(git -C "$SBK" rev-parse HEAD)"; KTIP="$(git -C "$SBK" rev-parse origin/main)"
+STALE_RE="^WARNING: FLEET KIT IS STALE — $SBK is 2 commit(s) behind origin/main (local ${KLOCAL:0:12}, origin ${KTIP:0:12}). A merged change is not active here. Fix: git -C $SBK pull --ff-only\$"
+REFS_BEFORE="$(kit_refs)"
+rc=0; KOUT="$(kplan "$WORK/kstale.err")" || rc=$?
+REFS_AFTER="$(kit_refs)"
+KOUT0="$(kplan "$WORK/kstale0.err" FLEET_KIT_CHECK_SECS=0)" || fail "--plan with the check disabled failed"
+[[ $rc -eq 0 && "$KOUT" == "$KOUT0" && "$KOUT" == "$(FLEET_BACKEND=mock "$SB_LW" "${LAUNCH_ARGS[@]}" --plan 2>/dev/null)" ]] \
+    || fail "stale kit --plan: exit $rc / stdout changed: $KOUT"
+[[ "$(grep -c . "$WORK/kstale.err")" == 1 ]] && grep -q "$STALE_RE" "$WORK/kstale.err" \
+    || fail "stale kit --plan: expected exactly the warning with count 2: $(cat "$WORK/kstale.err")"
+[[ ! -s "$WORK/kstale0.err" ]] || fail "FLEET_KIT_CHECK_SECS=0 still printed: $(cat "$WORK/kstale0.err")"
+[[ "$REFS_BEFORE" == "$REFS_AFTER" ]] || fail "--plan changed the kit's refs (a fetch happened):"$'\n'"$REFS_BEFORE"$'\n'"---"$'\n'"$REFS_AFTER"
+ok "behind its origin by 2 -> --plan prints exactly one 'FLEET KIT IS STALE … 2 commit(s) behind origin/main (local, origin) … pull --ff-only' on stderr; stdout and exit code identical to an unchecked run; kit refs byte-identical (no fetch)"
+# A real (mock) launch: the warning is the FIRST thing on stderr, before any
+# driver output; stdout is the launch record, exit 0.
+rc=0; KLOUT="$(FLEET_BACKEND=mock "$SBK_LW" --client selftest --task-slug kitstale --tier T3 --spec "$SPEC" --repo "$REPO" 2>"$WORK/kstale-launch.err")" || rc=$?
+[[ $rc -eq 0 && "$(sed -n 1p <<<"$KLOUT")" == "control-plane: mock (explicit FLEET_BACKEND)" ]] && grep -q '^handle: mock:' <<<"$KLOUT" \
+    && ! grep -q 'STALE\|WARNING' <<<"$KLOUT" || fail "stale kit launch: exit $rc, stdout: $KLOUT"
+sed -n 1p "$WORK/kstale-launch.err" | grep -q "$STALE_RE" && [[ "$(grep -c 'FLEET KIT IS STALE' "$WORK/kstale-launch.err")" == 1 ]] \
+    || fail "stale kit launch: the warning is not the first stderr line: $(cat "$WORK/kstale-launch.err")"
+git -C "$REPO" show-ref --verify --quiet refs/heads/agent/selftest-kitstale || fail "stale kit launch did not launch"
+ok "stale kit + mock launch -> warning first on stderr (before the driver's output), exit 0, stdout unchanged in shape, launch went ahead"
+# Inherited GIT_DIR / GIT_WORK_TREE (a decoy with no origin) cannot redirect the check.
+GIT_DIR="$DECOY/.git" GIT_WORK_TREE="$DECOY" kplan "$WORK/kstale-gitenv.err" >/dev/null || fail "--plan with inherited GIT_DIR failed"
+grep -q "$STALE_RE" "$WORK/kstale-gitenv.err" || fail "inherited GIT_DIR redirected the stale-kit check: $(cat "$WORK/kstale-gitenv.err")"
+[[ "$(decoy_fingerprint "$DECOY")" == "$DECOY_BEFORE" ]] || fail "the stale-kit check touched the decoy repo"
+ok "inherited GIT_DIR / GIT_WORK_TREE -> the check still reads the kit (isolate_git), decoy untouched"
+# FLEET_KIT_CHECK_SECS=0 -> no remote call at all (control: the default makes one).
+kplan /dev/null GIT_TRACE="$WORK/ktrace-on" >/dev/null
+grep -q 'ls-remote' "$WORK/ktrace-on" || fail "control: GIT_TRACE did not see the ls-remote — this check proves nothing"
+kplan /dev/null GIT_TRACE="$WORK/ktrace-off" FLEET_KIT_CHECK_SECS=0 >/dev/null
+if [[ -e "$WORK/ktrace-off" ]] && grep -q 'ls-remote\|git-upload-pack' "$WORK/ktrace-off"; then fail "FLEET_KIT_CHECK_SECS=0 still called the remote: $(grep ls-remote "$WORK/ktrace-off")"; fi
+kplan "$WORK/k08.err" FLEET_KIT_CHECK_SECS=08 >/dev/null && grep -q 'FLEET KIT IS STALE' "$WORK/k08.err" || fail "FLEET_KIT_CHECK_SECS=08 must read as 8"
+ok "FLEET_KIT_CHECK_SECS=0 -> no git ls-remote at all (control: the default makes one); 08 reads as 8"
+# Bad values -> usage error (exit 2) before anything is created.
+for bad in abc -1 1234 5s " 5" 0x5; do
+    rc=0; FLEET_KIT_CHECK_SECS="$bad" FLEET_BACKEND=mock "$SBK_LW" --client selftest --task-slug kitbad --tier T3 --spec "$SPEC" --repo "$REPO" \
+        >"$WORK/kbad.out" 2>"$WORK/kbad.err" || rc=$?
+    [[ $rc -eq 2 && ! -s "$WORK/kbad.out" ]] && grep -q 'FLEET_KIT_CHECK_SECS must be a whole number' "$WORK/kbad.err" \
+        || fail "FLEET_KIT_CHECK_SECS='$bad' -> exit $rc: $(cat "$WORK/kbad.err")"
+done
+! git -C "$REPO" show-ref --verify --quiet refs/heads/agent/selftest-kitbad || fail "a bad FLEET_KIT_CHECK_SECS still created the branch"
+ok "bad FLEET_KIT_CHECK_SECS (abc, -1, 1234, 5s, ' 5', 0x5) -> exit 2 before anything is created"
+# Origin's tip not fetched locally -> 'behind' without a number.
+kg "$WORK/kit-upstream" commit -q --allow-empty -m "merged change 3"
+git -C "$WORK/kit-upstream" push -q origin main
+kplan "$WORK/kunk.err" >/dev/null || fail "--plan with an unfetched tip failed"
+[[ "$(grep -c . "$WORK/kunk.err")" == 1 ]] && grep -q "^WARNING: FLEET KIT IS STALE — $SBK is behind origin/main (commit count unknown: origin's tip is not fetched here) (local ${KLOCAL:0:12}, origin $(git -C "$WORK/kit-upstream" rev-parse --short=12 HEAD))" "$WORK/kunk.err" \
+    || fail "unfetched origin tip: $(cat "$WORK/kunk.err")"
+ok "origin's tip not present locally -> 'is behind origin/main (commit count unknown …)', no number"
+# Up to date and ahead -> no output at all.
+git -C "$SBK" fetch -q origin && git -C "$SBK" merge -q --ff-only origin/main
+kplan "$WORK/kuptodate.err" >/dev/null || fail "--plan up to date failed"
+[[ ! -s "$WORK/kuptodate.err" ]] || fail "up-to-date kit printed: $(cat "$WORK/kuptodate.err")"
+kg "$SBK" commit -q --allow-empty -m "local work"
+kplan "$WORK/kahead.err" >/dev/null || fail "--plan ahead failed"
+[[ ! -s "$WORK/kahead.err" ]] || fail "kit ahead of origin printed: $(cat "$WORK/kahead.err")"
+ok "kit up to date with origin, or ahead of it -> silent"
+# A feature branch: one note; then the same behind check on that branch's HEAD.
+git -C "$SBK" checkout -q -b kit-feature origin/main
+kplan "$WORK/kfeat.err" >/dev/null || fail "--plan on a feature branch failed"
+[[ "$(cat "$WORK/kfeat.err")" == "note: the fleet kit $SBK is on branch kit-feature, not origin's default branch main; checking it against origin/main." ]] \
+    || fail "feature branch at origin's tip -> exactly one note: $(cat "$WORK/kfeat.err")"
+git -C "$SBK" reset -q --hard HEAD~1
+kplan "$WORK/kfeat2.err" >/dev/null || fail "--plan on a behind feature branch failed"
+[[ "$(grep -c . "$WORK/kfeat2.err")" == 2 ]] && grep -q '^note: the fleet kit .* is on branch kit-feature' "$WORK/kfeat2.err" \
+    && grep -q "^WARNING: FLEET KIT IS STALE — $SBK is 1 commit(s) behind origin/main .*Fix: bring kit-feature up to date with origin/main" "$WORK/kfeat2.err" \
+    || fail "behind feature branch -> note + warning: $(cat "$WORK/kfeat2.err")"
+git -C "$SBK" checkout -q main
+ok "kit on a feature branch -> one note line; that branch's HEAD behind origin -> the warning too"
+# Unreachable origin, hanging origin, no origin, not its own checkout -> silent.
+git -C "$SBK" reset -q --hard HEAD~2           # behind again, so silence means the check gave up
+git -C "$SBK" remote set-url origin "$WORK/no-such-origin.git"
+kplan "$WORK/kunreach.err" >/dev/null || fail "--plan with an unreachable origin failed"
+[[ ! -s "$WORK/kunreach.err" ]] || fail "unreachable origin printed: $(cat "$WORK/kunreach.err")"
+printf '#!/bin/sh\necho $$ >> "%s/khang.pids"\nexec sleep 30\n' "$WORK" > "$WORK/khang.sh"; chmod +x "$WORK/khang.sh"
+git -C "$SBK" config protocol.ext.allow always
+git -C "$SBK" remote set-url origin "ext::$WORK/khang.sh"
+now_ms() { python3 -c 'import time; print(int(time.time() * 1000))'; }
+T0="$(now_ms)"
+rc=0; KHOUT="$(kplan "$WORK/khang.err" FLEET_KIT_CHECK_SECS=1)" || rc=$?
+T1="$(now_ms)"
+KHANG_MS=$((T1 - T0))
+[[ $rc -eq 0 && "$KHOUT" == "$KOUT" && ! -s "$WORK/khang.err" ]] || fail "hanging origin: exit $rc, stderr: $(cat "$WORK/khang.err")"
+[[ -s "$WORK/khang.pids" ]] || fail "control: the hanging remote never ran — this check proves nothing"
+(( KHANG_MS < 2500 )) || fail "hanging origin with FLEET_KIT_CHECK_SECS=1 took ${KHANG_MS} ms"
+while read -r hp; do
+    if kill -0 "$hp" 2>/dev/null; then kill "$hp" 2>/dev/null; fail "the hanging remote (pid $hp) outlived the launcher"; fi
+done < "$WORK/khang.pids"
+git -C "$SBK" config --unset protocol.ext.allow
+git -C "$SBK" remote remove origin
+kplan "$WORK/knoorigin.err" >/dev/null || fail "--plan without an origin failed"
+[[ ! -s "$WORK/knoorigin.err" ]] || fail "kit without origin printed: $(cat "$WORK/knoorigin.err")"
+git -C "$SBK" remote add origin "$WORK/kit-origin.git"
+# A kit copy without .git inside another checkout is not "its own checkout".
+cp -R "$SB" "$SBK/nested-kit"
+FLEET_BACKEND=mock "$SBK/nested-kit/bin/launch-worker.sh" "${LAUNCH_ARGS[@]}" --plan >/dev/null 2>"$WORK/knested.err" || fail "nested kit --plan failed"
+[[ ! -s "$WORK/knested.err" ]] || fail "kit copy inside another checkout printed: $(cat "$WORK/knested.err")"
+rm -rf "$SBK/nested-kit"
+FLEET_BACKEND=mock "$SB_LW" "${LAUNCH_ARGS[@]}" --plan >/dev/null 2>"$WORK/knogit.err" || fail "sandbox kit --plan failed"
+[[ ! -s "$WORK/knogit.err" ]] || fail "sandbox kit without .git printed: $(cat "$WORK/knogit.err")"
+ok "unreachable origin, hanging origin (FLEET_KIT_CHECK_SECS=1: returned in ${KHANG_MS} ms, remote process killed), no origin, a kit copy inside another checkout, a kit without .git -> silent, stdout and exit unchanged"
 
 echo "== 7. prompt / state / output / kill via fleet-ctl.sh" >&2
 MOCK_STATE="$FLEET_MOCK_DIR/${HANDLE#mock:}/state"

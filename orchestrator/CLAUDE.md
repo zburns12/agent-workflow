@@ -93,6 +93,11 @@ many T0–T2 subtasks — re-score each subtask individually.
    launch. Rex has no version pin (the beta updates daily, LYS-727): a new
    Rex version prints nothing, and a server older than its CLI is a single
    `note:` line (restart Rex from the app between dispatches).
+   A `WARNING: FLEET KIT IS STALE` at launch (or `--plan`) means the kit
+   checkout is behind origin's default branch: pull it
+   (`git -C ~/code/agent-workflow pull --ff-only`) before dispatching more —
+   in LYS-726 an unpulled kit silently launched a Rex dispatch through the
+   old launcher, which fell through to t3code. It never blocks a launch.
    herdr backend (LYS-699/700 audition): only with an explicit
    `FLEET_BACKEND=herdr` — it is never auto-detected. It does the full
    launch (worktree + agent in a pane of herdr session `fleet`, override

@@ -64,6 +64,17 @@ scripts so they cannot drift.
    origin's default branch, running the tier's pinned model. Record
    whichever path ran on the Linear issue, plus the `handle:` line the
    script prints — every later operation on the worker takes that handle.
+
+   **`WARNING: FLEET KIT IS STALE`** (stderr, before anything else; also on
+   `--plan`) means the kit checkout you are launching from is behind its
+   origin's default branch, so a merged change is not active here: pull the
+   kit (`git -C ~/code/agent-workflow pull --ff-only`) and launch again
+   before dispatching more. Why: in LYS-726 the Rex driver was merged on
+   GitHub but not pulled, and a dispatch from a Rex terminal silently fell
+   through to t3code. The check never blocks the launch; `note: the fleet
+   kit … is on branch X` means you are running a kit branch (fine for
+   testing). It is read-only (`git ls-remote`, cut off after
+   `FLEET_KIT_CHECK_SECS`, default 5; `0` disables it) and silent offline.
    Never invoke a driver directly; it refuses (exit 4) by design.
 
    **t3 path** — the script creates the T3 thread (titled

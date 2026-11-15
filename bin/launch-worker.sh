@@ -52,7 +52,23 @@
 # --plan prints the resolved plane / backend / repo / tier / model (and, for
 # herdr, the session and permission mode it would use; for rex, the resolved
 # rex CLI, server and permission mode) and exits 0 without touching anything
-# (for rex it contacts no server).
+# (for rex it contacts no server; the stale-kit check below only reads).
+#
+# Stale kit (LYS-728): before the driver runs (and for --plan), this script
+# compares the kit checkout it is running from (KIT_ROOT) with its origin's
+# default branch and prints ONE stderr warning, `WARNING: FLEET KIT IS STALE`,
+# when the remote tip is not contained in the local HEAD — a merged change is
+# then not active here (LYS-726: a Rex driver merged on GitHub but not pulled
+# made a Rex dispatch fall through to t3code). Plus one `note:` when the kit is
+# not on that default branch. It never blocks or changes a launch: stdout and
+# the exit code are untouched, and any error in the check is silent (also when
+# offline, when KIT_ROOT is not its own git checkout, or there is no origin).
+# It changes nothing in the kit: `git ls-remote` for the remote tip (no fetch,
+# no ref update), local objects for the count — when the remote tip has not
+# been fetched the count is unknown and the warning says "behind" without a
+# number. The lookup is cut off after FLEET_KIT_CHECK_SECS (default 5,
+# decimal, 0 disables the check): it runs in its own process group, killed
+# whole at the limit, with no terminal and no credential prompts.
 #
 # Usage:
 #   launch-worker.sh \
@@ -79,6 +95,97 @@ source "$KIT_ROOT/t3/t3.env"
 
 # shellcheck source=../drivers/_contract.sh
 source "$KIT_ROOT/drivers/_contract.sh"
+
+# Validated before anything else happens, read as base 10 (08 is 8).
+KIT_CHECK_SECS="${FLEET_KIT_CHECK_SECS:-5}"
+if [[ ! "$KIT_CHECK_SECS" =~ ^[0-9]{1,3}$ ]]; then
+    echo "error: FLEET_KIT_CHECK_SECS must be a whole number of seconds (0-999, 0 disables the stale-kit check), got '$KIT_CHECK_SECS'. Nothing was created." >&2
+    exit 2
+fi
+KIT_CHECK_SECS=$((10#$KIT_CHECK_SECS))
+
+# kit_ls_remote SECS DIR — `git ls-remote --symref origin HEAD` of DIR on
+# stdout, bounded: the git process group (git, ssh, remote helpers) gets its
+# own session — no controlling terminal, so ssh cannot prompt — and is killed
+# whole with SIGKILL after SECS seconds (macOS has no `timeout`; python3 is
+# already a kit dependency). Non-zero on timeout or any failure.
+# shellcheck disable=SC2016
+KIT_LS_REMOTE_PY='
+import os, signal, subprocess, sys
+secs, root = int(sys.argv[1]), sys.argv[2]
+cmd = ["git", "-C", root, "-c", "credential.interactive=false", "ls-remote", "--symref", "origin", "HEAD"]
+try:
+    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+except OSError:
+    sys.exit(1)
+try:
+    out, _ = p.communicate(timeout=secs)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    try:
+        p.stdout.close()
+        p.wait(timeout=2)
+    except Exception:
+        pass
+    sys.exit(124)
+if p.returncode != 0:
+    sys.exit(1)
+sys.stdout.write(out.decode("utf-8", "replace"))
+'
+kit_ls_remote() {
+    GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never GIT_ASKPASS=false SSH_ASKPASS=false SSH_ASKPASS_REQUIRE=never \
+        python3 -c "$KIT_LS_REMOTE_PY" "$1" "$2" 2>/dev/null
+}
+
+# kit_stale_check SECS — the stale-kit warning (header). Its only output is
+# the note / warning lines, written to fd 3; returns 0 whatever happens. Call
+# it in a subshell with fd 3 on stderr and its own stdout and stderr
+# discarded (isolate_git changes the environment; a stray error stays silent).
+kit_stale_check() {
+    local secs="$1" phys top out def tip head cur behind ahead fix
+    [[ "$secs" -gt 0 ]] || return 0
+    isolate_git
+    phys="$(cd "$KIT_ROOT" 2>/dev/null && pwd -P)" || return 0
+    top="$(git -C "$KIT_ROOT" rev-parse --show-toplevel 2>/dev/null)" || return 0
+    [[ -n "$top" && "$(cd "$top" 2>/dev/null && pwd -P)" == "$phys" ]] || return 0
+    git -C "$KIT_ROOT" config --get remote.origin.url >/dev/null 2>&1 || return 0
+    head="$(git -C "$KIT_ROOT" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)" || return 0
+    out="$(kit_ls_remote "$secs" "$KIT_ROOT")" || return 0
+    tip="$(awk -F'\t' '$2 == "HEAD" && $1 !~ /^ref: / { print $1; exit }' <<<"$out")"
+    [[ "$tip" =~ ^[0-9a-f]{40}$ || "$tip" =~ ^[0-9a-f]{64}$ ]] || return 0
+    def="$(awk -F'\t' '$2 == "HEAD" && $1 ~ /^ref: refs\/heads\// { sub(/^ref: refs\/heads\//, "", $1); print $1; exit }' <<<"$out")"
+    if [[ -z "$def" ]]; then
+        def="$(git -C "$KIT_ROOT" symbolic-ref -q --short refs/remotes/origin/HEAD 2>/dev/null)" || def=""
+        def="${def#origin/}"
+    fi
+    [[ -n "$def" ]] || def=HEAD
+    cur="$(git -C "$KIT_ROOT" symbolic-ref -q --short HEAD 2>/dev/null)" || cur=""
+    if [[ "$cur" != "$def" ]]; then
+        echo "note: the fleet kit $KIT_ROOT is on ${cur:+branch }${cur:-a detached HEAD}, not origin's default branch $def; checking it against origin/$def." >&3
+    fi
+    [[ "$tip" != "$head" ]] || return 0
+    if git -C "$KIT_ROOT" cat-file -e "${tip}^{commit}" 2>/dev/null; then
+        git -C "$KIT_ROOT" merge-base --is-ancestor "$tip" "$head" 2>/dev/null && return 0
+        behind="$(git -C "$KIT_ROOT" rev-list --count "$head..$tip" 2>/dev/null)" || return 0
+        ahead="$(git -C "$KIT_ROOT" rev-list --count "$tip..$head" 2>/dev/null)" || ahead=0
+        [[ "$behind" =~ ^[0-9]+$ && "$behind" -gt 0 ]] || return 0
+        behind="is $behind commit(s) behind origin/$def"
+        [[ "$ahead" =~ ^[0-9]+$ && "$ahead" -gt 0 ]] && behind="$behind (and has $ahead local commit(s) not on it)"
+    else
+        behind="is behind origin/$def (commit count unknown: origin's tip is not fetched here)"
+    fi
+    if [[ -n "$cur" && "$cur" == "$def" ]]; then
+        fix="git -C $KIT_ROOT pull --ff-only"
+    else
+        fix="bring ${cur:-this HEAD} up to date with origin/$def (git -C $KIT_ROOT fetch origin, then merge or rebase), or run the kit from $def"
+    fi
+    echo "WARNING: FLEET KIT IS STALE — $KIT_ROOT $behind (local ${head:0:12}, origin ${tip:0:12}). A merged change is not active here. Fix: $fix" >&3
+    return 0
+}
 
 if [[ -n "${FLEET_BACKEND:-}" ]]; then
     BACKEND_SOURCE="explicit FLEET_BACKEND"
@@ -141,6 +248,10 @@ case "$TIER" in
     X)  INSTANCE="$T3_TIER_X_INSTANCE";  MODEL="$T3_TIER_X_MODEL" ;;
     *)  echo "error: tier must be T2, T3, or X (T0/T1 stay on the pi path, outside this script)" >&2; exit 2 ;;
 esac
+
+# Stale-kit warning (LYS-728): stderr only, before any driver output; never
+# changes stdout or the exit code.
+( kit_stale_check "$KIT_CHECK_SECS" ) 3>&2 >/dev/null 2>&1 </dev/null || true
 
 if [[ "$PLAN_ONLY" == 1 ]]; then
     echo "control-plane: $CONTROL_PLANE ($BACKEND_SOURCE)"
