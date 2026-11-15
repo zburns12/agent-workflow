@@ -118,11 +118,14 @@ scripts so they cannot drift.
    screen tail and what exists, with the `fleet-ctl.sh kill` line; record
    it and STOP, as for t3. A `FLEET_REX_SERVER` naming another host
    (`forge`, `NUC`) is refused: remote Rex workers are phase 2 of LYS-725.
-   Warnings to act on: `REX CLI VERSION DRIFT` / `REX API DRIFT` →
-   `bin/t3-bump.sh check`; `REX SERVER OLDER THAN CLI` → restarting the
-   Rex server (Rex > Settings > Server) between dispatches is recommended,
-   but status still works; `REX SERVER HAS NO program_status` → restart it,
-   because until then state reads only working/dead.
+   Warnings to act on: `REX API DRIFT` (a method the driver calls was
+   removed or its inputs changed) → `bin/t3-bump.sh check` and tell Zach;
+   `REX SERVER HAS NO program_status` → restart the Rex server, because
+   until then state reads only working/dead. A new Rex version alone prints
+   nothing (the beta updates daily; the version is not pinned, LYS-727). A
+   `note: … older than the CLI` line means restart Rex from the app
+   (Settings > Server) between dispatches when it suits — status still
+   works. The fingerprint does not catch a method that behaves differently.
 
    **cmux path** — the script cuts the worktree via `dispatch.sh` and
    prints the worktree path and the model pin; the launch itself is yours:

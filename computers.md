@@ -57,29 +57,46 @@ non-interactive-ready is skipped quietly).
   re-verify the state table in `drivers/herdr.sh` against upstream.
 - Between bumps, `drivers/herdr.sh spawn` prints `HERDR VERSION DRIFT`
   (never a refusal) when the installed herdr differs from the pin.
-## Rex pin and the server/CLI skew (LYS-725)
+## Rex pin and the server/CLI skew (LYS-725, LYS-727)
 
-- **Pinned Rex:** CLI `0.1.0-preview.18`, API revision 13, plus a sha256 of the
-  schemas of the server API methods the driver uses — `drivers/rex.env`
-  (also `REX_MIN_STATUS_API_REVISION=7`, the lowest revision KNOWN to have
-  `program_status` — an observed lower bound, not a proven minimum; below 7
-  is unverified).
+- **No version pin — a compatibility record.** `drivers/rex.env` holds a
+  sha256 of the schemas of the server API methods the driver calls
+  (`REX_API_SHA256`; `REX_API_METHODS` in `drivers/_contract.sh`) and
+  `REX_MIN_STATUS_API_REVISION=7`, the lowest revision KNOWN to have
+  `program_status` (an observed lower bound, not a proven minimum; below 7
+  is unverified). The fingerprint and the presence of `program_status` are
+  the check: `drivers/rex.sh spawn` warns loudly (`REX API DRIFT`,
+  `REX SERVER HAS NO program_status`; never a refusal) and
+  `bin/t3-bump.sh check` reports them as rex DRIFT.
+- **The version is information.** Rex Beta.app updates itself about daily
+  and has no release channel, so a version cannot be held; a warning that
+  fired on every update (the old `REX CLI VERSION DRIFT`, LYS-727) was noise
+  that shared a channel with real breaks. `REX_VERIFIED_VERSION` /
+  `REX_VERIFIED_API_REVISION` only record the build the fingerprint was last
+  taken on (`0.1.0-preview.18`, API revision 13). Revisit a version pin when
+  Rex has a release channel.
+- **The limit:** the fingerprint catches a method the driver calls being
+  removed or its inputs changing. It does NOT catch a method that keeps its
+  schema but behaves differently — that only shows in the self-test or a
+  live dispatch.
 - **The skew:** Rex Beta.app updates the CLI inside its bundle on its own, but
   the local server is a launchd job owned by the app and keeps running the
   build it started with until it is restarted. On 2026-11-13 the MacBook's
   server (0.0.1793047680-g2db882, API revision 7, started 2026-10-28) was
-  older than its CLI (0.1.0-preview.18, API 13). Status reporting WORKS on
+  older than its CLI (0.1.0-preview.18, API 13) — with the SAME API
+  fingerprint (observed 2026-11-14). Status reporting WORKS on
   that server — it has `program_status`, and a live dispatch read `done`
   from it — so a restart is not required for `state`; it is RECOMMENDED, to
   clear the skew (Rex > Settings > Server, or quit and reopen Rex; this ends
-  running sessions — do it between dispatches). `drivers/rex.sh spawn` warns
-  `REX SERVER OLDER THAN CLI` and `bin/t3-bump.sh check` reports the skew as
-  rex drift. Only a server that truly lacks the method (`REX SERVER HAS NO
-  program_status`) limits `state` to working/dead.
-- **Weekly:** `bin/t3-bump.sh check` covers Rex too (pin vs CLI vs the local
-  server; skipped silently where no rex CLI exists). To move the pin: let the
-  app update, restart the server, then `bin/t3-bump.sh rex-to <version>` on a
-  branch.
+  running sessions — do it between dispatches). Spawn and `check` say so in
+  one `note:` line; it is never drift. Only a server that truly lacks the
+  method (`REX SERVER HAS NO program_status`) limits `state` to working/dead.
+- **Weekly:** `bin/t3-bump.sh check` covers Rex too (versions as notes;
+  program_status and the fingerprint against the local server; skipped
+  silently where no rex CLI exists). After a real API change: port
+  `drivers/rex.sh` to the new schemas, then `bin/t3-bump.sh rex-refresh` on a
+  branch (re-takes the fingerprint and the last-verified build from the
+  running local server, self-test, restores on red).
 - **Configured Rex hosts** (Rex's own host list, as of 2026-11-13; documented
   only, nothing here changes them): `forge` — reachable, API revision 10;
   `NUC` — connection refused.

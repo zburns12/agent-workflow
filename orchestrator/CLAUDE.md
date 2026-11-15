@@ -87,9 +87,12 @@ many T0–T2 subtasks — re-score each subtask individually.
    `bin/fleet-ctl.sh <op> <handle>` — supported for t3code, herdr and rex
    handles (`state` answers working | blocked | done | dead; `done` is a
    claim to verify), unsupported (exit 3) for cmux, which you read with
-   `cmux read-screen`. A `T3 VERSION DRIFT`, `HERDR VERSION DRIFT` or
-   `REX … DRIFT` warning at launch means run `bin/t3-bump.sh check` and tell Zach; it
-   does not block the launch.
+   `cmux read-screen`. A `T3 VERSION DRIFT`, `HERDR VERSION DRIFT`,
+   `REX API DRIFT` or `REX SERVER HAS NO program_status` warning at launch
+   means run `bin/t3-bump.sh check` and tell Zach; it does not block the
+   launch. Rex has no version pin (the beta updates daily, LYS-727): a new
+   Rex version prints nothing, and a server older than its CLI is a single
+   `note:` line (restart Rex from the app between dispatches).
    herdr backend (LYS-699/700 audition): only with an explicit
    `FLEET_BACKEND=herdr` — it is never auto-detected. It does the full
    launch (worktree + agent in a pane of herdr session `fleet`, override
