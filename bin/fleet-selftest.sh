@@ -404,6 +404,57 @@ FLEET_BACKEND=mock "$SB_LW" "${LAUNCH_ARGS[@]}" --plan >/dev/null 2>"$WORK/knogi
 [[ ! -s "$WORK/knogit.err" ]] || fail "sandbox kit without .git printed: $(cat "$WORK/knogit.err")"
 ok "unreachable origin, hanging origin (FLEET_KIT_CHECK_SECS=1: returned in ${KHANG_MS} ms, remote process killed), no origin, a kit copy inside another checkout, a kit without .git -> silent, stdout and exit unchanged"
 
+# FOLLOWUP-1 #2: a launcher cancelled while ls-remote stalls leaves no git /
+# transport behind (the wrapper kills the process group on every exit path).
+git -C "$SBK" config protocol.ext.allow always
+git -C "$SBK" remote set-url origin "ext::$WORK/khang.sh"
+: > "$WORK/khang.pids"
+FLEET_KIT_CHECK_SECS=120 FLEET_BACKEND=mock "$SBK_LW" "${LAUNCH_ARGS[@]}" --plan >/dev/null 2>&1 &
+KLPID=$!
+for _ in $(seq 1 100); do [[ -s "$WORK/khang.pids" ]] && break; sleep 0.05; done
+KHPID="$(head -1 "$WORK/khang.pids")"
+[[ -n "$KHPID" ]] && kill -0 "$KHPID" 2>/dev/null || { kill "$KLPID" 2>/dev/null; fail "control: the hanging remote never started"; }
+kill -TERM "$KLPID"
+wait "$KLPID" 2>/dev/null || true
+for _ in $(seq 1 40); do kill -0 "$KHPID" 2>/dev/null || break; sleep 0.05; done
+if kill -0 "$KHPID" 2>/dev/null; then kill "$KHPID" 2>/dev/null; fail "SIGTERM to the launcher left the hanging remote (pid $KHPID) running"; fi
+# A SIGINT straight to the wrapper's process group (Ctrl-C in a terminal) too.
+: > "$WORK/khang.pids"
+( set -m; FLEET_KIT_CHECK_SECS=120 FLEET_BACKEND=mock "$SBK_LW" "${LAUNCH_ARGS[@]}" --plan >/dev/null 2>&1 & echo $! > "$WORK/kint.pid"; wait ) &
+KSUB=$!
+for _ in $(seq 1 100); do [[ -s "$WORK/khang.pids" && -s "$WORK/kint.pid" ]] && break; sleep 0.05; done
+KHPID="$(head -1 "$WORK/khang.pids")"; KIPID="$(cat "$WORK/kint.pid")"
+[[ -n "$KHPID" ]] && kill -0 "$KHPID" 2>/dev/null || fail "control: the hanging remote never started (SIGINT case)"
+kill -INT -- "-$KIPID" 2>/dev/null || fail "could not signal the launcher's process group"
+wait "$KSUB" 2>/dev/null || true
+for _ in $(seq 1 40); do kill -0 "$KHPID" 2>/dev/null || break; sleep 0.05; done
+if kill -0 "$KHPID" 2>/dev/null; then kill "$KHPID" 2>/dev/null; fail "SIGINT to the launcher's group left the hanging remote (pid $KHPID) running"; fi
+git -C "$SBK" config --unset protocol.ext.allow
+git -C "$SBK" remote set-url origin "$WORK/kit-origin.git"
+ok "launcher cancelled (SIGTERM to it; SIGINT to its process group) while ls-remote hangs -> the remote process is gone within 2 s"
+# FOLLOWUP-1 #1: a partial-clone kit never lazily fetches during --plan.
+git -C "$WORK/kit-origin.git" config uploadpack.allowFilter true
+git -C "$WORK/kit-origin.git" config uploadpack.allowAnySHA1InWant true
+git clone -q --filter=blob:none "file://$WORK/kit-origin.git" "$WORK/kit-partial" 2>/dev/null || fail "could not build a partial clone"
+[[ "$(git -C "$WORK/kit-partial" config --get remote.origin.promisor)" == true ]] || fail "control: kit-partial is not a partial clone"
+kg "$WORK/kit-upstream" pull -q --rebase origin main 2>/dev/null || true
+kg "$WORK/kit-upstream" commit -q --allow-empty -m "merged change after the partial clone"
+git -C "$WORK/kit-upstream" push -q origin main
+PTIP="$(git -C "$WORK/kit-upstream" rev-parse HEAD)"
+kit_objs() { ( cd "$1/.git/objects" && find . -type f | LC_ALL=C sort | xargs shasum ); }
+# Control: without GIT_NO_LAZY_FETCH, cat-file of the missing tip DOES fetch.
+cp -R "$WORK/kit-partial" "$WORK/kit-partial-control"
+CB="$(kit_objs "$WORK/kit-partial-control")"
+git -C "$WORK/kit-partial-control" cat-file -e "${PTIP}^{commit}" 2>/dev/null || true
+[[ "$(kit_objs "$WORK/kit-partial-control")" != "$CB" ]] || fail "control: cat-file in the partial clone did not lazy-fetch — this check proves nothing"
+rm -rf "$WORK/kit-partial-control"
+PB="$(kit_objs "$WORK/kit-partial")"
+rc=0; FLEET_BACKEND=mock "$WORK/kit-partial/bin/launch-worker.sh" "${LAUNCH_ARGS[@]}" --plan >/dev/null 2>"$WORK/kpartial.err" || rc=$?
+[[ $rc -eq 0 && "$(kit_objs "$WORK/kit-partial")" == "$PB" ]] || fail "partial-clone kit --plan (exit $rc) added objects or packs to the kit"
+grep -q "^WARNING: FLEET KIT IS STALE — $WORK/kit-partial is behind origin/main (commit count unknown" "$WORK/kpartial.err" \
+    || fail "partial-clone kit: expected 'behind' without a count: $(cat "$WORK/kpartial.err")"
+ok "partial-clone kit (blob:none) behind its origin -> 'behind' (count unknown), and --plan adds no objects or packs (control: plain cat-file lazy-fetches there)"
+
 echo "== 7. prompt / state / output / kill via fleet-ctl.sh" >&2
 MOCK_STATE="$FLEET_MOCK_DIR/${HANDLE#mock:}/state"
 expect_state() {

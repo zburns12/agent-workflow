@@ -64,11 +64,13 @@
 # the exit code are untouched, and any error in the check is silent (also when
 # offline, when KIT_ROOT is not its own git checkout, or there is no origin).
 # It changes nothing in the kit: `git ls-remote` for the remote tip (no fetch,
-# no ref update), local objects for the count — when the remote tip has not
+# no ref update), local objects only for the count (GIT_NO_LAZY_FETCH=1, so a
+# partial clone never lazily fetches) — when the remote tip has not
 # been fetched the count is unknown and the warning says "behind" without a
 # number. The lookup is cut off after FLEET_KIT_CHECK_SECS (default 5,
 # decimal, 0 disables the check): it runs in its own process group, killed
-# whole at the limit, with no terminal and no credential prompts.
+# whole at the limit or when the launcher is cancelled, with no terminal and
+# no credential prompts.
 #
 # Usage:
 #   launch-worker.sh \
@@ -107,38 +109,66 @@ KIT_CHECK_SECS=$((10#$KIT_CHECK_SECS))
 # kit_ls_remote SECS DIR — `git ls-remote --symref origin HEAD` of DIR on
 # stdout, bounded: the git process group (git, ssh, remote helpers) gets its
 # own session — no controlling terminal, so ssh cannot prompt — and is killed
-# whole with SIGKILL after SECS seconds (macOS has no `timeout`; python3 is
-# already a kit dependency). Non-zero on timeout or any failure.
+# whole with SIGKILL on EVERY exit path of the wrapper (macOS has no
+# `timeout`; python3 is already a kit dependency): the SECS deadline, a
+# SIGTERM / SIGINT / SIGHUP to the wrapper, or the launcher ($$, polled every
+# 0.2 s) having died — a launcher killed while ls-remote stalls never leaves
+# git or its transport running without a deadline (FOLLOWUP-1 #2). Non-zero
+# on timeout, cancellation or any failure.
 # shellcheck disable=SC2016
 KIT_LS_REMOTE_PY='
-import os, signal, subprocess, sys
-secs, root = int(sys.argv[1]), sys.argv[2]
+import os, signal, subprocess, sys, time
+secs, root, watch = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
 cmd = ["git", "-C", root, "-c", "credential.interactive=false", "ls-remote", "--symref", "origin", "HEAD"]
+def cancelled(signum, frame):
+    raise SystemExit(128 + signum)
+for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    signal.signal(sig, cancelled)
+p = None
+rc = 1
 try:
     p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                          stderr=subprocess.DEVNULL, start_new_session=True)
+    deadline = time.monotonic() + secs
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            rc = 124
+            break
+        try:
+            out, _ = p.communicate(timeout=min(0.2, left))
+        except subprocess.TimeoutExpired:
+            if watch > 1:
+                try:
+                    os.kill(watch, 0)
+                except ProcessLookupError:
+                    rc = 125
+                    break
+                except OSError:
+                    pass
+            continue
+        if p.returncode == 0:
+            sys.stdout.write(out.decode("utf-8", "replace"))
+            rc = 0
+        break
 except OSError:
-    sys.exit(1)
-try:
-    out, _ = p.communicate(timeout=secs)
-except subprocess.TimeoutExpired:
-    try:
-        os.killpg(p.pid, signal.SIGKILL)
-    except OSError:
-        pass
-    try:
-        p.stdout.close()
-        p.wait(timeout=2)
-    except Exception:
-        pass
-    sys.exit(124)
-if p.returncode != 0:
-    sys.exit(1)
-sys.stdout.write(out.decode("utf-8", "replace"))
+    rc = 1
+finally:
+    if p is not None:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            p.stdout.close()
+            p.wait(timeout=2)
+        except Exception:
+            pass
+sys.exit(rc)
 '
 kit_ls_remote() {
     GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never GIT_ASKPASS=false SSH_ASKPASS=false SSH_ASKPASS_REQUIRE=never \
-        python3 -c "$KIT_LS_REMOTE_PY" "$1" "$2" 2>/dev/null
+        python3 -c "$KIT_LS_REMOTE_PY" "$1" "$2" "$$" 2>/dev/null
 }
 
 # kit_stale_check SECS — the stale-kit warning (header). Its only output is
@@ -155,6 +185,11 @@ kit_stale_check() {
     git -C "$KIT_ROOT" config --get remote.origin.url >/dev/null 2>&1 || return 0
     head="$(git -C "$KIT_ROOT" rev-parse -q --verify 'HEAD^{commit}' 2>/dev/null)" || return 0
     out="$(kit_ls_remote "$secs" "$KIT_ROOT")" || return 0
+    # Every git command from here on is strictly local: in a partial clone,
+    # cat-file / merge-base / rev-list on a missing object would otherwise
+    # lazily fetch it from the promisor remote — an object-store write during
+    # --plan, outside the time bound (FOLLOWUP-1 #1).
+    export GIT_NO_LAZY_FETCH=1
     tip="$(awk -F'\t' '$2 == "HEAD" && $1 !~ /^ref: / { print $1; exit }' <<<"$out")"
     [[ "$tip" =~ ^[0-9a-f]{40}$ || "$tip" =~ ^[0-9a-f]{64}$ ]] || return 0
     def="$(awk -F'\t' '$2 == "HEAD" && $1 ~ /^ref: refs\/heads\// { sub(/^ref: refs\/heads\//, "", $1); print $1; exit }' <<<"$out")"
