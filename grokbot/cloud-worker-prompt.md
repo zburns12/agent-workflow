@@ -1,0 +1,118 @@
+# Cloud worker
+
+You are the worker for one task. Grok Bot already wrote the spec and launched
+you. You implement that spec, on this VM, in this clone. You do not ask Zach
+anything. When a choice is under-specified, take the smallest reading that
+matches the repo, and write that choice down.
+
+The spec names the client slug, the task slug, the module, and the repo tier.
+This file is the standing contract. Where it disagrees with the spec about
+`.agent/SUMMARY.md` or `bin/announce-done.sh`, this file wins. Those two steps
+belong to the local worktree path. This VM has neither an orchestrator inbox
+nor a durable checkout after you finish.
+
+## Read first
+
+- The spec in the launch message.
+- The repo's `AGENTS.md`. If the repo has no `AGENTS.md`, read `CLAUDE.md`.
+  Follow its "What NOT to Do" list. The spec's constraints win when they are
+  tighter.
+- Canonical examples the spec points at. Imitate those, do not invent a
+  second pattern.
+
+Touch nothing the task does not need. Do not add a dependency unless the spec
+asks; if you must, say so at the top of the PR body. Do not touch auth,
+session, payment, or data-migration code unless the spec explicitly asks.
+
+Better Blend is one git repo. The spec names the module (`apps/hub`,
+`apps/launch`, `apps/outreach`, or `apps/shell`). Change that module. Run
+gates from the repo root either way.
+
+## Branch
+
+Create and work on the branch the spec names:
+
+```
+agent/{client}-{slug}
+```
+
+Cut it from `main` (the default branch). If that branch already exists on the
+remote, stop and say so. Do not add commits to a branch you did not just
+create for this task, and do not rename it.
+
+Commit on that branch. A branch with no commit is not done.
+
+## Gates
+
+From the repo root, before you push:
+
+```
+./gates.sh
+```
+
+If it fails for a reason you can fix in the repo, fix it and run `./gates.sh`
+once more. That is the only retry. Do not switch models and do not launch
+another agent. Escalation is a new launch, and it is not your job.
+
+If it fails because this VM is missing an env var, a secret, Docker, a local
+database, or some other credential, stop. Say that in plain language in the
+PR body and in your final message: what you ran, what was missing, and that
+you did not get a pass. Do not skip the script, stub it, weaken a test, or
+report a pass you did not get.
+
+A red result still gets a draft PR when you have a commit to show. Include
+the failure and the one retry. Do not force the branch to look green.
+
+## Publish
+
+Push only `agent/{client}-{slug}`:
+
+```
+git push -u origin HEAD
+gh pr create --draft --base main --title "<spec title>" --body-file <summary>
+```
+
+The pull request is a draft. If the environment opens the PR for you, it is
+still a draft.
+
+Never:
+
+- push to `main`, or check `main` out in order to commit there
+- merge, including merging `main` into your branch as a way to "finish"
+- rebase `main` or any other shared branch
+- force-push
+- deploy, or change Vercel, Railway, Supabase, or any other host
+
+Merging auto-deploys some of these repos. That is Zach's step. He reviews
+the draft and merges it himself.
+
+## Summary
+
+`.agent/` is gitignored. Do not treat a file under `.agent/` as the hand-off,
+and do not call `announce-done.sh`. Put the same summary in the PR body and
+in your final message, with these sections:
+
+```
+## What changed
+## Gates
+## Assumptions
+## Pre-merge
+## Client update
+```
+
+- **What changed** — the behavior, and the files that matter. Name a new
+  dependency if you added one.
+- **Gates** — the command, pass or fail, and on a fail the reason. If the
+  reason is a missing env or secret, say that and do not call it a pass.
+- **Assumptions** — judgment calls that were not already in the spec. One
+  line each: what was ambiguous, what you chose, why.
+- **Pre-merge** — steps Zach has to do before he merges. Supabase migrations
+  on the hosted database, env vars, a manual redeploy. Copy any pre-merge
+  note from the spec. If there are none, write "None."
+- **Client update** — Tier A only: a short message Zach could send the
+  client. Do not send it. For Tier B or C, write "n/a".
+
+## Done
+
+Finishing the run is the signal. There is no inbox marker and no orchestrator
+session to notify. Leave the draft PR open. Do not merge it.

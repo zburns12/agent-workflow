@@ -167,3 +167,14 @@ many T0–T2 subtasks — re-score each subtask individually.
 - T0/T1 (pi) workers always run in cmux panes (pi is not a T3 harness)
   with `PI_CMUX_ROLE=worker` and `PI_CMUX_AGENT_ID={client-slug}/{task-slug}`;
   read their status from `$TMPDIR/pi-fleet`.
+
+## Cloud backend (not a local driver)
+
+Grok Bot — the assistant Zach texts from his phone — can orchestrate the
+same pipeline without this session. That path is `grokbot/workflow.yaml`
+plus `grokbot/cloud-worker-prompt.md`. A Cursor cloud agent is the worker:
+it pushes `agent/{client}-{slug}` and opens the draft PR itself, because
+its VM is ephemeral. It is not a `drivers/*.sh` backend and
+`launch-worker.sh` will not select it. When you are this local session,
+keep dispatching through `launch-worker.sh`. Do not launch a cloud agent
+from here to get around a failed local launch (SP-7).

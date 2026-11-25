@@ -42,6 +42,14 @@ only on sessions the driver launched (a launch record per session under
 `~/.local/state/fleet-rex`); `kill` closes the worker's block and removes the
 session only when it is then empty. Pin: `drivers/rex.env`.
 
+**Grok Bot + Cursor cloud agents (phone path).** Not a fifth driver. Zach
+texts an ask; Grok Bot writes the spec and launches a Cursor cloud agent on
+the client's GitHub repo. The agent pushes `agent/{client}-{slug}` and opens
+a draft PR from its own VM. There is no local worktree, so
+`bin/launch-worker.sh` will not select this path and it is not in
+`FLEET_BACKENDS`. Source of truth: `grokbot/workflow.yaml`. Flow:
+`grokbot/README.md`.
+
 Everything for Zach's agentic development system: per-repo agent standards
 (formerly phase 1), and the dispatch/intake fleet machinery (formerly
 phase 2). Kit directories were promoted to the repo root in the 2026-08
@@ -74,7 +82,11 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   handle format, exit codes, launch-path guard); `herdr.env` is the herdr
   version / protocol / API-schema pin, `rex.env` the Rex CLI version / API
   revision / API-fingerprint pin; `rex-status.sh` + `rex-claude-settings.json`
-  are the OSC 7501 status hooks a Rex claude worker runs
+  are the OSC 7501 status hooks a Rex claude worker runs. The Grok Bot cloud
+  path is intentionally not a driver; `drivers/_contract.sh` says why.
+- `grokbot/` — phone orchestrator: `workflow.yaml` (Linear states, clients,
+  review policy, digest), `cloud-worker-prompt.md` (appended to every Cursor
+  cloud-agent launch), `README.md` (day / evening / close-out)
 - `gates.sh` — this kit's own gates: syntax checks + the driver self-test
 - `ci/agent-ci.yml` — CI for agent-written branches; install at
   `.github/workflows/agent-ci.yml` per repo, trimmed per tier
