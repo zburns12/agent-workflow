@@ -58,7 +58,9 @@ scripts so they cannot drift.
    terminal (`REX_BLOCK` or `REX_SESSION`; `REX_SERVER` alone is not one) → rex,
    cmux environment (`CMUX_WORKSPACE_ID`) → cmux, T3 Code environment →
    t3code; else t3code (a failed launch on that default adds one
-   `chosen by DEFAULT` line naming `FLEET_BACKEND`). Rex is checked first
+   `chosen by DEFAULT` line naming `FLEET_BACKEND` — a likely cause, not
+   leave to retry: the denial protocol still applies, and an explicit-backend
+   relaunch waits for Zach after the failed launch's leftovers are cleaned up). Rex is checked first
    because Rex terminals can carry stale `CMUX_*` variables from the
    shell that started the Rex server. Add `--plan` to print the resolved plane / backend
    / repo / tier / model without launching. Both real planes give the same

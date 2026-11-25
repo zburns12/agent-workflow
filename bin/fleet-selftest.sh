@@ -734,6 +734,7 @@ grep -qx 'handle: t3code:thread-stub-4' <<<"$SPAWN3" || fail "default failed spa
 grep -q 'PROVIDER-layer — provider exploded' "$WORK/t3deffail.err" || fail "default failure lost its triage: $(cat "$WORK/t3deffail.err")"
 [[ "$(grep -c 'chosen by DEFAULT, not selected' "$WORK/t3deffail.err")" == 1 ]] \
     && grep -q 'FLEET_BACKEND=<backend>' "$WORK/t3deffail.err" \
+    && ! grep 'chosen by DEFAULT' "$WORK/t3deffail.err" | grep -qi 'relaunch' \
     || fail "default failure lacks exactly one default note naming FLEET_BACKEND: $(cat "$WORK/t3deffail.err")"
 diff <(grep -v 'chosen by DEFAULT' "$WORK/t3deffail.err" | sed 's/thread-stub-4/T/g; s/t3deffail/S/g; s/wt4/W/g') \
      <(sed 's/thread-stub-3/T/g; s/t3fail/S/g; s/wt3/W/g' "$WORK/t3fail.err") >/dev/null \

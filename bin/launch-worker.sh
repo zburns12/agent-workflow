@@ -16,7 +16,9 @@
 #      cmux; T3 Code env (__CFBundleIdentifier com.t3tools.t3code) -> t3code
 #   4. default t3code — when a launch on this default fails, one stderr line
 #      says t3code was a default, not a selection, and names FLEET_BACKEND
-#      (LYS-737)
+#      (LYS-737). The note covers driver failures (and the driver-contract
+#      check) only: usage errors that exit before the driver runs get none,
+#      since the backend choice cannot cause them.
 # Rex is checked FIRST of the environment signals. Rex sets REX_BLOCK (the
 # pane's ID) in each terminal it opens; Rex 0.1.0-preview.23 does NOT set
 # REX_SESSION (LYS-737), which is still honoured when a caller exports it.
@@ -255,7 +257,7 @@ fi
 # output; never changes it, stdout or the exit code.
 default_backend_note() {
     [[ "$BACKEND_DEFAULTED" == 1 ]] || return 0
-    echo "note: backend $FLEET_BACKEND was chosen by DEFAULT, not selected — no FLEET_BACKEND, FLEET_CONTROL_PLANE, Rex, cmux or T3 Code environment was detected. If this launch was meant for another control plane, relaunch with FLEET_BACKEND=<backend> (t3code|cmux|herdr|rex)." >&2
+    echo "note: backend $FLEET_BACKEND was chosen by DEFAULT, not selected — no FLEET_BACKEND, FLEET_CONTROL_PLANE, Rex, cmux or T3 Code environment was detected. FLEET_BACKEND=<backend> (t3code|cmux|herdr|rex) selects one explicitly. That may explain this failure; any launch with an explicit backend comes only after whatever this failed launch left behind (as printed above) is dealt with." >&2
 }
 fleet_is_backend "$FLEET_BACKEND" \
     || { echo "error: FLEET_BACKEND must be one of: $FLEET_BACKENDS (got '$FLEET_BACKEND')" >&2; exit 2; }
