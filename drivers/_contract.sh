@@ -89,6 +89,15 @@
 # boundary: anyone can set the variable. Setting it by hand is a launch-path
 # violation under SP-7 just like calling ws-client.mjs or a provider CLI
 # directly.
+#
+# ── Grok Bot / Cursor cloud agents are not a backend ─────────────────────────
+# grokbot/ is the phone path: Grok Bot writes the spec and a Cursor cloud
+# agent implements it on an ephemeral VM, pushes agent/{client}-{slug}, and
+# opens a draft PR (grokbot/workflow.yaml, grokbot/cloud-worker-prompt.md).
+# It is deliberately absent from FLEET_BACKENDS. A drivers/cloud.sh no-op
+# would still be reached through bin/launch-worker.sh, which demands a local
+# repo and a spec file and then expects a worktree path — the wrong door.
+# Do not add "cloud" here unless a real local driver can honour spawn.
 
 FLEET_BACKENDS="t3code cmux herdr rex mock"
 
