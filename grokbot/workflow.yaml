@@ -1,18 +1,19 @@
 # grokbot/workflow.yaml — source of truth for the Grok Bot orchestrator.
 #
-# Grok Bot (the assistant Zach texts from his phone) writes the spec and
-# launches a Cursor cloud agent. The agent is the worker. This file is
-# declarative: there is no drivers/*.sh backend. Local dispatch
-# (bin/launch-worker.sh, drivers/_contract.sh) is a different path and does
-# not read this file.
+# Grok Bot (the assistant Zach texts from his phone) picks a model from the
+# models block, writes the spec at the spec-writer model, and launches a
+# Cursor cloud agent as the worker. This file is declarative: there is no
+# drivers/*.sh backend. Local dispatch (bin/launch-worker.sh,
+# drivers/_contract.sh) is a different path and does not read this file.
 #
 # Conventions this file follows:
 #   Linear states and labels  — orchestrator/linear-intake.md
 #   Spec rules and routing    — skills/spec-writer, orchestrator/CLAUDE.md
+#   Model pins                — t3/t3.env (workers), bin/codex-audit.sh (audit)
 #   Client → repo             — t3/clients.map (slugs) and orchestrator/CLAUDE.md
 #   Branches                  — agent/{client}-{slug}, same as launch-worker.sh
 #   Review / CI jobs          — templates/AGENTS.md.template, ci/agent-ci.yml,
-#                               skills/dispatch (codex-audit replaced here)
+#                               skills/dispatch (audit model stands in for codex)
 
 version: 1
 
@@ -77,18 +78,106 @@ spec_writer:
 routing:
   # orchestrator/CLAUDE.md rubric. Highest tier any axis demands wins.
   # Record clarity / blast / failure-cost and the resulting tier on the spec.
-  # Cursor cloud agents do not use the T2/T3/X model pins in t3/t3.env.
-  # The score is for the spec and the digest. There is no second launch:
-  # the worker's one gate retry is the only retry, then the draft PR waits
-  # for Zach. (Local dispatch can re-dispatch one model tier up. This path
-  # has no model ladder.)
+  # The model for that tier is models.workers. Repo tier A/B/C is a review
+  # level (models.repo_tiers), not a model.
   axes: [spec_clarity, blast_radius, failure_cost]
   tiers:
-    T0: mechanical, local pi only — not a cloud launch
-    T1: well-specified and low-risk, local pi only — not a cloud launch
+    T0: mechanical
+    T1: well-specified, low-risk
     T2: default implementer
     T3: architecture, security-sensitive, or Tier-A judgment
   cloud_launch: cursor_cloud_agent
+
+# Local pins, translated to Cursor cloud-agent ids.
+# t3/t3.env is the only worker pin file. t3code, cmux, herdr, and rex all
+# receive that pin from launch-worker.sh. None of them has its own model.
+# Claude pins are --model only: no effort / reasoning_effort anywhere in
+# drivers/ or bin/. The one effort flag in the kit is the audit's
+# model_reasoning_effort=high (bin/codex-audit.sh).
+models:
+  workers:
+    T0:
+      local: "pi, described as a local model; no slug in this kit"
+      id: claude-haiku-5-5
+      params: {}
+      assumption: "No pi model slug is pinned. Haiku is the smallest launchable id, for mechanical work."
+    T1:
+      local: "pi, MiniMax or GLM or DeepSeek; no slug in this kit"
+      id: composer-2.5
+      params: {}
+      assumption: "Those families are not launchable here. composer-2.5 keeps T1 off Sonnet, which is the T2 pin."
+    T2:
+      local: claude-sonnet-5-5
+      provider: claudeAgent
+      id: claude-sonnet-5-5
+      params: {}
+    T3:
+      local: claude-opus-5-5
+      provider: claudeAgent
+      id: claude-opus-5-5
+      params: {}
+    X:
+      # Not an implementer. launch-worker.sh --tier X starts the codex
+      # provider with this pin; the dispatch skill uses that lane as the
+      # cross-vendor reviewer. See audit.
+      local: gpt-6-astra
+      provider: codex
+      id: gpt-5.6-sol
+      params:
+        reasoning: high
+  roles:
+    spec_writer:
+      # The skill runs inside the orchestrator session. README: "a Claude
+      # Code session on Opus". No --model and no effort on that session.
+      local: "Opus session, no slug"
+      id: claude-opus-5-5
+      params: {}
+      assumption: "The session is named Opus, not a slug. claude-opus-5-5 is the kit's only Opus pin (the T3 worker)."
+    closeout:
+      # bin/closeout.sh is bash. It deletes a worktree and a branch. The
+      # judgment around it is the same Opus session. Cloud close-out still
+      # has no model for the branch delete.
+      local: "Opus session for the judgment; closeout.sh has no model"
+      id: claude-opus-5-5
+      params: {}
+      assumption: "Same slug assumption as spec_writer. The delete itself stays model-free."
+  audit:
+    # Different vendor from the implementer. That split is the point
+    # (bin/codex-audit.sh, patches/t3-control-plane-migration.md).
+    local_model: gpt-6-astra
+    local_param: model_reasoning_effort=high
+    also_accepted_locally: [gpt-6.1-sol, gpt-5.6-sol]
+    id: gpt-5.6-sol
+    params:
+      reasoning: high
+    assumption: "gpt-6-astra is not a Cursor cloud id. gpt-5.6-sol is the accepted substitute named in bin/codex-audit.sh. The high effort is the real flag, not a guess. gpt-5.3-codex was not used: the kit's accepted stand-ins are the sol models."
+  # One step up after the worker's single gate retry, with the failure
+  # attached. Then stop. orchestrator/CLAUDE.md and skills/dispatch.
+  # X is not on this ladder.
+  escalation:
+    - {from: T0, to: T1}
+    - {from: T1, to: T2}
+    - {from: T2, to: T3}
+  escalation_max_steps: 1
+  escalation_above_T3: leave_for_zach
+  repo_tiers:
+    A:
+      selects_model: false
+      blast_floor: T3
+      review: audit
+    B:
+      selects_model: false
+      blast_floor: T2
+      review: diff_digest
+      diff_digest_model: spec_writer
+      diff_digest_assumption: "No W3-lite model is pinned (README Phase 3). The digest is the orchestrator session."
+    C:
+      selects_model: false
+      blast_floor: T0
+      review: none
+  # Dispatch verify step 2b: the cross-vendor pass also runs when the diff
+  # touches these, even if the repo tier is not A.
+  audit_also_when: [auth, data, payments, migrations]
 
 cloud_agent:
   prompt: grokbot/cloud-worker-prompt.md
@@ -113,12 +202,14 @@ cloud_agent:
 review_policy:
   # Repo tier from AGENTS.md. Client-intake work is Tier A regardless
   # (orchestrator/CLAUDE.md). CI job ids match ci/agent-ci.yml.
-  # grok_bot_diff_audit replaces bin/codex-audit.sh. There is no local
-  # worktree to re-run, and the VM is gone when review starts.
+  # Tier A cross-check is models.audit (the OpenAI reviewer), not Grok Bot
+  # re-reading its own worker's diff. Grok Bot launches that model, checks
+  # the verdict against the source, and reads CI. The worker VM is already
+  # gone, so the audit runs on the PR diff.
   A:
     require_ci: [gates, secrets, deps, sast]
     require_preview: true
-    cross_check: grok_bot_diff_audit
+    cross_check: audit
     draft_client_update: true
     flag_before_merge: [supabase_migration, auth_change, payment_change, env_var_required]
   B:

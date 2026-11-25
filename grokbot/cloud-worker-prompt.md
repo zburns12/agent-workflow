@@ -51,7 +51,8 @@ From the repo root, before you push:
 ```
 
 If it fails for a reason you can fix in the repo, fix it and run `./gates.sh`
-once more. That is the only retry.
+once more. That is the only retry. Do not switch models and do not launch
+another agent. Escalation is a new launch, and it is not your job.
 
 If it fails because this VM is missing an env var, a secret, Docker, a local
 database, or some other credential, stop. Say that in plain language in the
