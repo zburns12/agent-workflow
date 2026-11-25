@@ -63,7 +63,7 @@ unset FLEET_BACKEND FLEET_CONTROL_PLANE FLEET_DRIVER_CALLER
 # inside a Rex terminal or a fleet worker), and a rex CLI that does not exist
 # unless a section sets its own fake. A worker's FLEET_REX_TTY would otherwise
 # let the hook tests write into the worker's own terminal.
-unset REX_SESSION REX_BLOCK REX_SERVER REX_CLIENT FLEET_REX_SERVER FLEET_REX_TTY FLEET_REX_HOOK \
+unset REX_SESSION REX_BLOCK REX_SERVER REX_CLIENT REX_BIN_DIR FLEET_REX_SERVER FLEET_REX_TTY FLEET_REX_HOOK \
     FLEET_REX_PERMISSION_MODE FLEET_REX_OUTPUT_LINES FLEET_REX_CONFIRM_SECS
 export FLEET_REX_BIN="$WORK/no-rex-here/rex" FLEET_REX_APP_BIN="$WORK/no-rex-here/rex-app"
 # Launch records (drivers/rex.sh) never go to ~/.local/state/fleet-rex from a test.
@@ -197,7 +197,30 @@ expect_backend rex    FLEET_BACKEND=rex
 expect_backend mock   FLEET_BACKEND=mock REX_SESSION=session:selftest
 expect_backend cmux   FLEET_BACKEND=cmux REX_SESSION=session:selftest
 expect_backend t3code FLEET_CONTROL_PLANE=t3 REX_SESSION=session:selftest
-expect_backend cmux   REX_BLOCK=block:only-block CMUX_SURFACE_ID=sf-selftest
+# LYS-737: Rex 0.1.0-preview.23 terminals set REX_BLOCK / REX_SERVER /
+# REX_BIN_DIR and no REX_SESSION; REX_BLOCK selects rex on its own. REX_SERVER
+# and REX_BIN_DIR are not signals (a CLI address anyone may export).
+RB=block:selftest RS=unix:///selftest/rex/server.sock
+expect_backend rex    REX_BLOCK=$RB REX_SERVER=$RS
+expect_backend rex    REX_BLOCK=$RB REX_SERVER=$RS CMUX_WORKSPACE_ID=ws-selftest CMUX_SURFACE_ID=sf-selftest
+expect_backend rex    REX_BLOCK=$RB REX_SERVER=$RS __CFBundleIdentifier=com.t3tools.t3code
+expect_backend rex    REX_BLOCK=$RB CMUX_SURFACE_ID=sf-selftest
+expect_backend t3code REX_SERVER=$RS
+expect_backend t3code REX_SERVER=$RS REX_BIN_DIR=/selftest/rex/bin
+expect_backend cmux   REX_SERVER=$RS CMUX_SURFACE_ID=sf-selftest
+expect_backend cmux   FLEET_BACKEND=cmux REX_BLOCK=$RB
+expect_backend t3code FLEET_CONTROL_PLANE=t3 REX_BLOCK=$RB
+# The control-plane line names the signal that fired.
+plan_source() {
+    env -u FLEET_BACKEND -u FLEET_CONTROL_PLANE -u CMUX_WORKSPACE_ID -u CMUX_SURFACE_ID \
+        -u __CFBundleIdentifier -u REX_SESSION -u REX_BLOCK "$@" \
+        "$SB_LW" "${LAUNCH_ARGS[@]}" --plan 2>/dev/null | sed -n 's/^control-plane: //p'
+}
+[[ "$(plan_source REX_BLOCK=$RB REX_SERVER=$RS)" == "rex (detected Rex environment (REX_BLOCK))" ]] \
+    || fail "REX_BLOCK control-plane line: '$(plan_source REX_BLOCK=$RB REX_SERVER=$RS)'"
+[[ "$(plan_source REX_SESSION=session:selftest REX_BLOCK=$RB)" == "rex (detected Rex environment (REX_SESSION))" ]] \
+    || fail "REX_SESSION control-plane line: '$(plan_source REX_SESSION=session:selftest REX_BLOCK=$RB)'"
+ok "control-plane line names the Rex signal that fired (REX_BLOCK / REX_SESSION)"
 mkdir -p "$WORK/rexplan"
 printf '#!/bin/sh\necho "rex invoked: $*" >> "%s/rexplan/calls"\nexit 0\n' "$WORK" > "$WORK/rexplan/rex"; chmod +x "$WORK/rexplan/rex"
 RPLAN="$(env -u FLEET_REX_PERMISSION_MODE FLEET_BACKEND=rex FLEET_REX_BIN="$WORK/rexplan/rex" "$SB_LW" "${LAUNCH_ARGS[@]}" --plan)" \
@@ -695,6 +718,32 @@ rc=0; SPAWN3="$(t3run env FLEET_BACKEND=t3code "$SB3/bin/launch-worker.sh" --cli
 grep -qx 'handle: t3code:thread-stub-3' <<<"$SPAWN3" || fail "degraded spawn did not record its handle: $SPAWN3"
 grep -q 'PROVIDER-layer — provider exploded' "$WORK/t3fail.err" || fail "no provider-layer triage: $(cat "$WORK/t3fail.err")"
 ok "spawn whose first run failed -> exit 1, handle still recorded, PROVIDER-layer triage"
+if grep -q 'chosen by DEFAULT' "$WORK/t3fail.err"; then fail "explicit FLEET_BACKEND=t3code failure printed the default note"; fi
+# LYS-737: the same failure on the DEFAULT backend (nothing explicit, nothing
+# detected) adds one line saying so; the existing output is unchanged.
+t3default() {
+    t3run env -u FLEET_BACKEND -u FLEET_CONTROL_PLANE -u CMUX_WORKSPACE_ID -u CMUX_SURFACE_ID \
+        -u __CFBundleIdentifier -u REX_SESSION -u REX_BLOCK "$SB3/bin/launch-worker.sh" "$@"
+}
+stub start-turn '{"threadId":"thread-stub-4","worktreePath":"/stub/wt4","status":"failed","lastError":"provider exploded"}'
+rc=0; SPAWN3="$(t3default --client selftest --task-slug t3deffail \
+    --tier T3 --spec "$SPEC" --repo "$REPO3" 2>"$WORK/t3deffail.err")" || rc=$?
+[[ $rc -eq 1 ]] || fail "default-backend failed spawn -> exit $rc, expected 1"
+grep -qx 'control-plane: t3 (default (no cmux or T3 environment detected))' <<<"$SPAWN3" || fail "default control-plane line: $SPAWN3"
+grep -qx 'handle: t3code:thread-stub-4' <<<"$SPAWN3" || fail "default failed spawn did not record its handle: $SPAWN3"
+grep -q 'PROVIDER-layer — provider exploded' "$WORK/t3deffail.err" || fail "default failure lost its triage: $(cat "$WORK/t3deffail.err")"
+[[ "$(grep -c 'chosen by DEFAULT, not selected' "$WORK/t3deffail.err")" == 1 ]] \
+    && grep -q 'FLEET_BACKEND=<backend>' "$WORK/t3deffail.err" \
+    && ! grep 'chosen by DEFAULT' "$WORK/t3deffail.err" | grep -qi 'relaunch' \
+    || fail "default failure lacks exactly one default note naming FLEET_BACKEND: $(cat "$WORK/t3deffail.err")"
+diff <(grep -v 'chosen by DEFAULT' "$WORK/t3deffail.err" | sed 's/thread-stub-4/T/g; s/t3deffail/S/g; s/wt4/W/g') \
+     <(sed 's/thread-stub-3/T/g; s/t3fail/S/g; s/wt3/W/g' "$WORK/t3fail.err") >/dev/null \
+    || fail "default failure output differs from the explicit one beyond the note: $(diff <(grep -v 'chosen by DEFAULT' "$WORK/t3deffail.err") "$WORK/t3fail.err")"
+stub start-turn '{"threadId":"thread-stub-5","worktreePath":"/stub/wt5","status":"running","lastError":null}'
+t3default --client selftest --task-slug t3defok --tier T3 --spec "$SPEC" --repo "$REPO3" \
+    >/dev/null 2>"$WORK/t3defok.err" || fail "default-backend successful spawn exited non-zero: $(cat "$WORK/t3defok.err")"
+if grep -q 'chosen by DEFAULT' "$WORK/t3defok.err"; then fail "successful default launch printed the default note"; fi
+ok "failed launch on the default backend -> one extra 'chosen by DEFAULT' line naming FLEET_BACKEND, triage intact; explicit failure and default success print none"
 
 H3=t3code:thread-stub-1
 expect_t3state() {   # expect_t3state WANT DESCRIPTION THREAD-STATE-JSON

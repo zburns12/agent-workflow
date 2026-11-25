@@ -55,8 +55,12 @@ scripts so they cannot drift.
    `drivers/_contract.sh`). Backend selection, in order: explicit
    `FLEET_BACKEND=t3code|cmux|herdr|rex` (or `mock`, self-test only); else the legacy
    `FLEET_CONTROL_PLANE=t3|cmux`; else the app you are running in — a Rex
-   terminal (`REX_SESSION`) → rex, cmux environment (`CMUX_WORKSPACE_ID`)
-   → cmux, T3 Code environment → t3code; else t3code. Rex is checked first
+   terminal (`REX_BLOCK` or `REX_SESSION`; `REX_SERVER` alone is not one) → rex,
+   cmux environment (`CMUX_WORKSPACE_ID`) → cmux, T3 Code environment →
+   t3code; else t3code (a failed launch on that default adds one
+   `chosen by DEFAULT` line naming `FLEET_BACKEND` — a likely cause, not
+   leave to retry: the denial protocol still applies, and an explicit-backend
+   relaunch waits for Zach after the failed launch's leftovers are cleaned up). Rex is checked first
    because Rex terminals can carry stale `CMUX_*` variables from the
    shell that started the Rex server. Add `--plan` to print the resolved plane / backend
    / repo / tier / model without launching. Both real planes give the same
