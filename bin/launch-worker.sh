@@ -11,18 +11,24 @@
 # Backend selection, in order:
 #   1. explicit FLEET_BACKEND=t3code|cmux|herdr|rex|mock
 #   2. legacy FLEET_CONTROL_PLANE=t3|cmux (t3 -> t3code, cmux -> cmux)
-#   3. the app the orchestrator is running in — Rex terminal env (REX_SESSION)
-#      -> rex; cmux env (CMUX_WORKSPACE_ID / CMUX_SURFACE_ID) -> cmux; T3 Code
-#      env (__CFBundleIdentifier com.t3tools.t3code) -> t3code
-#   4. default t3code
-# Rex is checked FIRST of the environment signals. Rex sets REX_SESSION in
-# each terminal it opens, and its terminals take their environment from the
-# Rex server, not from the client app. That server can carry stale CMUX_* /
-# T3 variables (a `rex` CLI call autostarts the local server from whatever
-# shell ran it, e.g. a cmux pane), so inside Rex those are the stale ones;
-# the reverse — a cmux or T3 terminal carrying REX_SESSION — needs cmux or T3
-# launched from a Rex terminal's own process tree, which a GUI app opened from
-# the Dock never is. LYS-725.
+#   3. the app the orchestrator is running in — Rex terminal env (REX_SESSION
+#      or REX_BLOCK) -> rex; cmux env (CMUX_WORKSPACE_ID / CMUX_SURFACE_ID) ->
+#      cmux; T3 Code env (__CFBundleIdentifier com.t3tools.t3code) -> t3code
+#   4. default t3code — when a launch on this default fails, one stderr line
+#      says t3code was a default, not a selection, and names FLEET_BACKEND
+#      (LYS-737)
+# Rex is checked FIRST of the environment signals. Rex sets REX_BLOCK (the
+# pane's ID) in each terminal it opens; Rex 0.1.0-preview.23 does NOT set
+# REX_SESSION (LYS-737), which is still honoured when a caller exports it.
+# REX_SERVER / REX_BIN_DIR are NOT signals: REX_SERVER is a CLI address anyone
+# may export in any shell. Rex terminals take their environment from the Rex
+# server, not from the client app. That server can carry stale CMUX_* / T3
+# variables (a `rex` CLI call autostarts the local server from whatever shell
+# ran it, e.g. a cmux pane), so inside Rex those are the stale ones; the
+# reverse — a cmux or T3 terminal carrying REX_BLOCK / REX_SESSION — needs
+# cmux or T3 launched from a Rex terminal's own process tree, which a GUI app
+# opened from the Dock never is. Rex overwrites REX_BLOCK per terminal, so a
+# value in the server's own environment never reaches a pane. LYS-725.
 # herdr is never auto-detected: it is selected by FLEET_BACKEND=herdr only.
 # Unknown backend or missing driver file -> exit 2.
 #   t3code — T3 thread with T3-owned worktree isolation and a hard model pin
@@ -222,6 +228,7 @@ kit_stale_check() {
     return 0
 }
 
+BACKEND_DEFAULTED=0
 if [[ -n "${FLEET_BACKEND:-}" ]]; then
     BACKEND_SOURCE="explicit FLEET_BACKEND"
 elif [[ -n "${FLEET_CONTROL_PLANE:-}" ]]; then
@@ -232,14 +239,24 @@ elif [[ -n "${FLEET_CONTROL_PLANE:-}" ]]; then
     esac
     BACKEND_SOURCE="explicit FLEET_CONTROL_PLANE (legacy)"
 elif [[ -n "${REX_SESSION:-}" ]]; then
-    FLEET_BACKEND=rex; BACKEND_SOURCE="detected Rex environment"
+    FLEET_BACKEND=rex; BACKEND_SOURCE="detected Rex environment (REX_SESSION)"
+elif [[ -n "${REX_BLOCK:-}" ]]; then
+    FLEET_BACKEND=rex; BACKEND_SOURCE="detected Rex environment (REX_BLOCK)"
 elif [[ -n "${CMUX_WORKSPACE_ID:-}${CMUX_SURFACE_ID:-}" ]]; then
     FLEET_BACKEND=cmux; BACKEND_SOURCE="detected cmux environment"
 elif [[ "${__CFBundleIdentifier:-}" == "com.t3tools.t3code" ]]; then
     FLEET_BACKEND=t3code; BACKEND_SOURCE="detected T3 Code environment"
 else
     FLEET_BACKEND=t3code; BACKEND_SOURCE="default (no cmux or T3 environment detected)"
+    BACKEND_DEFAULTED=1
 fi
+# default_backend_note — on a failed launch whose backend came from the final
+# default above, ONE stderr line saying so (LYS-737). Adds to the failure
+# output; never changes it, stdout or the exit code.
+default_backend_note() {
+    [[ "$BACKEND_DEFAULTED" == 1 ]] || return 0
+    echo "note: backend $FLEET_BACKEND was chosen by DEFAULT, not selected — no FLEET_BACKEND, FLEET_CONTROL_PLANE, Rex, cmux or T3 Code environment was detected. If this launch was meant for another control plane, relaunch with FLEET_BACKEND=<backend> (t3code|cmux|herdr|rex)." >&2
+}
 fleet_is_backend "$FLEET_BACKEND" \
     || { echo "error: FLEET_BACKEND must be one of: $FLEET_BACKENDS (got '$FLEET_BACKEND')" >&2; exit 2; }
 DRIVER="$KIT_ROOT/drivers/${FLEET_BACKEND}.sh"
@@ -333,7 +350,7 @@ set -e
 echo "control-plane: $CONTROL_PLANE ($BACKEND_SOURCE)"
 echo "backend: $FLEET_BACKEND"
 [[ -n "$SPAWN_OUT" ]] && echo "$SPAWN_OUT"
-[[ $RC -eq 0 ]] || exit "$RC"
+[[ $RC -eq 0 ]] || { default_backend_note; exit "$RC"; }
 
 # Contract check: a successful spawn reports a handle owned by this backend
 # and the worktree it ended up with.
@@ -341,5 +358,6 @@ HANDLE="$(echo "$SPAWN_OUT" | sed -n 's/^handle: //p' | head -1)"
 WT_REPORTED="$(echo "$SPAWN_OUT" | sed -n 's/^worktree: //p' | head -1)"
 if [[ "$HANDLE" != "${FLEET_BACKEND}:"?* || -z "$WT_REPORTED" ]]; then
     echo "error: driver contract violation — drivers/${FLEET_BACKEND}.sh spawn exited 0 without a '${FLEET_BACKEND}:' handle and a worktree line. Treat as a failed launch; do not re-launch until investigated." >&2
+    default_backend_note
     exit 1
 fi

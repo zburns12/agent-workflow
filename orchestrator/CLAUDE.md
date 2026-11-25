@@ -111,7 +111,10 @@ many T0–T2 subtasks — re-score each subtask individually.
    startup` launch line is usually claude's folder-trust dialog on the
    first worktree of a repo: attach and answer it.
    Rex backend (LYS-725): `FLEET_BACKEND=rex`, and selected AUTOMATICALLY
-   when you run inside a Rex terminal (`REX_SESSION` set) — ahead of cmux.
+   when you run inside a Rex terminal (`REX_BLOCK` or `REX_SESSION` set;
+   `REX_SERVER` alone is not a signal; LYS-737) — ahead of cmux. A launch
+   that fell through to the t3code default and failed says so in one
+   `chosen by DEFAULT` line: relaunch with `FLEET_BACKEND=<backend>`.
    It does the full launch on this Mac's local Rex server (open Rex first;
    the driver never starts a server): one Rex session per worker labelled
    `{client}/{slug}`, which Zach opens from the Rex app or iOS app session

@@ -24,8 +24,9 @@ exits — it never reports `done` (mapping table in `drivers/herdr.sh`). Pin:
 
 **Rex (fourth backend, LYS-725 phase 1: the Mac's local Rex server).**
 Selected by `FLEET_BACKEND=rex`, and automatically when the orchestrator runs
-inside a Rex terminal (`REX_SESSION` set; checked before the cmux and T3
-signals). It does the full launch: worktree via `bin/dispatch.sh`, then ONE
+inside a Rex terminal (`REX_BLOCK` or `REX_SESSION` set — Rex 0.1.0-preview.23
+sets only `REX_BLOCK`; `REX_SERVER` alone is not a signal; checked before the
+cmux and T3 signals; LYS-737). It does the full launch: worktree via `bin/dispatch.sh`, then ONE
 Rex session per worker labelled `{client}/{slug}` (cwd = the worktree) running
 the tier's CLI with its pinned `--model` and permission mode
 `${FLEET_REX_PERMISSION_MODE:-auto}`. Open a worker from the Rex app's or the
