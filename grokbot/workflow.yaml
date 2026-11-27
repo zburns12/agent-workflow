@@ -11,7 +11,7 @@
 #   Spec rules and routing    — skills/spec-writer, orchestrator/CLAUDE.md
 #   Model pins                — t3/t3.env (workers), bin/codex-audit.sh (audit)
 #   Client → repo             — t3/clients.map (slugs) and orchestrator/CLAUDE.md
-#   Branches                  — agent/{client}-{slug}, same as launch-worker.sh
+#   Branches                  — agent/{client}-{slug}; cloud slug starts with the issue id
 #   Review / CI jobs          — templates/AGENTS.md.template, ci/agent-ci.yml,
 #                               skills/dispatch (audit model stands in for codex)
 
@@ -51,10 +51,24 @@ linear:
     dispatched: grok_bot
     review: grok_bot
     done: grok_bot
+  # Every cloud PR names its issue (title "LYS-742: ...", body "Fixes LYS-742",
+  # branch agent/{client}-lys-742-{slug}). With Linear's GitHub integration
+  # connected to the repo's org, that links the PR to the issue. The Lysten
+  # team's pull request automations then move it: PR open (ready for review)
+  # to In Review, merge to Done. Grok Bot still checks the state and moves it
+  # by hand if the integration did not.
+  github_integration:
+    issue_id_in_pr_title: true
+    magic_word: Fixes
+    expected_auto_moves: {pr_ready_for_review: In Review, pr_merged: Done}
+    grok_bot_fallback: move_by_hand
 
 spec_writer:
   skill: skills/spec-writer/SKILL.md
   template: skills/spec-writer/spec-template.md
+  # The spec Grok Bot posts to Linear and launches with. It already applies
+  # the cloud_overrides below.
+  cloud_template: grokbot/cloud-spec-template.md
   # Carried over from the skill, unchanged:
   #   Never ask Zach a clarifying question. Resolve conservatively and
   #   record each assumption as one line (ambiguity, choice, reason).
@@ -65,7 +79,8 @@ spec_writer:
   cloud_overrides:
     - Do not tell the worker to run bin/announce-done.sh. The run ending is the hand-off.
     - Do not tell the worker to commit .agent/SUMMARY.md. .agent/ is gitignored. The summary sections below go in the draft PR body and the final message.
-    - Definition of done stops at a draft PR on agent/{client}-{slug}. The worker pushes that branch. It does not push main, merge, rebase a shared branch, or deploy.
+    - Definition of done is a PR on agent/{client}-{issue_id_lower}-{slug}, opened as a draft, then marked ready for review (gh pr ready) once every CI check is green, then stop. If CI is still red after the one fix retry, the PR stays a draft. The worker pushes that branch. It does not push main, merge, rebase a shared branch, force-push, or deploy.
+    - The PR title starts with the Linear issue id ("LYS-742: Announcement read roster") and the PR body has its own line "Fixes LYS-742". Put the issue id, the exact title, and the branch in the spec header.
     - Copy this client's pre_merge_note into the spec constraints when it has one.
   # A capture that cannot be specced (artifact clearly required and absent,
   # or the ask contradicts itself): do not guess and do not launch.
@@ -181,9 +196,27 @@ models:
 
 cloud_agent:
   prompt: grokbot/cloud-worker-prompt.md
-  branch_pattern: "agent/{client}-{slug}"
+  # Same agent/{client}-{slug} shape as the local drivers: the issue id is
+  # the front of the slug, lowercased (agent/betterblend-lys-742-read-roster).
+  # Local launch-worker.sh naming is unchanged.
+  branch_pattern: "agent/{client}-{issue_id_lower}-{slug}"
   base_branch: main
   open_draft_pr: true
+  # Open as draft, wait for CI, then mark ready for review. Never merge.
+  mark_ready_for_review:
+    when: all_ci_checks_green
+    command: "gh pr ready"
+    wait_command: "gh pr checks --watch"
+    ci_wait_max_minutes: 30
+    ci_fix_retries: 1
+    if_red_after_retry: leave_draft
+    if_pending_at_timeout: leave_draft
+    if_no_checks_reported: leave_draft
+    # If gh cannot mark it ready (token scope), the worker says so in the
+    # final message and Grok Bot marks it ready after reading CI itself.
+    fallback: grok_bot_marks_ready_after_reading_ci
+  pr_title_pattern: "{issue_id}: {title}"
+  pr_body_required_line: "Fixes {issue_id}"
   gates_command: "./gates.sh"
   gates_cwd: repo_root
   forbid:
@@ -192,6 +225,7 @@ cloud_agent:
     - rebase a shared branch
     - force-push
     - deploy to production
+    - merge the PR, even after marking it ready
   summary_sections:
     - what_changed
     - gates
@@ -323,8 +357,8 @@ closeout:
   # a cloud run has none, so it is not invoked.
   trigger: zach_merged
   actions:
-    - delete the remote branch agent/{client}-{slug} after the PR is merged
-    - move the Linear issue to Done
+    - delete the remote branch agent/{client}-{issue_id_lower}-{slug} after the PR is merged
+    - move the Linear issue to Done if the GitHub integration has not already
   # Local close-out re-runs ./gates.sh on merged main (LYS-469: two green
   # branches can merge into a red main). The substitute here is ci/agent-ci.yml
   # on push to main, when that workflow is installed. A red main run is a
