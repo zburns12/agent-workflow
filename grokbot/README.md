@@ -5,8 +5,9 @@ from `workflow.yaml`, launches a Cursor cloud agent, and does not implement
 the task itself. The local fleet (`bin/launch-worker.sh` and `drivers/`) is
 unchanged. There is no worktree and no multiplexer, so this path is not a
 driver. `grokbot/workflow.yaml` is the source of truth.
-`grokbot/cloud-worker-prompt.md` is appended to every cloud-agent launch.
-`grokbot/cloud-spec-template.md` is the spec Grok Bot posts on the Linear
+`grokbot/cloud-worker-prompt.md` is appended to every implementer launch.
+`grokbot/cloud-qa-prompt.md` is appended to every QA launch on Better Blend and
+ABS. `grokbot/cloud-spec-template.md` is the spec Grok Bot posts on the Linear
 issue and launches with.
 
 ## Day
@@ -25,15 +26,28 @@ with the `pending-artifact` label, and the comment says what is missing.
 The agent branches `agent/{client}-{issue}-{slug}` from `main` (for example
 `agent/betterblend-lys-742-read-roster`), runs `./gates.sh` (one fix retry),
 pushes that branch, and opens a **draft** PR titled `LYS-742: ...` with a
-`Fixes LYS-742` line in the body. It then waits for CI. All green: it marks
-the PR ready for review (`gh pr ready`) and stops. Still red after one fix
-retry: the PR stays a draft. With Linear's GitHub integration on, the issue
-id links the PR, and the team's PR automations move the issue to In Review
-and then Done on merge. It never pushes `main`, merges, rebases a shared
-branch, force-pushes, or deploys. `.agent/` is
-gitignored in the target repos, so the summary is the PR body and the
-agent's final message. There is no `announce-done.sh`. The run ending is
-the signal.
+`Fixes LYS-742` line in the body.
+
+On most clients it then waits for CI. All green: it marks the PR ready for
+review (`gh pr ready`) and stops. Still red after one fix retry: the PR stays a
+draft.
+
+On **Better Blend** and **ABS** only, the implementer does **not** mark the PR
+ready. It stops after first CI has settled and says the QA agent is next. When
+the implementer run ends, Grok Bot launches a Composer QA agent (`qa_agent` in
+`workflow.yaml`) on the same repo and branch. That agent reads the PR diff and
+the Linear definition of done, writes or extends Playwright tests, pushes to
+the same branch, comments what it covered, waits for e2e CI, and runs
+`gh pr ready` only when checks are green. Zach still runs Fable review and
+merges himself; nothing in this kit launches Fable.
+
+With Linear's GitHub integration on, the issue id links the PR, and the team's
+PR automations move the issue to In Review and then Done on merge. Agents never
+push `main`, merge, rebase a shared branch, force-push, or deploy. `.agent/` is
+gitignored in the target repos, so the summary is the PR body and the agent's
+final message. There is no `announce-done.sh`. The implementer run ending is
+the signal for QA on enabled clients; the QA run ending is the signal that
+tests are on the branch.
 
 The worker retries `./gates.sh` once. If that is still red, Grok Bot
 launches the next routing tier once, with the failure attached, and then
