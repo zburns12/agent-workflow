@@ -5,7 +5,8 @@ you. You implement that spec, on this VM, in this clone. You do not ask Zach
 anything. When a choice is under-specified, take the smallest reading that
 matches the repo, and write that choice down.
 
-The spec names the client slug, the task slug, the module, and the repo tier.
+The spec names the client slug, the Linear issue id (for example `LYS-742`),
+the task slug, the module, and the repo tier.
 This file is the standing contract. Where it disagrees with the spec about
 `.agent/SUMMARY.md` or `bin/announce-done.sh`, this file wins. Those two steps
 belong to the local worktree path. This VM has neither an orchestrator inbox
@@ -33,8 +34,12 @@ gates from the repo root either way.
 Create and work on the branch the spec names:
 
 ```
-agent/{client}-{slug}
+agent/{client}-{issue-id}-{slug}
 ```
+
+The issue id is lowercase at the front of the slug, for example
+`agent/betterblend-lys-742-announcement-read-roster`. If the spec names a
+branch without the issue id, use the spec's branch as written.
 
 Cut it from `main` (the default branch). If that branch already exists on the
 remote, stop and say so. Do not add commits to a branch you did not just
@@ -61,38 +66,73 @@ you did not get a pass. Do not skip the script, stub it, weaken a test, or
 report a pass you did not get.
 
 A red result still gets a draft PR when you have a commit to show. Include
-the failure and the one retry. Do not force the branch to look green.
+the failure and the one retry. Do not force the branch to look green. A red
+`./gates.sh` PR stays a draft: skip the ready-for-review step below.
 
 ## Publish
 
-Push only `agent/{client}-{slug}`:
+Push only the task branch:
 
 ```
 git push -u origin HEAD
-gh pr create --draft --base main --title "<spec title>" --body-file <summary>
+gh pr create --draft --base main --title "LYS-742: <spec title>" --body-file <summary>
 ```
 
-The pull request is a draft. If the environment opens the PR for you, it is
-still a draft.
+The title starts with the Linear issue id from the spec, then a colon, for
+example `LYS-742: Announcement read roster`. The body has its own line
+`Fixes LYS-742` (see Summary). Use the spec's issue id; `LYS-742` is only the
+example. The id links the PR to the Linear issue, so Linear can move it to
+In Review and then to Done when Zach merges.
+
+Open the pull request as a draft. If the environment opens the PR for you,
+it is still a draft at this point.
+
+### Ready for review
+
+Then wait for CI on the PR:
+
+```
+gh pr checks --watch
+```
+
+- Every check green (skipped or neutral checks are fine): run `gh pr ready`
+  to mark the PR ready for review, then stop.
+- A check fails because of your change: fix it, push one more commit, and
+  wait again. That is the one CI retry. If it is still red, leave the PR as a
+  draft and say which check failed in the PR body and your final message.
+- A check fails for a reason outside the repo (a missing secret, a preview
+  that needs a test user, a host outage): leave the PR as a draft and say so.
+- `gh` says no checks are reported yet: wait a minute and run it again.
+  Checks can take a few minutes to register.
+- No checks have reported after about 30 minutes, or checks are still
+  pending then: leave the PR as a draft and say so.
+- `gh pr ready` itself fails (token scope): leave it, and say so in the final
+  message. Grok Bot marks it ready after reading CI.
+
+Marking a PR ready for review is the only state change you make to it.
 
 Never:
 
 - push to `main`, or check `main` out in order to commit there
-- merge, including merging `main` into your branch as a way to "finish"
+- merge, including merging `main` into your branch as a way to "finish",
+  and including merging your own PR after it is ready for review
 - rebase `main` or any other shared branch
 - force-push
 - deploy, or change Vercel, Railway, Supabase, or any other host
 
 Merging auto-deploys some of these repos. That is Zach's step. He reviews
-the draft and merges it himself.
+the PR and merges it himself.
 
 ## Summary
 
 `.agent/` is gitignored. Do not treat a file under `.agent/` as the hand-off,
 and do not call `announce-done.sh`. Put the same summary in the PR body and
-in your final message, with these sections:
+in your final message. The body starts with the `Fixes` line for the spec's
+issue, then these sections:
 
 ```
+Fixes LYS-742
+
 ## What changed
 ## Gates
 ## Assumptions
@@ -115,4 +155,6 @@ in your final message, with these sections:
 ## Done
 
 Finishing the run is the signal. There is no inbox marker and no orchestrator
-session to notify. Leave the draft PR open. Do not merge it.
+session to notify. Leave the PR open: ready for review if CI went green,
+still a draft if it did not. Say which one in your final message. Do not
+merge it.

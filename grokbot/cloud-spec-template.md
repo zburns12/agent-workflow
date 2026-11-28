@@ -1,0 +1,60 @@
+# Spec: {client} / {task-slug}
+
+<!--
+Cloud spec template for Grok Bot (the Coordinator). Grok Bot fills this in,
+posts it on the Linear issue as the spec, and launches the cloud worker with
+it. grokbot/cloud-worker-prompt.md is appended to every launch and wins on
+conflicts. The local path keeps skills/spec-writer/spec-template.md.
+Fill every {placeholder}. Delete this comment.
+-->
+
+- Linear issue: {LYS-NNN} ({issue URL})
+- PR title: `{LYS-NNN}: {Short title}`
+- Repo: {owner/repo} · module: {module_path or "repo root"} · repo tier: {A|B|C}
+- Routing: clarity={low|med|high} blast={low|med|high} failure-cost={low|med|high} → {T0|T1|T2|T3}
+- Model: `{model id}` · model_params: {params}
+- Branch: `agent/{client}-{lys-nnn}-{task-slug}`
+- Base: `main`
+
+## Task
+
+{One concrete paragraph. Quote the client ask. State the user-visible
+outcome, not implementation steps. Mark any hypothesis as a hypothesis.}
+
+## Definition of done
+
+- [ ] {Concrete, verifiable outcomes, one per line}
+- [ ] `./gates.sh` passes from the repo root (one fix retry if needed).
+- [ ] PR from `agent/{client}-{lys-nnn}-{task-slug}` into `main`, titled `{LYS-NNN}: {Short title}`, opened as a draft. Summary lives in the PR body and the final message. Do not commit `.agent/SUMMARY.md`. Do not run `announce-done.sh`.
+- [ ] Wait for CI (`gh pr checks --watch`). Once every check is green, mark the PR ready for review (`gh pr ready`), then STOP. If CI is still red after one fix retry, leave the PR as a draft and say which check failed.
+- [ ] Do not merge, do not push to `main`, do not rebase a shared branch, do not force-push, do not deploy.
+
+PR body and final message must start with the line below, then include these sections:
+
+```
+Fixes {LYS-NNN}
+
+## What changed
+## Gates
+## Assumptions
+## Pre-merge
+## Client update
+```
+
+Tier A: draft a short client update Zach could send; do not send it. Tier B or C: write "n/a".
+
+## Constraints
+
+- Complete this in a single pass. Do not ask clarifying questions. Make the conservative call and record it under Assumptions in the PR body.
+- Follow the repo `AGENTS.md` (or `CLAUDE.md`). Minimal diff. Touch nothing unrelated.
+- {Repo-specific constraints from AGENTS.md "What NOT to Do"}
+- {This client's pre_merge_note from workflow.yaml, when it has one}
+- If gates fail: fix from the output, retry once. If still red, open the draft PR anyway with the failure and the retry, and leave it as a draft.
+
+## Canonical examples
+
+- `{path}`: {what pattern to imitate from it}
+
+## Assumptions (made by the spec-writer, review these first)
+
+1. {ambiguity} → chose {resolution} because {reason}

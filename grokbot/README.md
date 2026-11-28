@@ -6,6 +6,8 @@ the task itself. The local fleet (`bin/launch-worker.sh` and `drivers/`) is
 unchanged. There is no worktree and no multiplexer, so this path is not a
 driver. `grokbot/workflow.yaml` is the source of truth.
 `grokbot/cloud-worker-prompt.md` is appended to every cloud-agent launch.
+`grokbot/cloud-spec-template.md` is the spec Grok Bot posts on the Linear
+issue and launches with.
 
 ## Day
 
@@ -20,9 +22,15 @@ If the ask cannot be specced (a required artifact is missing, or the ask
 contradicts itself), Grok Bot does not launch. The issue goes to Backlog
 with the `pending-artifact` label, and the comment says what is missing.
 
-The agent branches `agent/{client}-{slug}` from `main`, runs `./gates.sh`
-(one fix retry), pushes that branch, and opens a **draft** PR. It never
-pushes `main`, merges, rebases a shared branch, or deploys. `.agent/` is
+The agent branches `agent/{client}-{issue}-{slug}` from `main` (for example
+`agent/betterblend-lys-742-read-roster`), runs `./gates.sh` (one fix retry),
+pushes that branch, and opens a **draft** PR titled `LYS-742: ...` with a
+`Fixes LYS-742` line in the body. It then waits for CI. All green: it marks
+the PR ready for review (`gh pr ready`) and stops. Still red after one fix
+retry: the PR stays a draft. With Linear's GitHub integration on, the issue
+id links the PR, and the team's PR automations move the issue to In Review
+and then Done on merge. It never pushes `main`, merges, rebases a shared
+branch, force-pushes, or deploys. `.agent/` is
 gitignored in the target repos, so the summary is the PR body and the
 agent's final message. There is no `announce-done.sh`. The run ending is
 the signal.
@@ -70,7 +78,7 @@ It does not send that update, and it does not merge.
 
 ## After Zach merges
 
-Zach merges the draft himself. Grok Bot then deletes the remote branch and
-moves the Linear issue to Done. `bin/closeout.sh` is the local-worktree
+Zach merges the PR himself. Grok Bot then deletes the remote branch and
+moves the Linear issue to Done if Linear has not. `bin/closeout.sh` is the local-worktree
 teardown. A cloud run has no worktree, so that script is not used. The
 post-merge check is `ci/agent-ci.yml` on `main`, when the repo has it.
