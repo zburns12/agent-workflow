@@ -9,11 +9,11 @@
 # Conventions this file follows:
 #   Linear states and labels  — orchestrator/linear-intake.md
 #   Spec rules and routing    — skills/spec-writer, orchestrator/CLAUDE.md
-#   Model pins                — t3/t3.env (workers), bin/codex-audit.sh (audit)
+#   Model pins                — t3/t3.env (local workers), this file (cloud only)
 #   Client → repo             — t3/clients.map (slugs) and orchestrator/CLAUDE.md
 #   Branches                  — agent/{client}-{slug}, same as launch-worker.sh
 #   Review / CI jobs          — templates/AGENTS.md.template, ci/agent-ci.yml,
-#                               skills/dispatch (audit model stands in for codex)
+#                               skills/dispatch (local audit via bin/codex-audit.sh)
 
 version: 1
 
@@ -88,72 +88,62 @@ routing:
     T3: architecture, security-sensitive, or Tier-A judgment
   cloud_launch: cursor_cloud_agent
 
-# Local pins, translated to Cursor cloud-agent ids.
-# t3/t3.env is the only worker pin file. t3code, cmux, herdr, and rex all
-# receive that pin from launch-worker.sh. None of them has its own model.
-# Claude pins are --model only: no effort / reasoning_effort anywhere in
-# drivers/ or bin/. The one effort flag in the kit is the audit's
-# model_reasoning_effort=high (bin/codex-audit.sh).
+# Local pins live in t3/t3.env (launch-worker.sh). Cloud pins below use only
+# Grok and Composer so runs bill against weekly included Cursor usage.
+# Claude, GPT, and other third-party cloud models bill to extra usage credits
+# from the first request (support ticket T-L35581, 2026-11-25). Local
+# cross-vendor review remains bin/codex-audit.sh; the cloud pipeline does not
+# launch gpt-5.6-sol. Tier A review before merge is Zach's Fable agent,
+# outside this pipeline.
 models:
+  billing_note: >-
+    Grok and Composer draw from included weekly usage. Claude, GPT, and other
+    third-party models bill extra usage credits from the first request
+    (T-L35581, 2026-11-25).
   workers:
     T0:
       local: "pi, described as a local model; no slug in this kit"
-      id: claude-haiku-5-5
+      id: composer-2.5
       params: {}
-      assumption: "No pi model slug is pinned. Haiku is the smallest launchable id, for mechanical work."
+      assumption: "Local T0 is pi (no slug). Cloud uses composer-2.5 on included usage."
     T1:
       local: "pi, MiniMax or GLM or DeepSeek; no slug in this kit"
       id: composer-2.5
       params: {}
-      assumption: "Those families are not launchable here. composer-2.5 keeps T1 off Sonnet, which is the T2 pin."
+      assumption: "Local T1 is pi families (no slug). Cloud T1 matches T0 on composer-2.5."
     T2:
       local: claude-sonnet-5-5
       provider: claudeAgent
-      id: claude-sonnet-5-5
-      params: {}
+      id: grok-4.7
+      params:
+        reasoning_effort: medium
+      assumption: "Local T2 stays claude-sonnet-5-5. Cloud uses grok-4.7 medium."
     T3:
       local: claude-opus-5-5
       provider: claudeAgent
-      id: claude-opus-5-5
-      params: {}
-    X:
-      # Not an implementer. launch-worker.sh --tier X starts the codex
-      # provider with this pin; the dispatch skill uses that lane as the
-      # cross-vendor reviewer. See audit.
-      local: gpt-6-astra
-      provider: codex
-      id: gpt-5.6-sol
+      id: grok-4.7
       params:
-        reasoning: high
+        reasoning_effort: high
+      assumption: "Local T3 stays claude-opus-5-5. Cloud uses grok-4.7 high."
   roles:
     spec_writer:
-      # The skill runs inside the orchestrator session. README: "a Claude
-      # Code session on Opus". No --model and no effort on that session.
+      # Local: Claude Code session on Opus (no slug). Cloud: grok-4.7 high.
       local: "Opus session, no slug"
-      id: claude-opus-5-5
-      params: {}
-      assumption: "The session is named Opus, not a slug. claude-opus-5-5 is the kit's only Opus pin (the T3 worker)."
+      id: grok-4.7
+      params:
+        reasoning_effort: high
+      assumption: "Local spec-writer is the Opus session. Cloud pins grok-4.7 high."
     closeout:
       # bin/closeout.sh is bash. It deletes a worktree and a branch. The
       # judgment around it is the same Opus session. Cloud close-out still
       # has no model for the branch delete.
       local: "Opus session for the judgment; closeout.sh has no model"
-      id: claude-opus-5-5
-      params: {}
-      assumption: "Same slug assumption as spec_writer. The delete itself stays model-free."
-  audit:
-    # Different vendor from the implementer. That split is the point
-    # (bin/codex-audit.sh, patches/t3-control-plane-migration.md).
-    local_model: gpt-6-astra
-    local_param: model_reasoning_effort=high
-    also_accepted_locally: [gpt-6.1-sol, gpt-5.6-sol]
-    id: gpt-5.6-sol
-    params:
-      reasoning: high
-    assumption: "gpt-6-astra is not a Cursor cloud id. gpt-5.6-sol is the accepted substitute named in bin/codex-audit.sh. The high effort is the real flag, not a guess. gpt-5.3-codex was not used: the kit's accepted stand-ins are the sol models."
+      id: grok-4.7
+      params:
+        reasoning_effort: high
+      assumption: "Same cloud pin as spec_writer when judgment is needed. Delete stays model-free."
   # One step up after the worker's single gate retry, with the failure
   # attached. Then stop. orchestrator/CLAUDE.md and skills/dispatch.
-  # X is not on this ladder.
   escalation:
     - {from: T0, to: T1}
     - {from: T1, to: T2}
@@ -164,7 +154,7 @@ models:
     A:
       selects_model: false
       blast_floor: T3
-      review: audit
+      review: external_fable
     B:
       selects_model: false
       blast_floor: T2
@@ -175,8 +165,8 @@ models:
       selects_model: false
       blast_floor: T0
       review: none
-  # Dispatch verify step 2b: the cross-vendor pass also runs when the diff
-  # touches these, even if the repo tier is not A.
+  # Dispatch verify step 2b: Tier A external review (Fable) also applies when
+  # the diff touches these, even if the repo tier is not A.
   audit_also_when: [auth, data, payments, migrations]
 
 cloud_agent:
@@ -202,14 +192,13 @@ cloud_agent:
 review_policy:
   # Repo tier from AGENTS.md. Client-intake work is Tier A regardless
   # (orchestrator/CLAUDE.md). CI job ids match ci/agent-ci.yml.
-  # Tier A cross-check is models.audit (the OpenAI reviewer), not Grok Bot
-  # re-reading its own worker's diff. Grok Bot launches that model, checks
-  # the verdict against the source, and reads CI. The worker VM is already
-  # gone, so the audit runs on the PR diff.
+  # Tier A review is required before merge but runs outside this pipeline:
+  # Zach's Fable agent, not a cloud-launched cross-vendor model. Grok Bot
+  # reads CI, moves the issue to In Review, and flags the PR for Fable.
   A:
     require_ci: [gates, secrets, deps, sast]
     require_preview: true
-    cross_check: audit
+    cross_check: external_fable
     draft_client_update: true
     flag_before_merge: [supabase_migration, auth_change, payment_change, env_var_required]
   B:

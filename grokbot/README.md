@@ -30,28 +30,36 @@ the signal.
 The worker retries `./gates.sh` once. If that is still red, Grok Bot
 launches the next routing tier once, with the failure attached, and then
 stops. For Tier A, or a diff that touches auth, data, payments, or
-migrations, Grok Bot launches the audit model on the PR diff (the local
-`codex-audit` pass, different vendor from the implementer), checks the
-verdict, reads CI, and moves the issue to In Review.
+migrations, Grok Bot reads CI, moves the issue to In Review, and flags the
+PR for external review (Zach's Fable agent — required before merge; not a
+cloud-launched audit). The local Mac path still uses `bin/codex-audit.sh`
+when dispatch runs there.
 
 ## Models
 
+Cloud pins use **Grok and Composer only** so runs bill against weekly
+included Cursor usage. Claude, GPT, and other third-party models bill to
+extra usage credits from the first request (support ticket T-L35581,
+2026-11-25).
+
 Local pins live in `t3/t3.env`. Every driver gets the same pin.
-`bin/codex-audit.sh` is the only place that sets an effort. A row marked
-assumption is a cloud stand-in; the local kit has no slug to copy.
+`bin/codex-audit.sh` is the only place that sets an effort on the local
+audit. A row marked assumption is a cloud stand-in; the local kit has no
+slug to copy.
 
 | Role | Local | Cloud | Why |
 | --- | --- | --- | --- |
-| Spec-writer | Opus session. No slug, no effort. | `claude-opus-5-5`, no effort | Assumption. The session is described as Opus. `claude-opus-5-5` is the only Opus pin in the kit (the T3 worker). |
-| Close-out | Same Opus session. `bin/closeout.sh` is bash and has no model. | `claude-opus-5-5` only if a judgment call is needed. Deleting the branch has no model. | Assumption. Same slug as the spec-writer. |
-| T0 worker | pi, "a local model". No slug. | `claude-haiku-5-5` | Assumption. Nothing in the kit names the pi model. Haiku is the smallest launchable id. |
-| T1 worker | pi, MiniMax or GLM or DeepSeek. No slug. | `composer-2.5` | Assumption. Those families are not launchable. Composer keeps T1 below Sonnet. |
-| T2 worker | `claudeAgent` / `claude-sonnet-5-5`. No effort. | `claude-sonnet-5-5`, no `reasoning_effort` | Exact. Drivers pass `--model` and nothing else. |
-| T3 worker | `claudeAgent` / `claude-opus-5-5`. No effort. | `claude-opus-5-5`, no `effort` | Exact. |
-| X / audit | `codex` / `gpt-6-astra`, `model_reasoning_effort=high`. | `gpt-5.6-sol`, `reasoning: high` | `gpt-6-astra` is not a cloud id. The audit script also accepts `gpt-5.6-sol`. High effort is the real flag. |
-| Repo tier A/B/C | Review level, not a model. | No model of its own. | A floors the worker at T3 and requires the audit. B floors at T2; the diff digest is the spec-writer model (assumption: no W3-lite model is pinned). C can route down to T0. |
+| Spec-writer | Opus session. No slug, no effort. | `grok-4.7`, `reasoning_effort: high` | Local is Opus session. Cloud uses Grok on included usage. |
+| Close-out | Same Opus session. `bin/closeout.sh` is bash and has no model. | `grok-4.7`, `reasoning_effort: high` only if a judgment call is needed. Deleting the branch has no model. | Same cloud pin as spec-writer when judgment is needed. |
+| T0 worker | pi, "a local model". No slug. | `composer-2.5` | Local pi has no slug. Composer on included usage. |
+| T1 worker | pi, MiniMax or GLM or DeepSeek. No slug. | `composer-2.5` | Same cloud pin as T0. |
+| T2 worker | `claudeAgent` / `claude-sonnet-5-5`. No effort. | `grok-4.7`, `reasoning_effort: medium` | Local stays Sonnet. Cloud Grok on included usage. |
+| T3 worker | `claudeAgent` / `claude-opus-5-5`. No effort. | `grok-4.7`, `reasoning_effort: high` | Local stays Opus. Cloud Grok on included usage. |
+| Tier A review | `bin/codex-audit.sh` / cross-vendor on the Mac. | **External** — Zach's Fable agent; not launched in the cloud pipeline. | Required before merge; `gpt-5.6-sol` cloud audit removed for billing. |
+| Repo tier A/B/C | Review level, not a model. | No model of its own. | A floors the worker at T3 and requires external Fable review. B floors at T2; the diff digest is the spec-writer model (assumption: no W3-lite model is pinned). C can route down to T0. |
 
-Escalation is one step, T0 → T1 → T2 → T3, then stop. X is the reviewer, not the next implementer. A T3 that is still red after its one gate retry is left for Zach.
+Escalation is one step, T0 → T1 → T2 → T3, then stop. A T3 that is still red
+after its one gate retry is left for Zach.
 
 ## Evening
 
