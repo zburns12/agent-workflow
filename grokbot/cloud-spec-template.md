@@ -26,7 +26,7 @@ outcome, not implementation steps. Mark any hypothesis as a hypothesis.}
 - [ ] {Concrete, verifiable outcomes, one per line}
 - [ ] `./gates.sh` passes from the repo root (one fix retry if needed).
 - [ ] PR from `agent/{client}-{lys-nnn}-{task-slug}` into `main`, titled `{LYS-NNN}: {Short title}`, opened as a draft. Summary lives in the PR body and the final message. Do not commit `.agent/SUMMARY.md`. Do not run `announce-done.sh`.
-- [ ] Wait for CI (`gh pr checks --watch`). Once every check is green, mark the PR ready for review (`gh pr ready`), then STOP. If CI is still red after one fix retry, leave the PR as a draft and say which check failed.
+- [ ] Wait for CI (`gh pr checks --watch`). Once every check is green, mark the PR ready for review (`gh pr ready`), then STOP — except on Better Blend and ABS: leave the PR as a draft and stop for the QA agent (`grokbot/cloud-qa-prompt.md`). If CI is still red after one fix retry, leave the PR as a draft and say which check failed.
 - [ ] Do not merge, do not push to `main`, do not rebase a shared branch, do not force-push, do not deploy.
 
 PR body and final message must start with the line below, then include these sections:

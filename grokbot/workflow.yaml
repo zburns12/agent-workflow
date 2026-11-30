@@ -205,6 +205,8 @@ cloud_agent:
     # If gh cannot mark it ready (token scope), the worker says so in the
     # final message and Grok Bot marks it ready after reading CI itself.
     fallback: grok_bot_marks_ready_after_reading_ci
+    # On these clients the implementer stops before ready; qa_agent marks ready.
+    except_clients: [betterblend, abs]
   pr_title_pattern: "{issue_id}: {title}"
   pr_body_required_line: "Fixes {issue_id}"
   gates_command: "./gates.sh"
@@ -222,6 +224,49 @@ cloud_agent:
     - assumptions
     - pre_merge
     - client_update
+
+qa_agent:
+  model: composer-2.5
+  prompt: grokbot/cloud-qa-prompt.md
+  enabled_clients: [betterblend, abs]
+  # Launch when the implementer run ends, a draft PR exists on the task branch,
+  # and first CI is in an allowed state (green, or e2e skipped/neutral). Grok Bot
+  # does not launch QA when gates failed, there is no preview, secrets are
+  # missing in a way that blocks the implementer, or no checks after ~30 minutes
+  # on the implementer PR.
+  trigger:
+    after: cloud_agent_run_ended
+    require_draft_pr: true
+    require_first_ci:
+      allowed: [success, skipped, neutral]
+      wait_max_minutes: 30
+      if_red_gates: do_not_launch
+      if_no_preview: do_not_launch
+      if_no_checks_at_timeout: do_not_launch
+  branch: same_as_implementer
+  open_pr: false
+  mark_ready_for_review:
+    when: all_ci_checks_green_after_qa_push
+    command: "gh pr ready"
+    wait_command: "gh pr checks --watch"
+    ci_wait_max_minutes: 30
+    ci_fix_retries: 1
+    if_red_after_retry: leave_draft
+    if_pending_at_timeout: leave_draft
+    if_no_checks_reported: leave_draft
+    fallback: grok_bot_marks_ready_after_reading_ci
+  # QA runs once per implementer run. The QA agent's test push must not start
+  # another QA launch (see cloud-qa-prompt.md guardrail).
+  relaunch_on_qa_commits: false
+  forbid:
+    - push to main
+    - git merge
+    - rebase a shared branch
+    - force-push
+    - deploy to production
+    - merge the PR, even after marking it ready
+    - weaken, delete, skip, or stub an existing test
+    - read, write, or log secrets, .env files, or credential values
 
 review_policy:
   # Repo tier from AGENTS.md. Client-intake work is Tier A regardless

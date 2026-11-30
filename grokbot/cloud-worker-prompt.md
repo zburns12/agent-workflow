@@ -89,6 +89,14 @@ it is still a draft at this point.
 
 ### Ready for review
 
+**Better Blend and ABS only:** after the draft PR is open and first CI has
+settled (green, or skipped/neutral e2e is fine), do **not** run `gh pr ready`.
+Stop and say clearly that the PR is waiting for the Composer QA agent. Grok Bot
+launches QA when this run ends. The QA agent adds Playwright tests, pushes, and
+marks the PR ready when the new checks are green.
+
+For every other client, continue below.
+
 Then wait for CI on the PR:
 
 ```
