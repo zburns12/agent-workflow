@@ -1,3 +1,8 @@
+---
+name: spec-writer
+description: Convert a raw Linear intake capture into a dispatchable one-shot spec with an assumptions list and a routing recommendation. Use on every agent-intake issue before dispatch.
+---
+
 # Skill: spec-writer
 
 Convert a raw task capture (a Linear intake issue: dictated description +

@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+#
+# pi-orchestrator.sh — start Pi as the fleet orchestrator (LYS-750 phase A).
+#
+# Pi is a SECOND, alternative orchestrator next to the Claude Code session in
+# orchestrator/. Same context (orchestrator/AGENTS.md), same skills
+# (skills/spec-writer, skills/dispatch, loaded by path from this checkout),
+# same scripts. Pi orchestrates only: workers stay claude / codex, launched by
+# bin/launch-worker.sh (from a Rex terminal that picks the rex backend).
+# Design, install, live checks and rollback: patches/pi-rex-migration.md.
+#
+# Isolation: Pi runs with its own agent dir (settings, auth, MCP OAuth,
+# sessions), materialized from the committed profile in pi/orchestrator/ at
+#   ${FLEET_PI_HOME:-~/.local/state/fleet-pi-orchestrator}
+# The global Pi profile (~/.pi/agent) is never read for config and never
+# written by this script. Every launch rewrites settings.json and mcp.json
+# there from the committed source (so a `git pull` takes effect on the next
+# launch) and leaves everything else (auth.json, mcp-auth.json, sessions/)
+# alone. Rollback = stop using this script and delete that directory.
+#
+# The OpenRouter key is never committed and never copied from the global
+# profile: an OPENROUTER_API_KEY already in the environment wins, otherwise it
+# is read from the macOS keychain item fleet-openrouter-key (the fleet-t3-token
+# pattern of t3/t3.env) and handed to Pi in its environment only.
+#
+# Usage:
+#   pi-orchestrator.sh [--plan] [-- <extra pi args, e.g. --continue>]
+#
+#   --plan   print everything resolved (agent dir, model, packages in and out,
+#            skills, MCP servers, context files, key source — never the key)
+#            and exit 0 without starting Pi, creating anything, reading the
+#            keychain or touching the network.
+#
+# Environment:
+#   FLEET_PI_HOME        agent dir (default ~/.local/state/fleet-pi-orchestrator);
+#                        absolute; refused inside ~/.pi or inside this kit
+#   FLEET_PI_EXTENSIONS  dir holding reviewStages/ and lysten-guardrails/
+#                        (default ~/code/pi-extensions); referenced, never copied
+#   OPENROUTER_API_KEY   wins over the keychain item when set
+#
+# Refuses (exit 2, one line, nothing created): an agent dir that is or is
+# inside ~/.pi (so ~/.pi/agent) or this kit; a caller PI_CODING_AGENT_DIR that
+# names any other directory; --agent-dir / --session-dir among the extra args.
+# Missing key, pi or extension package: exit 1, one line, before Pi starts.
+# Scrubbed from Pi's environment: PI_CMUX_* (pi-cmux worker identity), every
+# CMUX_* (Rex terminals can carry stale ones; launch-worker.sh checks Rex
+# first for the same reason), PI_CODING_AGENT_SESSION_DIR (sessions stay in
+# the agent dir). REX_BLOCK / REX_SESSION / REX_SERVER pass through untouched
+# so launch-worker.sh run from Pi selects the rex backend. Outside a Rex
+# terminal it warns and starts anyway.
+
+set -euo pipefail
+
+KIT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+PROFILE="$KIT_ROOT/pi/orchestrator"
+ORCH_DIR="$KIT_ROOT/orchestrator"
+
+PI_PROVIDER=openrouter
+PI_MODEL=google/gemini-4-carbon
+KEYCHAIN_ITEM=fleet-openrouter-key
+SKILLS=("$KIT_ROOT/skills/spec-writer" "$KIT_ROOT/skills/dispatch")
+APPEND_FILE="$PROFILE/APPEND_SYSTEM.md"
+PACKAGES_IN=(reviewStages lysten-guardrails)
+# name|reason — printed by --plan; the profile's settings.json must not name them.
+PACKAGES_OUT=(
+    "pi-hindsight-memory|excluded: Hindsight is not part of this profile"
+    "pi-cmux|excluded: the orchestrator runs in Rex, not cmux; its worker identity must not leak"
+    "pi-subagents|excluded: workers start only through bin/launch-worker.sh"
+    "pi-mcp-adapter|excluded: built-in MCP is used (agent-dir mcp.json + mcp-auth.json, nothing to install)"
+)
+
+die()  { echo "pi-orchestrator: $*" >&2; exit 1; }
+refuse() { echo "pi-orchestrator: REFUSED: $*" >&2; exit 2; }
+usage() { sed -n '/^# Usage:/,/^#   FLEET_PI_EXTENSIONS/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; }
+
+PLAN=0
+EXTRA=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --plan) PLAN=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        --) shift; EXTRA=("$@"); break ;;
+        *) usage; echo "pi-orchestrator: unknown argument '$1' (extra pi args go after --)" >&2; exit 2 ;;
+    esac
+done
+for a in "${EXTRA[@]+"${EXTRA[@]}"}"; do
+    case "$a" in
+        --agent-dir|--agent-dir=*|--session-dir|--session-dir=*)
+            refuse "'$a' among the extra pi args: the agent dir and its sessions are set by this script" ;;
+    esac
+done
+
+# abs_clean PATH — PATH without trailing slashes; fails unless absolute with
+# no . or .. components (so the containment checks below cannot be fooled).
+abs_clean() {
+    local p="$1"
+    while [[ "$p" == */ && "$p" != / ]]; do p="${p%/}"; done
+    [[ "$p" == /* ]] || return 1
+    [[ "/$p/" == */./* || "/$p/" == */../* ]] && return 1
+    printf '%s\n' "$p"
+}
+# canon PATH — physical path of the deepest existing ancestor + the rest.
+# Creates nothing.
+canon() {
+    local p="$1" rest=""
+    while [[ ! -d "$p" ]]; do
+        rest="/${p##*/}$rest"
+        p="${p%/*}"
+        [[ -z "$p" ]] && p=/
+    done
+    p="$(cd -P "$p" && pwd -P)"
+    [[ "$p" == / ]] && p=""
+    printf '%s%s\n' "$p" "$rest"
+}
+inside() { [[ "$1" == "$2" || "$1" == "$2"/* ]]; }
+
+[[ -n "${HOME:-}" ]] || die "HOME is not set"
+RAW_HOME="${FLEET_PI_HOME:-$HOME/.local/state/fleet-pi-orchestrator}"
+CLEAN="$(abs_clean "$RAW_HOME")" || refuse "FLEET_PI_HOME must be an absolute path without . or .. components, got '$RAW_HOME'"
+AGENT_DIR="$(canon "$CLEAN")"
+DOT_PI="$(canon "$(abs_clean "$HOME")/.pi")"
+inside "$AGENT_DIR" "$DOT_PI" && refuse "agent dir $AGENT_DIR is inside $DOT_PI — the global Pi profile is never used by the orchestrator (set FLEET_PI_HOME elsewhere)"
+inside "$AGENT_DIR" "$KIT_ROOT" && refuse "agent dir $AGENT_DIR is inside the kit checkout $KIT_ROOT — auth and sessions must live outside the repo"
+if [[ -n "${PI_CODING_AGENT_DIR:-}" ]]; then
+    CALLER="$(abs_clean "$PI_CODING_AGENT_DIR")" || refuse "PI_CODING_AGENT_DIR='$PI_CODING_AGENT_DIR' in your environment is not a clean absolute path; unset it"
+    CALLER="$(canon "$CALLER")"
+    [[ "$CALLER" == "$AGENT_DIR" ]] || refuse "PI_CODING_AGENT_DIR in your environment points Pi at $CALLER, not the orchestrator profile $AGENT_DIR; unset it"
+fi
+
+EXT_RAW="${FLEET_PI_EXTENSIONS:-$HOME/code/pi-extensions}"
+EXT_DIR="$(abs_clean "$EXT_RAW")" || refuse "FLEET_PI_EXTENSIONS must be an absolute path without . or .. components, got '$EXT_RAW'"
+case "$EXT_DIR" in
+    *[\|\&\\\"]*) refuse "FLEET_PI_EXTENSIONS contains one of | & \\ \" — not supported in the rendered settings.json" ;;
+esac
+
+# Variables Pi must not inherit.
+SCRUB=()
+while IFS= read -r v; do
+    case "$v" in
+        PI_CMUX_*|CMUX_*|PI_CODING_AGENT_SESSION_DIR) SCRUB+=("$v") ;;
+    esac
+done < <(compgen -e)
+
+IN_REX=""
+[[ -n "${REX_SESSION:-}" ]] && IN_REX="REX_SESSION"
+[[ -z "$IN_REX" && -n "${REX_BLOCK:-}" ]] && IN_REX="REX_BLOCK"
+
+PI_ARGV=(--agent-dir "$AGENT_DIR" --provider "$PI_PROVIDER" --model "$PI_MODEL" --no-skills)
+for s in "${SKILLS[@]}"; do PI_ARGV+=(--skill "$s"); done
+PI_ARGV+=(--append-system-prompt "$APPEND_FILE")
+PI_ARGV+=("${EXTRA[@]+"${EXTRA[@]}"}")
+
+# context_files — what Pi's discovery loads with cwd orchestrator/: the agent
+# dir's file, then for every directory from / down to cwd the FIRST of
+# AGENTS.override.md AGENTS.md AGENTS.MD CLAUDE.md CLAUDE.MD (pi 1.7.0
+# resource-loader). One file per directory: orchestrator/CLAUDE.md is never
+# read because AGENTS.md wins.
+first_context() {
+    local f
+    for f in AGENTS.override.md AGENTS.md AGENTS.MD CLAUDE.md CLAUDE.MD; do
+        [[ -f "$1/$f" ]] && { printf '%s\n' "$1/$f"; return 0; }
+    done
+    return 1
+}
+context_files() {
+    local d="$ORCH_DIR" f found=()
+    while :; do
+        if f="$(first_context "${d:-/}")"; then found=("$f" "${found[@]+"${found[@]}"}"); fi
+        [[ -z "$d" ]] && break
+        d="${d%/*}"
+    done
+    if [[ -d "$AGENT_DIR" ]]; then first_context "$AGENT_DIR" || true; fi
+    printf '%s\n' "${found[@]+"${found[@]}"}"
+}
+
+if [[ $PLAN -eq 1 ]]; then
+    echo "pi-orchestrator plan (nothing started, nothing created, keychain not read)"
+    echo "kit: $KIT_ROOT"
+    echo "cwd: $ORCH_DIR"
+    if [[ -d "$AGENT_DIR" ]]; then st="exists"; else st="created on first launch"; fi
+    echo "agent-dir: $AGENT_DIR ($st; settings.json + mcp.json rewritten from $PROFILE each launch, auth/sessions kept)"
+    echo "pi: $(command -v pi || echo 'NOT FOUND on PATH')"
+    echo "model: $PI_PROVIDER/$PI_MODEL"
+    for p in "${PACKAGES_IN[@]}"; do
+        if [[ -d "$EXT_DIR/$p" ]]; then st=ok; else st=MISSING; fi
+        echo "package-in: $EXT_DIR/$p ($st)"
+    done
+    for p in "${PACKAGES_OUT[@]}"; do echo "package-out: ${p%%|*} — ${p#*|}"; done
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c '
+import json, sys
+for name, cfg in json.load(open(sys.argv[1]))["mcpServers"].items():
+    print("mcp-server: %s %s (built-in MCP, exposure %s, OAuth state in the agent dir)" % (name, cfg.get("url", cfg.get("command", "?")), cfg.get("exposure", "codemode")))
+' "$PROFILE/mcp.json"
+    else
+        echo "mcp-server: see $PROFILE/mcp.json"
+    fi
+    for s in "${SKILLS[@]}"; do echo "skill: $s"; done
+    echo "skills-discovery: off (--no-skills): only the skills above load"
+    while IFS= read -r f; do [[ -n "$f" ]] && echo "context-file: $f"; done < <(context_files)
+    echo "append-system-prompt: $APPEND_FILE"
+    if [[ -n "${OPENROUTER_API_KEY:-}" ]]; then
+        echo "key: OPENROUTER_API_KEY from the environment"
+    else
+        echo "key: macOS keychain item $KEYCHAIN_ITEM (read at launch)"
+    fi
+    if [[ -n "$IN_REX" ]]; then
+        echo "rex: in a Rex terminal ($IN_REX) — launch-worker.sh will select the rex backend"
+    else
+        echo "rex: WARNING not in a Rex terminal (REX_BLOCK / REX_SESSION unset)"
+    fi
+    echo "env-scrub: PI_CMUX_* CMUX_* PI_CODING_AGENT_SESSION_DIR${SCRUB[0]:+ (set now: ${SCRUB[*]})}"
+    echo "env-pass: REX_BLOCK REX_SESSION REX_SERVER (untouched)"
+    printf 'pi-argv: pi'; printf ' %q' "${PI_ARGV[@]}"; echo
+    exit 0
+fi
+
+# ── real launch: every check before anything is created ──
+if [[ -z "$IN_REX" ]]; then
+    echo "pi-orchestrator: warning: not in a Rex terminal (REX_BLOCK / REX_SESSION unset). Rex is this orchestrator's control plane: launch-worker.sh will not pick the rex backend from here. Starting anyway." >&2
+fi
+PI_BIN="$(command -v pi)" || die "pi not found on PATH (npm i -g @earendil-works/pi-coding-agent). Nothing was created."
+for p in "${PACKAGES_IN[@]}"; do
+    [[ -d "$EXT_DIR/$p" ]] || die "extension package $EXT_DIR/$p not found (set FLEET_PI_EXTENSIONS). Pi was not started; nothing was created."
+done
+for s in "${SKILLS[@]}"; do [[ -f "$s/SKILL.md" ]] || die "skill $s/SKILL.md not found. Nothing was created."; done
+
+KEY="${OPENROUTER_API_KEY:-}"
+if [[ -z "$KEY" ]] && command -v security >/dev/null 2>&1; then
+    KEY="$(security find-generic-password -s "$KEYCHAIN_ITEM" -w 2>/dev/null || true)"
+fi
+if [[ -z "$KEY" ]]; then
+    die "no OpenRouter key: OPENROUTER_API_KEY is unset and keychain item $KEYCHAIN_ITEM is missing. Store it once with: security add-generic-password -U -a \"\$USER\" -s $KEYCHAIN_ITEM -w   (paste the key at the prompt). Pi was not started; nothing was created."
+fi
+
+# ── materialize the profile (idempotent; auth and sessions untouched) ──
+umask 077
+mkdir -p "$AGENT_DIR"
+TMP="$AGENT_DIR/.settings.json.tmp.$$"
+sed "s|@FLEET_PI_EXTENSIONS@|$EXT_DIR|g" "$PROFILE/settings.json" > "$TMP"
+mv -f "$TMP" "$AGENT_DIR/settings.json"
+TMP="$AGENT_DIR/.mcp.json.tmp.$$"
+cp "$PROFILE/mcp.json" "$TMP"
+mv -f "$TMP" "$AGENT_DIR/mcp.json"
+
+UNSETS=()
+for v in "${SCRUB[@]+"${SCRUB[@]}"}"; do UNSETS+=(-u "$v"); done
+cd "$ORCH_DIR"
+exec env "${UNSETS[@]+"${UNSETS[@]}"}" PI_CODING_AGENT_DIR="$AGENT_DIR" OPENROUTER_API_KEY="$KEY" \
+    "$PI_BIN" "${PI_ARGV[@]}"
