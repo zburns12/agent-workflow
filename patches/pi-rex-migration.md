@@ -93,7 +93,9 @@ exec pi --agent-dir <agent-dir> --provider openrouter --model google/gemini-4-ca
 - **Refusals compare paths by case-insensitive spelling AND by filesystem identity**: on APFS (case-insensitive by default) `~/.PI/agent` *is* `~/.pi/agent`, so a string prefix check is not containment. Every existing ancestor of the agent dir is also tested with `-ef` against `~/.pi` and the kit root. A caller `PI_CODING_AGENT_DIR` is accepted when it is the same directory under any spelling.
 - **A `HOME` that is not a clean absolute path is refused**: otherwise `~/.pi` cannot be located and the containment check would compare against `/.pi`.
 - **Extra args (after `--`) cannot move config or session storage**: `--agent-dir`, `--session-dir`, `--export` and `--api-key` are refused. `--session` / `--fork` are allowed only with a bare session ID (`[A-Za-z0-9][A-Za-z0-9._-]*`, not `*.jsonl`), in both `--flag value` and `--flag=value` forms. A path would read or append outside the agent dir. `--continue`, `--resume`, `--session-id <id>` and `--no-session` pass. Pi 1.7.0 has no short form for any of these flags.
-- **No symlinks inside an existing agent dir** (two levels: top-level entries and `sessions/<cwd>/`): Pi would write through, for example, a `sessions -> ~/.pi/agent/sessions` link.
+- **No symlink at any depth inside an existing agent dir**: Pi would write through it, for example a `sessions -> ~/.pi/agent/sessions` link, or a single `sessions/<cwd>/s.jsonl` link that `--continue` appends to. This rule is safe because nothing installs packages into this agent dir. The two extension packages are local paths loaded in place, MCP is built in, and Pi's own downloaded tools (`bin/fd`, `bin/rg`) are regular files. If a git or npm package is ever added to `pi/orchestrator/settings.json`, Pi would clone or install it under the agent dir, and `node_modules` there carries symlinks. Then either keep it out (reference a local checkout instead) or exclude exactly that subtree from the scan in the launcher, keeping the rule for settings, auth, MCP state and sessions.
+- **No dangling symlink on a protected path**: every component of `~/.pi`, the kit root, the agent dir path and a caller `PI_CODING_AGENT_DIR` must be a real directory, a symlink to an existing directory, or absent. A symlink that resolves to nothing would be read as "missing", slip past the identity checks, and have its target created by `mkdir -p`. Example: a dangling `~/.pi -> /x` with `FLEET_PI_HOME=/x/agent` writes through `~/.pi/agent`.
+- **Tracing is forced off on the launcher's first line** (`set +x`): an inherited `SHELLOPTS=xtrace` or `bash -x` would otherwise print the key. Bash re-exports `SHELLOPTS` without `xtrace`, so the keychain helper and Pi do not trace either.
 
 ## 4. How each LYS-750 scope item is met
 
@@ -132,12 +134,13 @@ exec pi --agent-dir <agent-dir> --provider openrouter --model google/gemini-4-ca
 | Pi can dispatch and monitor an existing Claude or Codex worker through Rex | `launch-worker.sh` from a Rex terminal → rex backend; `fleet-ctl.sh state` on the `rex:` handle; Rex vars pass through | **selftest** (env pass-through) + **live, by orchestrator** (§7 steps 7–8) |
 | Quality gates and independent review remain mandatory | Procedures 3 and the dispatch skill's verify 2/2b unchanged word for word; `bin/codex-audit.sh` byte-identical | **selftest** (diff of `bin`/`drivers` = 2 new files) + review of the SUMMARY diff |
 | Human approval and close-out procedures remain intact | Procedures 5, 6, 7 unchanged word for word | review of the SUMMARY diff |
-| Existing fleet tests pass | `./gates.sh` | **selftest**: 217 → 229 checks, `gates: PASS` (228 on a case-sensitive filesystem, where the case-variant check is skipped with a printed note) |
+| Existing fleet tests pass | `./gates.sh` | **selftest**: 217 → 232 checks, `gates: PASS` (231 on a case-sensitive filesystem, where the case-variant check is skipped with a printed note) |
 | (spec) `--plan` side-effect free | No mkdir, no keychain, no pi, no network | **selftest** |
 | (spec) missing key is one clear error | `die` naming `security add-generic-password -U -a "$USER" -s fleet-openrouter-key -w` | **selftest** |
 | (spec) env scrub | `PI_CMUX_*`, every `CMUX_*`, `PI_CODING_AGENT_SESSION_DIR` removed | **selftest** |
 | (audit) key never in any argv | export + `exec pi`, no `env VAR=…` | **selftest** (recording `env` on `PATH`) |
 | (audit) refusals robust to case, unclean `HOME`, session paths, symlinks | identity + case-insensitive containment; `HOME` validated; `--session`/`--fork` path values, `--export` and `--api-key` refused; symlink scan | **selftest** (section 19b, each check run once against the unfixed 896f7d5 and seen to fail) |
+| (audit 2) xtrace never prints the key; no symlink at any depth in the agent dir; no dangling symlink on `~/.pi`, the kit, the agent dir or caller paths | `set +x` first; unlimited-depth scan; `no_dangling` per path component | **selftest** (section 19c, each check run once against the unfixed be46fbb and seen to fail) |
 | (spec) relaunch idempotent, auth kept | only `settings.json` / `mcp.json` rewritten | **selftest** |
 
 ## 6. Install (once, on the Mac)
@@ -186,6 +189,23 @@ Live checks for the orchestrator to run on the Mac after merge-readiness, in ord
 | 10 | Open the Claude Code orchestrator as usual and ask it to summarize its standing procedures | it quotes `AGENTS.md` content (the `@AGENTS.md` import resolves); `/memory` lists `orchestrator/CLAUDE.md` with the import |
 
 ## 8. Risks and known gaps (verified by reading source, not live)
+
+**What the refusals do and do not cover.** The launcher guards against ACCIDENTAL misconfiguration:
+
+- a wrong or inherited environment variable (`FLEET_PI_HOME`, `PI_CODING_AGENT_DIR`, `HOME`, `PI_CODING_AGENT_SESSION_DIR`, `CMUX_*`);
+- a stale or dangling symlink;
+- a case variant of a path;
+- a command line copied with `--session <path>` or `--api-key`;
+- a traced shell.
+
+It is **not a sandbox**. These are outside it:
+
+- **Writers during the run.** Anyone or anything that can write inside the agent dir or `$HOME` while Pi runs.
+- **Time-of-check to time-of-use.** The launcher's checks and symlink scan run once, before `exec`. Nothing stops a symlink created afterwards, before or during Pi's own writes.
+- **The extensions' own `homedir()` use.** The referenced extensions, which this issue may not rewrite, use `homedir()` themselves: `lysten-guardrails` appends to `~/.pi/logs/mcp-audit.log` and reads `~/.pi/lysten-guardrails.json` and `~/.pi/agent/mcp.json`, and `reviewStages` reads `~/.pi/agent/review.json`.
+- **Rex program resume.** It restarts Pi without the launcher.
+
+These residuals are each detailed below.
 
 - **`lysten-guardrails` touches `~/.pi` outside `~/.pi/agent`.** It uses `homedir()`, not the agent dir:
   - **Writes:** it appends every MCP call to `~/.pi/logs/mcp-audit.log`. The global profile already writes that log; it is a log, not config.

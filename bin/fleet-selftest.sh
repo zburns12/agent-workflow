@@ -2842,4 +2842,59 @@ pio_refused "F5 sessions/<cwd> symlink" FLEET_PI_HOME="$D5"
 pio_refused "F5 --plan sessions symlink" FLEET_PI_HOME="$WORK/pihome5-sessions" -- --plan
 ok "pi-orchestrator F5: a symlinked sessions / auth.json / mcp-auth.json / settings.json / mcp.json or sessions/<cwd> in the agent dir -> REFUSED (launch and --plan)"
 
+echo "== 19c. pi-orchestrator audit pass 2 (FOLLOWUP-2: xtrace, symlinks at any depth, dangling symlinks on protected paths)" >&2
+# X1 — a traced shell never prints the key: `bash -x` and an inherited
+# SHELLOPTS=xtrace, for --plan and a fake-pi launch (key from env and from the
+# keychain stub). The canary must appear on neither stdout nor stderr.
+pio_trace() {  # MODE(bashx|shellopts) [VAR=value ...] -- [args]
+    local mode="$1"; shift
+    local envs=()
+    while [[ $# -gt 0 && "$1" != -- ]]; do envs+=("$1"); shift; done
+    [[ "${1:-}" == -- ]] && shift
+    if [[ "$mode" == bashx ]]; then
+        env -i HOME="$PH" PATH="$WORK/pibin:/usr/bin:/bin" TMPDIR="$WORK" PIREC="$PIREC" \
+            FLEET_PI_EXTENSIONS="$WORK/piext" "${envs[@]+"${envs[@]}"}" /bin/bash -x "$PIO" "$@"
+    else
+        env -i HOME="$PH" PATH="$WORK/pibin:/usr/bin:/bin" TMPDIR="$WORK" PIREC="$PIREC" \
+            FLEET_PI_EXTENSIONS="$WORK/piext" SHELLOPTS=xtrace "${envs[@]+"${envs[@]}"}" "$PIO" "$@"
+    fi
+}
+for mode in bashx shellopts; do
+    for keyvar in OPENROUTER_API_KEY FAKE_SEC_KEY; do
+        for args in "--plan" ""; do
+            pi_reset
+            # shellcheck disable=SC2086
+            rc=0; pio_trace "$mode" "$keyvar=sk-TRACE-CANARY" REX_BLOCK=block:0 -- $args >"$WORK/pio-x.out" 2>"$WORK/pio-x.err" || rc=$?
+            [[ $rc -eq 0 ]] || fail "X1 $mode $keyvar '${args:-launch}' -> exit $rc: $(tail -3 "$WORK/pio-x.err")"
+            if grep -q 'sk-TRACE-CANARY' "$WORK/pio-x.out" "$WORK/pio-x.err"; then
+                fail "X1: the key was printed under $mode ($keyvar, ${args:-launch}): $(grep -h 'sk-TRACE-CANARY' "$WORK/pio-x.out" "$WORK/pio-x.err" | head -2)"
+            fi
+            [[ -n "$args" ]] || grep -qx 'OPENROUTER_API_KEY=sk-TRACE-CANARY' "$PIREC/env" || fail "X1 $mode $keyvar: pi did not get the key"
+        done
+    done
+done
+pi_home_same "X1"
+ok "pi-orchestrator X1: under bash -x and SHELLOPTS=xtrace, --plan and a launch (env key, keychain key) never print the key"
+
+# X2 — no symlink at ANY depth in an existing agent dir
+D6="$WORK/pihome6"; rm -rf "$D6"; mkdir -p "$D6/sessions/--cwd--"
+ln -s "$PH/.pi/agent/sessions-s.jsonl" "$D6/sessions/--cwd--/s.jsonl"
+pio_refused "X2 sessions/<cwd>/<file> symlink (depth 3)" FLEET_PI_HOME="$D6"
+pio_refused "X2 --plan depth-3 symlink" FLEET_PI_HOME="$D6" -- --plan
+mkdir -p "$D6/a/b/c/d"; rm "$D6/sessions/--cwd--/s.jsonl"; ln -s "$PH/.pi" "$D6/a/b/c/d/e"
+pio_refused "X2 depth-5 symlink" FLEET_PI_HOME="$D6"
+ok "pi-orchestrator X2: a symlink 3 or 5 levels deep in the agent dir (session file link) -> REFUSED (launch and --plan)"
+
+# X3 — a symlink that does not resolve to an existing directory on a protected
+# path or the agent dir path is refused; its target is never created.
+PH7="$WORK/pihome7"; mkdir -p "$PH7"; ln -s "$WORK/pi7target" "$PH7/.pi"
+pio_refused "X3 dangling ~/.pi, FLEET_PI_HOME=<its target>/agent" HOME="$PH7" FLEET_PI_HOME="$WORK/pi7target/agent"
+pio_refused "X3 --plan dangling ~/.pi" HOME="$PH7" FLEET_PI_HOME="$WORK/pi7target/agent" -- --plan
+[[ ! -e "$WORK/pi7target" ]] || fail "X3: the dangling ~/.pi target was created"
+ln -s "$WORK/nowhere8" "$WORK/dangle8"
+pio_refused "X3 dangling component in the agent dir path" FLEET_PI_HOME="$WORK/dangle8/agent"
+pio_refused "X3 dangling component in caller PI_CODING_AGENT_DIR" PI_CODING_AGENT_DIR="$WORK/dangle8/agent"
+[[ ! -e "$WORK/nowhere8" ]] || fail "X3: a dangling component's target was created"
+ok "pi-orchestrator X3: dangling symlink as ~/.pi (launch and --plan) or inside the agent dir / caller PI_CODING_AGENT_DIR path -> REFUSED; targets never created"
+
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator) verified" >&2

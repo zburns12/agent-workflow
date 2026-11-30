@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Tracing off FIRST, before any line can expand the key: an inherited
+# SHELLOPTS=xtrace or `bash -x pi-orchestrator.sh` would otherwise print it
+# (PS4 / BASH_XTRACEFD only matter while tracing is on, and it never is).
+set +x
 #
 # pi-orchestrator.sh — start Pi as the fleet orchestrator (LYS-750 phase A).
 #
@@ -44,8 +48,10 @@
 # ~/.pi/agent) or this kit — by case-insensitive spelling AND by filesystem
 # identity (-ef on every existing ancestor: APFS case variants, symlinks); a
 # caller PI_CODING_AGENT_DIR that names any other directory (a different
-# spelling of the same directory is fine); a symlink inside an existing agent
-# dir (two levels deep); among the extra args --agent-dir, --session-dir,
+# spelling of the same directory is fine); a symlink at any depth inside an
+# existing agent dir; a symlink that does not resolve to an existing directory
+# anywhere on the paths of ~/.pi, the kit, the agent dir or the caller's
+# PI_CODING_AGENT_DIR; among the extra args --agent-dir, --session-dir,
 # --export, --api-key, and --session / --fork with anything but a bare
 # session ID.
 # Missing key, pi or extension package: exit 1, one line, before Pi starts.
@@ -54,7 +60,10 @@
 # first for the same reason), PI_CODING_AGENT_SESSION_DIR (sessions stay in
 # the agent dir). REX_BLOCK / REX_SESSION / REX_SERVER pass through untouched
 # so launch-worker.sh run from Pi selects the rex backend. Outside a Rex
-# terminal it warns and starts anyway.
+# terminal it warns and starts anyway. xtrace is forced off on the first line,
+# so a traced shell never prints the key.
+# These refusals guard against ACCIDENTAL misconfiguration; they are not a
+# sandbox (threat model: patches/pi-rex-migration.md §8).
 
 set -euo pipefail
 
@@ -166,24 +175,48 @@ same_dir() {
     [[ "$ta" == "$tb" && "$a" -ef "$b" ]]
 }
 
+# no_dangling PATH LABEL — every component of PATH is a real directory, a
+# symlink to an existing directory, or absent. A symlink that does not resolve
+# to an existing directory is refused: canon would treat it as a missing
+# component, the identity checks would not see through it, and `mkdir -p`
+# would later create its target (e.g. a dangling ~/.pi -> /x with
+# FLEET_PI_HOME=/x/agent writes through ~/.pi/agent).
+no_dangling() {
+    local p="" rest="${1#/}" c
+    while [[ -n "$rest" ]]; do
+        c="${rest%%/*}"
+        if [[ "$rest" == */* ]]; then rest="${rest#*/}"; else rest=""; fi
+        p="$p/$c"
+        if [[ -L "$p" && ! -d "$p" ]]; then
+            refuse "$2: $p is a symlink to '$(readlink "$p")', which is not an existing directory"
+        fi
+    done
+}
+
 [[ -n "${HOME:-}" ]] || refuse "HOME is not set"
 HOME_CLEAN="$(abs_clean "$HOME")" || refuse "HOME must be an absolute path without . or .. components, got '$HOME'"
 RAW_HOME="${FLEET_PI_HOME:-$HOME_CLEAN/.local/state/fleet-pi-orchestrator}"
 CLEAN="$(abs_clean "$RAW_HOME")" || refuse "FLEET_PI_HOME must be an absolute path without . or .. components, got '$RAW_HOME'"
+no_dangling "$HOME_CLEAN/.pi" "the global Pi dir (protected)"
+no_dangling "$KIT_ROOT" "the kit checkout (protected)"
+no_dangling "$CLEAN" "agent dir path"
 AGENT_DIR="$(canon "$CLEAN")" || refuse "cannot resolve the agent dir '$CLEAN'"
 DOT_PI="$(canon "$HOME_CLEAN/.pi")" || refuse "cannot resolve $HOME_CLEAN/.pi"
 inside "$AGENT_DIR" "$DOT_PI" && refuse "agent dir $AGENT_DIR is inside $DOT_PI — the global Pi profile is never used by the orchestrator (set FLEET_PI_HOME elsewhere)"
 inside "$AGENT_DIR" "$KIT_ROOT" && refuse "agent dir $AGENT_DIR is inside the kit checkout $KIT_ROOT — auth and sessions must live outside the repo"
 if [[ -n "${PI_CODING_AGENT_DIR:-}" ]]; then
     CALLER="$(abs_clean "$PI_CODING_AGENT_DIR")" || refuse "PI_CODING_AGENT_DIR='$PI_CODING_AGENT_DIR' in your environment is not a clean absolute path; unset it"
+    no_dangling "$CALLER" "PI_CODING_AGENT_DIR path"
     CALLER="$(canon "$CALLER")" || refuse "cannot resolve PI_CODING_AGENT_DIR '$CALLER'"
     same_dir "$CALLER" "$AGENT_DIR" || refuse "PI_CODING_AGENT_DIR in your environment points Pi at $CALLER, not the orchestrator profile $AGENT_DIR; unset it"
 fi
-# No symlinks inside an existing agent dir (two levels: top-level entries and
-# e.g. sessions/<cwd>/): Pi and this script would write through them, such as
-# a sessions -> ~/.pi/agent/sessions link.
+# No symlink at ANY depth inside an existing agent dir: Pi and this script
+# would write through it (sessions -> ~/.pi/agent/sessions, or one session
+# file sessions/<cwd>/s.jsonl -> …, appended to on --continue). The dir holds
+# only settings, auth, MCP state and sessions — nothing installs packages into
+# it (patches/pi-rex-migration.md §3).
 if [[ -d "$AGENT_DIR" ]]; then
-    LINK="$(find "$AGENT_DIR" -mindepth 1 -maxdepth 2 -type l -print 2>/dev/null || true)"
+    LINK="$(find "$AGENT_DIR" -mindepth 1 -type l -print 2>/dev/null || true)"
     LINK="${LINK%%$'\n'*}"
     [[ -z "$LINK" ]] || refuse "symlink inside the agent dir: $LINK -> $(readlink "$LINK") — Pi would write through it; remove it"
 fi
