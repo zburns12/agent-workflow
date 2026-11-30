@@ -89,6 +89,11 @@ die()  { echo "pi-orchestrator: $*" >&2; exit 1; }
 refuse() { echo "pi-orchestrator: REFUSED: $*" >&2; exit 2; }
 usage() { sed -n '/^# Usage:/,/^#   FLEET_PI_EXTENSIONS/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//' >&2; }
 
+# shown ARG — how an argument may appear in a message: a flag by its name
+# only (never a `=value`, which may be a credential such as --api-key=…), any
+# other word as itself. Messages never print a value that FOLLOWS a flag.
+shown() { case "$1" in -*) printf '%s' "${1%%=*}" ;; *) printf '%s' "$1" ;; esac; }
+
 PLAN=0
 EXTRA=()
 while [[ $# -gt 0 ]]; do
@@ -96,7 +101,8 @@ while [[ $# -gt 0 ]]; do
         --plan) PLAN=1; shift ;;
         -h|--help) usage; exit 0 ;;
         --) shift; EXTRA=("$@"); break ;;
-        *) usage; echo "pi-orchestrator: unknown argument '$1' (extra pi args go after --)" >&2; exit 2 ;;
+        -*) usage; echo "pi-orchestrator: unknown argument '$(shown "$1")' (value not shown; extra pi args go after --)" >&2; exit 2 ;;
+        *) usage; echo "pi-orchestrator: unexpected positional argument (not shown; extra pi args go after --)" >&2; exit 2 ;;
     esac
 done
 # Extra pi args must not move config or session storage out of the agent dir,
@@ -116,7 +122,7 @@ while [[ $i -lt ${#EXTRA[@]} ]]; do
             refuse "'--api-key' among the extra pi args: a key on the command line is visible to ps; use the keychain item or OPENROUTER_API_KEY" ;;
         --session|--fork)
             v="${EXTRA[$((i + 1))]:-}"
-            session_id_ok "$v" || refuse "'$a ${v:-<missing>}' among the extra pi args: only a bare session ID is allowed (a path would put sessions outside the agent dir)"
+            session_id_ok "$v" || refuse "'$a $(shown "${v:-<missing>}")' among the extra pi args: only a bare session ID is allowed (a path would put sessions outside the agent dir)"
             i=$((i + 1)) ;;
         --session=*|--fork=*)
             session_id_ok "${a#*=}" || refuse "'$a' among the extra pi args: only a bare session ID is allowed (a path would put sessions outside the agent dir)" ;;

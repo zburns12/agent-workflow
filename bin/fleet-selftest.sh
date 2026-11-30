@@ -2897,4 +2897,21 @@ pio_refused "X3 dangling component in caller PI_CODING_AGENT_DIR" PI_CODING_AGEN
 [[ ! -e "$WORK/nowhere8" ]] || fail "X3: a dangling component's target was created"
 ok "pi-orchestrator X3: dangling symlink as ~/.pi (launch and --plan) or inside the agent dir / caller PI_CODING_AGENT_DIR path -> REFUSED; targets never created"
 
+echo "== 19d. pi-orchestrator audit pass 3 (FOLLOWUP-3: no message echoes a credential-bearing argument)" >&2
+# A1 — --api-key's value never appears in any message, on either side of --
+# (a forgotten separator hits the outer parser's unknown-argument branch).
+for args in "--api-key=sk-ARG-CANARY" "--api-key sk-ARG-CANARY" "-- --api-key=sk-ARG-CANARY" "-- --api-key sk-ARG-CANARY"; do
+    for plan in "" "--plan"; do
+        pi_reset
+        # shellcheck disable=SC2086
+        rc=0; pio OPENROUTER_API_KEY=k -- $plan $args >"$WORK/pio-a1.out" 2>"$WORK/pio-a1.err" || rc=$?
+        [[ $rc -eq 2 && ! -e "$PIREC/argv" ]] || fail "A1 '$plan $args' -> exit $rc (want 2, pi not run): $(tail -1 "$WORK/pio-a1.err")"
+        if grep -q 'sk-ARG-CANARY' "$WORK/pio-a1.out" "$WORK/pio-a1.err"; then
+            fail "A1: '$plan $args' echoed the key: $(grep -h 'sk-ARG-CANARY' "$WORK/pio-a1.out" "$WORK/pio-a1.err" | head -1)"
+        fi
+    done
+done
+pi_home_same "A1"
+ok "pi-orchestrator A1: --api-key=K / --api-key K, before and after --, with and without --plan -> exit 2, the value on neither stdout nor stderr"
+
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator) verified" >&2
