@@ -2761,4 +2761,85 @@ pi_home_same "passthrough"
 grep -q 'GLOBAL-SENTINEL' "$PH/.pi/agent/auth.json" || fail "the global auth.json sentinel changed"
 ok "pi-orchestrator: extra args after -- reach pi; sandbox \$HOME/.pi byte-identical after every case"
 
+echo "== 19b. pi-orchestrator audit fixes (FOLLOWUP-1: key never in argv, case/identity containment, unclean HOME, session-path args, symlinks)" >&2
+# F1 — the key is never an argument of ANY process. A recording `env` sits
+# first on PATH: if the launcher hands Pi its environment through
+# `env VAR=… pi`, the key is in env's argv and the recorder sees it (the fake
+# pi alone cannot: by the time it runs, env has turned arguments into
+# environment). The launcher's own argv and pi's argv are checked too.
+cat > "$WORK/pibin/env" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" >> "$PIREC/env-argv"
+exec /usr/bin/env "$@"
+EOF
+chmod +x "$WORK/pibin/env"
+pi_reset
+rc=0; pio FAKE_SEC_KEY=sk-ARGV-CANARY REX_BLOCK=block:0 >/dev/null 2>"$WORK/pio-f1.err" || rc=$?
+[[ $rc -eq 0 && -s "$PIREC/argv" ]] || fail "F1 launch -> exit $rc: $(cat "$WORK/pio-f1.err")"
+grep -qx 'OPENROUTER_API_KEY=sk-ARGV-CANARY' "$PIREC/env" || fail "F1: pi did not get the key in its environment"
+if grep -l 'sk-ARGV-CANARY' "$PIREC/env-argv" "$PIREC/argv" 2>/dev/null; then
+    fail "F1: the key appeared in a process's argv (env or pi; files above)"
+fi
+rm -f "$WORK/pibin/env"
+pi_home_same "F1"
+ok "pi-orchestrator F1: key reaches pi's environment only — never in the argv of env (recording env on PATH) or pi"
+
+# F2 — containment by identity on a case-insensitive filesystem (APFS default).
+# Only where the sandbox really is case-insensitive; never faked.
+if [[ -e "$PH/.PI" && "$PH/.PI" -ef "$PH/.pi" ]]; then
+    PKV="${PK%/*}/PIKIT"
+    [[ "$PKV" -ef "$PK" ]] || fail "F2 fixture: $PKV is not $PK on a case-insensitive FS"
+    pio_refused "F2 FLEET_PI_HOME=~/.PI/agent" FLEET_PI_HOME="$PH/.PI/agent"
+    pio_refused "F2 --plan FLEET_PI_HOME=~/.PI/agent" FLEET_PI_HOME="$PH/.PI/agent" -- --plan
+    pio_refused "F2 FLEET_PI_HOME inside the kit, case variant" FLEET_PI_HOME="$PKV/state"
+    pio_refused "F2 caller PI_CODING_AGENT_DIR=~/.PI/agent" PI_CODING_AGENT_DIR="$PH/.PI/agent"
+    PIDIRV="$PH/.local/state/FLEET-PI-ORCHESTRATOR"
+    [[ "$PIDIRV" -ef "$PIDIR" ]] || fail "F2 fixture: $PIDIRV is not the existing agent dir"
+    pi_reset
+    rc=0; pio OPENROUTER_API_KEY=k REX_BLOCK=block:0 PI_CODING_AGENT_DIR="$PIDIRV" >/dev/null 2>"$WORK/pio-f2.err" || rc=$?
+    [[ $rc -eq 0 && -s "$PIREC/argv" ]] || fail "F2: a different-case spelling of the right agent dir was refused (exit $rc): $(cat "$WORK/pio-f2.err")"
+    pi_home_same "F2"
+    ok "pi-orchestrator F2 (case-insensitive FS): ~/.PI/agent and a case variant of the kit refused (launch and --plan), caller ~/.PI/agent refused, case variant of the right agent dir accepted"
+else
+    echo "   note: F2 skipped — the sandbox filesystem is case-sensitive ($PH/.PI is not $PH/.pi)" >&2
+fi
+
+# F3 — a HOME that is not a clean absolute path is an error, not a silent /.pi
+pio_refused "F3 HOME=<home>/. with FLEET_PI_HOME=~/.pi/agent" HOME="$PH/." FLEET_PI_HOME="$PH/.pi/agent"
+pio_refused "F3 --plan HOME=<home>/." HOME="$PH/." FLEET_PI_HOME="$PH/.pi/agent" -- --plan
+pio_refused "F3 relative HOME" HOME="pihome"
+ok "pi-orchestrator F3: HOME with a '.' component or relative -> REFUSED (launch and --plan); no fallback to /.pi"
+
+# F4 — extra args cannot point session storage (or a key) outside the agent dir
+pio_refused "F4 --session <path>" -- -- --session "$PH/.pi/agent/sessions/x.jsonl"
+pio_refused "F4 --session=<path>" -- -- --session="$PH/.pi/agent/sessions/x.jsonl"
+pio_refused "F4 --session <file>.jsonl" -- -- --session x.jsonl
+pio_refused "F4 --fork <path>" -- -- --fork "$PH/.pi/agent/sessions/x.jsonl"
+pio_refused "F4 --fork=<path>" -- -- --fork="$PH/.pi/agent/sessions/x.jsonl"
+pio_refused "F4 --session with no value" -- -- --session
+pio_refused "F4 --export" -- -- --export "$PH/.pi/agent/sessions/x.jsonl"
+pio_refused "F4 --api-key" -- -- --api-key sk-x
+pio_refused "F4 --plan --session <path>" -- --plan -- --session "$PH/.pi/agent/sessions/x.jsonl"
+for pass in "--continue" "--resume" "--session-id orch-1" "--session 0a1b2c" "--session=0a1b2c" "--fork 0a1b2c"; do
+    pi_reset
+    # shellcheck disable=SC2086
+    rc=0; pio OPENROUTER_API_KEY=k REX_BLOCK=block:0 -- -- $pass >/dev/null 2>"$WORK/pio-f4.err" || rc=$?
+    [[ $rc -eq 0 && "$(tail -n 1 "$PIREC/argv")" == "${pass##* }" ]] || fail "F4: '$pass' did not pass through (exit $rc): $(cat "$WORK/pio-f4.err")"
+done
+pi_home_same "F4"
+ok "pi-orchestrator F4: --session/--fork with a path (both forms, *.jsonl, missing value), --export, --api-key refused (also with --plan); --continue, --resume, --session-id, bare session IDs pass"
+
+# F5 — no symlinks inside an existing agent dir
+for entry in sessions auth.json mcp-auth.json settings.json mcp.json; do
+    D5="$WORK/pihome5-$entry"
+    rm -rf "$D5"; mkdir -p "$D5"
+    ln -s "$PH/.pi/agent/$entry" "$D5/$entry"
+    pio_refused "F5 $entry symlink" FLEET_PI_HOME="$D5"
+done
+D5="$WORK/pihome5-deep"; rm -rf "$D5"; mkdir -p "$D5/sessions"
+ln -s "$PH/.pi/agent" "$D5/sessions/--cwd--"
+pio_refused "F5 sessions/<cwd> symlink" FLEET_PI_HOME="$D5"
+pio_refused "F5 --plan sessions symlink" FLEET_PI_HOME="$WORK/pihome5-sessions" -- --plan
+ok "pi-orchestrator F5: a symlinked sessions / auth.json / mcp-auth.json / settings.json / mcp.json or sessions/<cwd> in the agent dir -> REFUSED (launch and --plan)"
+
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator) verified" >&2

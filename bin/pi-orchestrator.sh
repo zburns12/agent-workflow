@@ -21,7 +21,8 @@
 # The OpenRouter key is never committed and never copied from the global
 # profile: an OPENROUTER_API_KEY already in the environment wins, otherwise it
 # is read from the macOS keychain item fleet-openrouter-key (the fleet-t3-token
-# pattern of t3/t3.env) and handed to Pi in its environment only.
+# pattern of t3/t3.env) and handed to Pi in its environment only: exported in
+# this shell before `exec pi`, never an argument of any process (`ps`-safe).
 #
 # Usage:
 #   pi-orchestrator.sh [--plan] [-- <extra pi args, e.g. --continue>]
@@ -38,9 +39,15 @@
 #                        (default ~/code/pi-extensions); referenced, never copied
 #   OPENROUTER_API_KEY   wins over the keychain item when set
 #
-# Refuses (exit 2, one line, nothing created): an agent dir that is or is
-# inside ~/.pi (so ~/.pi/agent) or this kit; a caller PI_CODING_AGENT_DIR that
-# names any other directory; --agent-dir / --session-dir among the extra args.
+# Refuses (exit 2, one line, nothing created; --plan too): a HOME that is not
+# a clean absolute path; an agent dir that is or is inside ~/.pi (so
+# ~/.pi/agent) or this kit — by case-insensitive spelling AND by filesystem
+# identity (-ef on every existing ancestor: APFS case variants, symlinks); a
+# caller PI_CODING_AGENT_DIR that names any other directory (a different
+# spelling of the same directory is fine); a symlink inside an existing agent
+# dir (two levels deep); among the extra args --agent-dir, --session-dir,
+# --export, --api-key, and --session / --fork with anything but a bare
+# session ID.
 # Missing key, pi or extension package: exit 1, one line, before Pi starts.
 # Scrubbed from Pi's environment: PI_CMUX_* (pi-cmux worker identity), every
 # CMUX_* (Rex terminals can carry stale ones; launch-worker.sh checks Rex
@@ -83,11 +90,29 @@ while [[ $# -gt 0 ]]; do
         *) usage; echo "pi-orchestrator: unknown argument '$1' (extra pi args go after --)" >&2; exit 2 ;;
     esac
 done
-for a in "${EXTRA[@]+"${EXTRA[@]}"}"; do
+# Extra pi args must not move config or session storage out of the agent dir,
+# nor put a key in argv (pi 1.7.0 --help; none of these has a short form).
+#   --agent-dir / --session-dir / --export / --api-key  always refused
+#   --session / --fork  allowed only with a bare session ID ([A-Za-z0-9][A-Za-z0-9._-]*,
+#                       not *.jsonl) — a path would read or append outside the agent dir
+# --continue, --resume, --session-id <id>, --no-session … pass through.
+session_id_ok() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$1" != *.jsonl ]]; }
+i=0
+while [[ $i -lt ${#EXTRA[@]} ]]; do
+    a="${EXTRA[$i]}"
     case "$a" in
-        --agent-dir|--agent-dir=*|--session-dir|--session-dir=*)
+        --agent-dir|--agent-dir=*|--session-dir|--session-dir=*|--export|--export=*)
             refuse "'$a' among the extra pi args: the agent dir and its sessions are set by this script" ;;
+        --api-key|--api-key=*)
+            refuse "'--api-key' among the extra pi args: a key on the command line is visible to ps; use the keychain item or OPENROUTER_API_KEY" ;;
+        --session|--fork)
+            v="${EXTRA[$((i + 1))]:-}"
+            session_id_ok "$v" || refuse "'$a ${v:-<missing>}' among the extra pi args: only a bare session ID is allowed (a path would put sessions outside the agent dir)"
+            i=$((i + 1)) ;;
+        --session=*|--fork=*)
+            session_id_ok "${a#*=}" || refuse "'$a' among the extra pi args: only a bare session ID is allowed (a path would put sessions outside the agent dir)" ;;
     esac
+    i=$((i + 1))
 done
 
 # abs_clean PATH — PATH without trailing slashes; fails unless absolute with
@@ -108,26 +133,62 @@ canon() {
         p="${p%/*}"
         [[ -z "$p" ]] && p=/
     done
-    p="$(cd -P "$p" && pwd -P)"
+    p="$(cd -P "$p" && pwd -P)" || return 1
     [[ "$p" == / ]] && p=""
     printf '%s%s\n' "$p" "$rest"
 }
-inside() { [[ "$1" == "$2" || "$1" == "$2"/* ]]; }
+lower() { printf '%s\n' "$1" | tr '[:upper:]' '[:lower:]'; }
+# inside A B — A is B or below it. Two tests, either is enough:
+#  - by spelling, case-insensitively (APFS is case-insensitive by default, so
+#    ~/.PI is ~/.pi; this also covers a B that does not exist yet);
+#  - by filesystem identity: A or one of its existing ancestors IS B (-ef:
+#    same device and inode, whatever the spelling, through symlinks).
+inside() {
+    local a="$1" b="$2" la lb
+    la="$(lower "$a")"; lb="$(lower "$b")"
+    [[ "$la" == "$lb" || "$la" == "$lb"/* ]] && return 0
+    [[ -e "$b" ]] || return 1
+    while :; do
+        [[ -e "$a" && "$a" -ef "$b" ]] && return 0
+        [[ "$a" == / || -z "$a" ]] && return 1
+        a="${a%/*}"; [[ -z "$a" ]] && a=/
+    done
+}
+# same_dir A B — the same directory: identical spelling, or both exist and are
+# the same file, or neither tail exists yet and their existing ancestors are
+# the same file with identical tails (canon output, so ancestors are physical).
+same_dir() {
+    [[ "$1" == "$2" ]] && return 0
+    [[ -e "$1" && -e "$2" ]] && { [[ "$1" -ef "$2" ]]; return; }
+    local a="$1" b="$2" ta="" tb=""
+    while [[ ! -e "$a" ]]; do ta="/${a##*/}$ta"; a="${a%/*}"; [[ -z "$a" ]] && a=/; done
+    while [[ ! -e "$b" ]]; do tb="/${b##*/}$tb"; b="${b%/*}"; [[ -z "$b" ]] && b=/; done
+    [[ "$ta" == "$tb" && "$a" -ef "$b" ]]
+}
 
-[[ -n "${HOME:-}" ]] || die "HOME is not set"
-RAW_HOME="${FLEET_PI_HOME:-$HOME/.local/state/fleet-pi-orchestrator}"
+[[ -n "${HOME:-}" ]] || refuse "HOME is not set"
+HOME_CLEAN="$(abs_clean "$HOME")" || refuse "HOME must be an absolute path without . or .. components, got '$HOME'"
+RAW_HOME="${FLEET_PI_HOME:-$HOME_CLEAN/.local/state/fleet-pi-orchestrator}"
 CLEAN="$(abs_clean "$RAW_HOME")" || refuse "FLEET_PI_HOME must be an absolute path without . or .. components, got '$RAW_HOME'"
-AGENT_DIR="$(canon "$CLEAN")"
-DOT_PI="$(canon "$(abs_clean "$HOME")/.pi")"
+AGENT_DIR="$(canon "$CLEAN")" || refuse "cannot resolve the agent dir '$CLEAN'"
+DOT_PI="$(canon "$HOME_CLEAN/.pi")" || refuse "cannot resolve $HOME_CLEAN/.pi"
 inside "$AGENT_DIR" "$DOT_PI" && refuse "agent dir $AGENT_DIR is inside $DOT_PI — the global Pi profile is never used by the orchestrator (set FLEET_PI_HOME elsewhere)"
 inside "$AGENT_DIR" "$KIT_ROOT" && refuse "agent dir $AGENT_DIR is inside the kit checkout $KIT_ROOT — auth and sessions must live outside the repo"
 if [[ -n "${PI_CODING_AGENT_DIR:-}" ]]; then
     CALLER="$(abs_clean "$PI_CODING_AGENT_DIR")" || refuse "PI_CODING_AGENT_DIR='$PI_CODING_AGENT_DIR' in your environment is not a clean absolute path; unset it"
-    CALLER="$(canon "$CALLER")"
-    [[ "$CALLER" == "$AGENT_DIR" ]] || refuse "PI_CODING_AGENT_DIR in your environment points Pi at $CALLER, not the orchestrator profile $AGENT_DIR; unset it"
+    CALLER="$(canon "$CALLER")" || refuse "cannot resolve PI_CODING_AGENT_DIR '$CALLER'"
+    same_dir "$CALLER" "$AGENT_DIR" || refuse "PI_CODING_AGENT_DIR in your environment points Pi at $CALLER, not the orchestrator profile $AGENT_DIR; unset it"
+fi
+# No symlinks inside an existing agent dir (two levels: top-level entries and
+# e.g. sessions/<cwd>/): Pi and this script would write through them, such as
+# a sessions -> ~/.pi/agent/sessions link.
+if [[ -d "$AGENT_DIR" ]]; then
+    LINK="$(find "$AGENT_DIR" -mindepth 1 -maxdepth 2 -type l -print 2>/dev/null || true)"
+    LINK="${LINK%%$'\n'*}"
+    [[ -z "$LINK" ]] || refuse "symlink inside the agent dir: $LINK -> $(readlink "$LINK") — Pi would write through it; remove it"
 fi
 
-EXT_RAW="${FLEET_PI_EXTENSIONS:-$HOME/code/pi-extensions}"
+EXT_RAW="${FLEET_PI_EXTENSIONS:-$HOME_CLEAN/code/pi-extensions}"
 EXT_DIR="$(abs_clean "$EXT_RAW")" || refuse "FLEET_PI_EXTENSIONS must be an absolute path without . or .. components, got '$EXT_RAW'"
 case "$EXT_DIR" in
     *[\|\&\\\"]*) refuse "FLEET_PI_EXTENSIONS contains one of | & \\ \" — not supported in the rendered settings.json" ;;
@@ -243,8 +304,12 @@ TMP="$AGENT_DIR/.mcp.json.tmp.$$"
 cp "$PROFILE/mcp.json" "$TMP"
 mv -f "$TMP" "$AGENT_DIR/mcp.json"
 
-UNSETS=()
-for v in "${SCRUB[@]+"${SCRUB[@]}"}"; do UNSETS+=(-u "$v"); done
+# The key goes into this shell's environment and Pi inherits it: it is never
+# an argument of any process (no `env VAR=…`, no --api-key), so `ps` never
+# shows it. Scrubbed variables are unset here for the same reason.
+for v in "${SCRUB[@]+"${SCRUB[@]}"}"; do unset "$v"; done
+export PI_CODING_AGENT_DIR="$AGENT_DIR"
+export OPENROUTER_API_KEY="$KEY"
+KEY=""
 cd "$ORCH_DIR"
-exec env "${UNSETS[@]+"${UNSETS[@]}"}" PI_CODING_AGENT_DIR="$AGENT_DIR" OPENROUTER_API_KEY="$KEY" \
-    "$PI_BIN" "${PI_ARGV[@]}"
+exec "$PI_BIN" "${PI_ARGV[@]}"

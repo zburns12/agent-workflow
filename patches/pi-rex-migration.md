@@ -67,13 +67,13 @@ mcp.log, models-store.json, sessions/ …   # Pi's own state
 
 Both files are written atomically (temp file + `mv`). A `git pull` takes effect on the next launch, and auth survives because the launcher writes only those two files. Pi writes a few bookkeeping keys into `settings.json`, such as `lastChangelogVersion`. They are lost on the next launch. That is harmless: with the key absent, Pi records the version and shows no changelog (`interactive-mode.js`, `getChangelogForDisplay`). Exposure or enable changes made in `/mcp` are saved to `mcp.json` and are also reset on the next launch. To keep one, change `pi/orchestrator/mcp.json`.
 
-Pi's command line, as `--plan` prints it:
+How Pi is started (`--plan` prints the `pi` argv). The environment is prepared in the launcher's own shell, and then the shell `exec`s Pi directly. No `env VAR=…` wrapper is used, so the key is never an argument of any process (FOLLOWUP-1, finding 1):
 
 ```
+unset PI_CMUX_* CMUX_* PI_CODING_AGENT_SESSION_DIR      # those that are set
+export PI_CODING_AGENT_DIR=<agent-dir> OPENROUTER_API_KEY=<key>
 cd <kit>/orchestrator
-env -u PI_CMUX_* -u CMUX_* -u PI_CODING_AGENT_SESSION_DIR \
-    PI_CODING_AGENT_DIR=<agent-dir> OPENROUTER_API_KEY=<key> \
-  pi --agent-dir <agent-dir> --provider openrouter --model google/gemini-4-carbon \
+exec pi --agent-dir <agent-dir> --provider openrouter --model google/gemini-4-carbon \
      --no-skills --skill <kit>/skills/spec-writer --skill <kit>/skills/dispatch \
      --append-system-prompt <kit>/pi/orchestrator/APPEND_SYSTEM.md [extra args after --]
 ```
@@ -89,7 +89,11 @@ env -u PI_CMUX_* -u CMUX_* -u PI_CODING_AGENT_SESSION_DIR \
 - **`--no-skills` + two explicit `--skill`**: `~/.agents/skills/` on this Mac holds unrelated skills (cmux …) that Pi would otherwise discover. With this flag the orchestrator has exactly the kit's two skills. `reviewStages`' own `review` skill is therefore not loaded. Its `/review` extension command still is.
 - **Pi appendix via `--append-system-prompt`, not in `AGENTS.md`**: Claude Code never sees Pi-only text, and the shared file stays harness-neutral.
 - **Model passed as `--provider openrouter --model google/gemini-4-carbon`**: the id itself contains a `/`, so naming the provider separately avoids ambiguous parsing. The id is in Pi 1.7.0's offline catalog (`pi --offline --list-models carbon`).
-- **Key by environment only**: `OPENROUTER_API_KEY` reaches Pi's process environment. It is never written to `auth.json` and never put on a command line (`--api-key` would show in `ps`).
+- **Key by environment only**: `OPENROUTER_API_KEY` is exported in the launcher's shell, which then `exec`s Pi. The key is never written to `auth.json` and is never an argument of any process: not `pi`'s (`--api-key` is refused among the extra args) and not an `env` wrapper's. The selftest puts a recording `env` first on `PATH` to prove it.
+- **Refusals compare paths by case-insensitive spelling AND by filesystem identity**: on APFS (case-insensitive by default) `~/.PI/agent` *is* `~/.pi/agent`, so a string prefix check is not containment. Every existing ancestor of the agent dir is also tested with `-ef` against `~/.pi` and the kit root. A caller `PI_CODING_AGENT_DIR` is accepted when it is the same directory under any spelling.
+- **A `HOME` that is not a clean absolute path is refused**: otherwise `~/.pi` cannot be located and the containment check would compare against `/.pi`.
+- **Extra args (after `--`) cannot move config or session storage**: `--agent-dir`, `--session-dir`, `--export` and `--api-key` are refused. `--session` / `--fork` are allowed only with a bare session ID (`[A-Za-z0-9][A-Za-z0-9._-]*`, not `*.jsonl`), in both `--flag value` and `--flag=value` forms. A path would read or append outside the agent dir. `--continue`, `--resume`, `--session-id <id>` and `--no-session` pass. Pi 1.7.0 has no short form for any of these flags.
+- **No symlinks inside an existing agent dir** (two levels: top-level entries and `sessions/<cwd>/`): Pi would write through, for example, a `sessions -> ~/.pi/agent/sessions` link.
 
 ## 4. How each LYS-750 scope item is met
 
@@ -122,16 +126,18 @@ env -u PI_CMUX_* -u CMUX_* -u PI_CODING_AGENT_SESSION_DIR \
 
 | Criterion (LYS-750) | How it is met | How it is verified |
 |---|---|---|
-| Existing global Pi configuration remains untouched | Separate agent dir. The launcher refuses an agent dir that is or is inside `~/.pi` (symlinks resolved) and a caller `PI_CODING_AGENT_DIR` pointing anywhere else. The key does not come from `~/.pi/agent/auth.json`. Known non-config touches by the referenced extensions are listed in §8. | **selftest** (sandbox `HOME/.pi` byte-identical after every case; refusals) + **live, by orchestrator** (§7 step 9) |
+| Existing global Pi configuration remains untouched | Separate agent dir. The launcher refuses an agent dir that is or is inside `~/.pi`, checked by spelling (case-insensitive) and by `-ef` identity, so case variants and symlinks are caught. It also refuses an unclean `HOME`, a caller `PI_CODING_AGENT_DIR` naming another directory, extra args that point session storage elsewhere, and symlinks inside the agent dir. The key does not come from `~/.pi/agent/auth.json`. Known non-config touches by the referenced extensions are listed in §8. | **selftest** (sandbox `HOME/.pi` byte-identical after every case; refusals) + **live, by orchestrator** (§7 step 9) |
 | Existing Claude orchestrator remains operational | `CLAUDE.md` = `@AGENTS.md`; no procedure text changed (SUMMARY diff); scripts byte-identical | **selftest** (217 base checks still pass) + **live, by orchestrator** (§7 step 10) |
 | Pi can read Linear intake and produce a valid task specification | Built-in `linear` MCP; `spec-writer` loads in Pi (frontmatter fix); `AGENTS.md` procedure 1 | **live, by orchestrator** (§7 steps 4–6) |
 | Pi can dispatch and monitor an existing Claude or Codex worker through Rex | `launch-worker.sh` from a Rex terminal → rex backend; `fleet-ctl.sh state` on the `rex:` handle; Rex vars pass through | **selftest** (env pass-through) + **live, by orchestrator** (§7 steps 7–8) |
 | Quality gates and independent review remain mandatory | Procedures 3 and the dispatch skill's verify 2/2b unchanged word for word; `bin/codex-audit.sh` byte-identical | **selftest** (diff of `bin`/`drivers` = 2 new files) + review of the SUMMARY diff |
 | Human approval and close-out procedures remain intact | Procedures 5, 6, 7 unchanged word for word | review of the SUMMARY diff |
-| Existing fleet tests pass | `./gates.sh` | **selftest**: 217 → 224 checks, `gates: PASS` |
+| Existing fleet tests pass | `./gates.sh` | **selftest**: 217 → 229 checks, `gates: PASS` (228 on a case-sensitive filesystem, where the case-variant check is skipped with a printed note) |
 | (spec) `--plan` side-effect free | No mkdir, no keychain, no pi, no network | **selftest** |
 | (spec) missing key is one clear error | `die` naming `security add-generic-password -U -a "$USER" -s fleet-openrouter-key -w` | **selftest** |
 | (spec) env scrub | `PI_CMUX_*`, every `CMUX_*`, `PI_CODING_AGENT_SESSION_DIR` removed | **selftest** |
+| (audit) key never in any argv | export + `exec pi`, no `env VAR=…` | **selftest** (recording `env` on `PATH`) |
+| (audit) refusals robust to case, unclean `HOME`, session paths, symlinks | identity + case-insensitive containment; `HOME` validated; `--session`/`--fork` path values, `--export` and `--api-key` refused; symlink scan | **selftest** (section 19b, each check run once against the unfixed 896f7d5 and seen to fail) |
 | (spec) relaunch idempotent, auth kept | only `settings.json` / `mcp.json` rewritten | **selftest** |
 
 ## 6. Install (once, on the Mac)
