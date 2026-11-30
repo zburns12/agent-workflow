@@ -1,3 +1,8 @@
+---
+name: dispatch
+description: Turn a finished spec into a running, isolated fleet worker via bin/launch-worker.sh, then verify it and close it out. Use for every dispatch, verify pass and close-out in the orchestrator.
+---
+
 # Skill: dispatch
 
 Take a finished spec (from spec-writer) and turn it into a running,

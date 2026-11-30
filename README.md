@@ -50,6 +50,21 @@ a draft PR from its own VM. There is no local worktree, so
 `FLEET_BACKENDS`. Source of truth: `grokbot/workflow.yaml`. Flow:
 `grokbot/README.md`.
 
+**Pi orchestrator (LYS-750, phase A).** An alternative to the Claude Code
+orchestrator, not a replacement: Pi (`google/gemini-4-carbon` via
+OpenRouter) running in a Rex terminal with the same context
+(`orchestrator/AGENTS.md`), the same two skills (loaded by path from this
+checkout) and the same scripts. It orchestrates only; workers stay
+claude / codex through `bin/launch-worker.sh`, which picks the rex backend
+because Pi runs in Rex. Launch from a Rex terminal with
+`bin/pi-orchestrator.sh` (`--plan` shows what it resolved without starting
+anything). Its profile is committed in `pi/orchestrator/` and materialized
+at `${FLEET_PI_HOME:-~/.local/state/fleet-pi-orchestrator}` (auth, Linear
+OAuth, sessions); the global Pi profile in `~/.pi/agent` is not used. The
+OpenRouter key comes from keychain item `fleet-openrouter-key`. Install,
+live checks and rollback (delete that directory):
+`patches/pi-rex-migration.md`.
+
 Everything for Zach's agentic development system: per-repo agent standards
 (formerly phase 1), and the dispatch/intake fleet machinery (formerly
 phase 2). Kit directories were promoted to the repo root in the 2026-08
@@ -57,8 +72,10 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
 
 ## Layout
 
-- `orchestrator/` — the orchestrator's home: `CLAUDE.md` (role, client →
-  repo mapping, routing rubric, standing procedures), `linear-intake.md`
+- `orchestrator/` — the orchestrator's home: `AGENTS.md` (role, client →
+  repo mapping, routing rubric, standing procedures — the single source of
+  truth, read by Pi directly), `CLAUDE.md` (imports it for Claude Code
+  with `@AGENTS.md`), `linear-intake.md`
   (queue conventions, phone capture recipe), `inbox/` (worker completion
   markers, gitignored) and `specs/` (staged specs, gitignored)
 - `skills/spec-writer/` — SKILL.md + spec-template.md: raw capture →
@@ -75,7 +92,8 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   driver against a stub WS client, the herdr driver against a fake
   `herdr`, the rex driver against a fake `rex` and the rex status hook on a
   real pty; run by `gates.sh`), `t3-bump.sh` (T3 and herdr pin drift check, Rex API-fingerprint check,
-  and pin bumps — see "Pins" below)
+  and pin bumps — see "Pins" below), `pi-orchestrator.sh` (starts Pi as
+  the alternative orchestrator — see "Pi orchestrator" above)
 - `drivers/` — one file per control-plane backend (`t3code.sh`, `cmux.sh`,
   `herdr.sh`, `rex.sh`, `mock.sh`) behind the five-operation fleet driver contract
   defined in `drivers/_contract.sh` (spawn / prompt / state / output / kill,
@@ -84,6 +102,9 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   revision / API-fingerprint pin; `rex-status.sh` + `rex-claude-settings.json`
   are the OSC 7501 status hooks a Rex claude worker runs. The Grok Bot cloud
   path is intentionally not a driver; `drivers/_contract.sh` says why.
+- `pi/orchestrator/` — the Pi orchestrator's committed profile:
+  `settings.json` (model, extension packages), `mcp.json` (`linear` only),
+  `APPEND_SYSTEM.md` (the Pi-only differences)
 - `grokbot/` — phone orchestrator: `workflow.yaml` (Linear states, clients,
   review policy, digest), `cloud-worker-prompt.md` (appended to every Cursor
   cloud-agent launch), `README.md` (day / evening / close-out)
@@ -103,7 +124,7 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   tier → provider/model pins — the single source of truth for pins per
   §7.4), `ws-client.mjs` (direct WS client speaking the T3 orchestration V2
   contract, verified against t3@0.1.8; the dispatch transport),
-  `clients.map` (client → repo_root, mirrors orchestrator/CLAUDE.md)
+  `clients.map` (client → repo_root, mirrors orchestrator/AGENTS.md)
 - `computers.md` — the fleet's hosts (role, Tailscale, SSH, specs, T3
   server and version, default backend, tools), the T3 pin and its bump
   cadence
@@ -196,7 +217,9 @@ program_status`; a server older than its CLI is one `note:` line).
    project and open a thread there (client repos get their T3 projects
    created automatically by `launch-worker.sh` on first dispatch). In cmux:
    the stable `orchestrator` workspace, plus one stable workspace per
-   client from the table in `orchestrator/CLAUDE.md`.
+   client from the table in `orchestrator/AGENTS.md`. The alternative Pi
+   orchestrator has its own one-time install (keychain key, Linear login):
+   §6 of `patches/pi-rex-migration.md`.
 
 7. Linear: do the 5-minute label setup in `orchestrator/linear-intake.md`.
 

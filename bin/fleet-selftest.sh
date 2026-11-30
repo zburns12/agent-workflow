@@ -31,6 +31,9 @@
 # and bin/t3-bump.sh's rex section and rex-refresh (LYS-725, LYS-727). The real rex CLI is
 # never invoked: FLEET_REX_BIN points at a missing file for every other
 # section, so nothing can fall back to the app bundle or reach a Rex server.
+# bin/pi-orchestrator.sh (LYS-750) runs against a fake `pi` and a fake
+# `security` on PATH under `env -i`, with a sandbox HOME whose ~/.pi must stay
+# byte-identical: real Pi, the keychain and the network are never reached.
 #
 # Usage: fleet-selftest.sh [--keep]   # --keep skips teardown for inspection
 
@@ -1584,6 +1587,10 @@ if [[ -z "${FLEET_SELFTEST_NESTED:-}" ]]; then
     SB7="$WORK/kit-full"
     mkdir -p "$SB7"
     cp -R "$KIT_ROOT/bin" "$KIT_ROOT/drivers" "$KIT_ROOT/t3" "$SB7/"
+    # what section 19 (pi-orchestrator) reads; orchestrator/ minus inbox/ and specs/
+    cp -R "$KIT_ROOT/pi" "$KIT_ROOT/skills" "$SB7/"
+    mkdir -p "$SB7/orchestrator"
+    cp "$KIT_ROOT/orchestrator/AGENTS.md" "$KIT_ROOT/orchestrator/CLAUDE.md" "$SB7/orchestrator/"
     OLD7="$(. "$SB7/drivers/herdr.env"; echo "$HERDR_VERSION/$HERDR_PROTOCOL")"
     NEW7P="$(( $(. "$SB7/drivers/herdr.env"; echo "$HERDR_PROTOCOL") + 1 ))"
     [[ "$OLD7" != "0.9.6/$NEW7P" ]] || fail "real-bump fixture: target equals the current pin"
@@ -2587,4 +2594,324 @@ rc=0; BOUT="$(rbump check)" || rc=$?
 rm -f "$RSTUB/cli-version" "$RSTUB/cli-api" "$RSTUB/server-version" "$RSTUB/server-api" "$RSTUB/api-extra"
 ok "t3-bump rex-refresh: no version argument (rex-to gone); refuses with the server down or its API list unreadable; re-takes fingerprint + last-verified build from the server on green (CLI ahead is fine); restores on red"
 
-echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty) verified" >&2
+echo "== 19. bin/pi-orchestrator.sh against a fake pi (sandbox kit, temp HOME, env -i, no keychain, no network)" >&2
+# The Pi orchestrator launcher (LYS-750). Runs under `env -i` with PATH =
+# fake bin + /usr/bin:/bin, so `bash` is the system bash (3.2 on macOS), `pi`
+# is a recorder and `security` is a stub — the real keychain and real Pi are
+# never reached. HOME is a sandbox holding a fake global profile (~/.pi/agent
+# with an auth.json sentinel) that must be byte-identical after every case.
+PK="$WORK/pikit"
+mkdir -p "$PK/bin" "$PK/pi" "$PK/skills" "$PK/orchestrator"
+cp "$KIT_ROOT/bin/pi-orchestrator.sh" "$PK/bin/"
+cp -R "$KIT_ROOT/pi/orchestrator" "$PK/pi/"
+cp -R "$KIT_ROOT/skills/spec-writer" "$KIT_ROOT/skills/dispatch" "$PK/skills/"
+cp "$KIT_ROOT/orchestrator/AGENTS.md" "$KIT_ROOT/orchestrator/CLAUDE.md" "$PK/orchestrator/"
+PK="$(cd "$PK" && pwd -P)"
+PIO="$PK/bin/pi-orchestrator.sh"
+PH="$WORK/pihome"
+mkdir -p "$PH/.pi/agent" "$WORK/piext/reviewStages" "$WORK/piext/lysten-guardrails" "$WORK/pibin" "$WORK/pirec"
+printf '{"packages":["../../code/pi-hindsight-memory"]}\n' > "$PH/.pi/agent/settings.json"
+printf '{"openrouter":{"type":"api_key","key":"GLOBAL-SENTINEL"}}\n' > "$PH/.pi/agent/auth.json"
+PIDIR="$PH/.local/state/fleet-pi-orchestrator"   # the default agent dir under the sandbox HOME
+PIREC="$WORK/pirec"
+cat > "$WORK/pibin/pi" <<'EOF'
+#!/bin/sh
+# fake pi: record argv (one per line), cwd and environment, then exit 0
+: > "$PIREC/argv"
+for a in "$@"; do printf '%s\n' "$a" >> "$PIREC/argv"; done
+pwd -P > "$PIREC/cwd"
+env > "$PIREC/env"
+exit 0
+EOF
+cat > "$WORK/pibin/security" <<'EOF'
+#!/bin/sh
+# fake macOS security: answers find-generic-password from FAKE_SEC_KEY
+echo "$*" >> "$PIREC/security-calls"
+[ "$1" = find-generic-password ] && [ -n "${FAKE_SEC_KEY:-}" ] && { printf '%s\n' "$FAKE_SEC_KEY"; exit 0; }
+exit 44
+EOF
+chmod +x "$WORK/pibin/pi" "$WORK/pibin/security"
+pi_home_snap() { ( cd "$PH/.pi" && find . -print | LC_ALL=C sort && find . -type f -exec shasum {} \; | LC_ALL=C sort ); }
+PISNAP="$(pi_home_snap)"
+pi_home_same() { [[ "$(pi_home_snap)" == "$PISNAP" ]] || fail "$1: \$HOME/.pi in the sandbox HOME changed"; }
+pi_reset() { rm -rf "$PIREC" && mkdir -p "$PIREC"; }
+# pio [VAR=value ...] -- [args] — run the launcher under env -i
+pio() {
+    local envs=()
+    while [[ $# -gt 0 && "$1" != -- ]]; do envs+=("$1"); shift; done
+    [[ "${1:-}" == -- ]] && shift
+    env -i HOME="$PH" PATH="$WORK/pibin:/usr/bin:/bin" TMPDIR="$WORK" PIREC="$PIREC" \
+        FLEET_PI_EXTENSIONS="$WORK/piext" "${envs[@]+"${envs[@]}"}" "$PIO" "$@"
+}
+
+# a. --plan: names everything, creates nothing, never runs pi or security, never prints the key
+pi_reset
+rc=0; pio OPENROUTER_API_KEY=sk-PLAN-SECRET -- --plan >"$WORK/pio-plan.out" 2>"$WORK/pio-plan.err" || rc=$?
+[[ $rc -eq 0 ]] || fail "pi-orchestrator --plan -> exit $rc: $(cat "$WORK/pio-plan.err")"
+for want in "model: openrouter/google/gemini-4-carbon" "skill: $PK/skills/spec-writer" "skill: $PK/skills/dispatch" \
+    "mcp-server: linear " "package-out: pi-hindsight-memory" "package-out: pi-cmux" "package-in: $WORK/piext/lysten-guardrails (ok)" \
+    "agent-dir: $PIDIR (created on first launch" "context-file: $PK/orchestrator/AGENTS.md" "key: OPENROUTER_API_KEY from the environment"; do
+    grep -qF -- "$want" "$WORK/pio-plan.out" || fail "--plan output lacks '$want': $(cat "$WORK/pio-plan.out")"
+done
+grep -q "CLAUDE.md" <(grep '^context-file:' "$WORK/pio-plan.out") && fail "--plan lists orchestrator/CLAUDE.md as a context file (AGENTS.md wins in that directory)"
+grep -q "sk-PLAN-SECRET" "$WORK/pio-plan.out" "$WORK/pio-plan.err" && fail "--plan printed the key"
+[[ ! -e "$PH/.local" && ! -e "$PIREC/argv" && ! -e "$PIREC/security-calls" ]] || fail "--plan created the agent dir or ran pi/security"
+rc=0; pio -- --plan >"$WORK/pio-plan2.out" 2>&1 || rc=$?
+[[ $rc -eq 0 && ! -e "$PIREC/security-calls" ]] && grep -q "key: macOS keychain item fleet-openrouter-key" "$WORK/pio-plan2.out" \
+    || fail "--plan without a key in the environment read the keychain or misreported the key source (exit $rc)"
+pi_home_same "--plan"
+grep -qiE 'hindsight|cmux|subagents|mcp-adapter' "$KIT_ROOT/pi/orchestrator/settings.json" && fail "pi/orchestrator/settings.json names an excluded package"
+ok "pi-orchestrator --plan: model, both skills, linear, hindsight + cmux excluded, AGENTS.md once; creates nothing, no pi, no keychain read, key never printed"
+
+# b. missing key: one clear error naming the security command, before Pi starts, nothing created
+pi_reset
+rc=0; pio >"$WORK/pio-nokey.out" 2>"$WORK/pio-nokey.err" || rc=$?
+[[ $rc -eq 1 ]] || fail "launch without a key -> exit $rc (want 1): $(cat "$WORK/pio-nokey.err")"
+grep -v 'not in a Rex terminal' "$WORK/pio-nokey.err" > "$WORK/pio-nokey.err2" || true
+[[ "$(wc -l < "$WORK/pio-nokey.err2" | tr -d ' ')" == 1 ]] && grep -q 'security add-generic-password .*-s fleet-openrouter-key' "$WORK/pio-nokey.err2" \
+    || fail "missing-key error is not one line naming security add-generic-password: $(cat "$WORK/pio-nokey.err")"
+grep -q 'find-generic-password -s fleet-openrouter-key -w' "$PIREC/security-calls" || fail "launch did not look the key up in keychain item fleet-openrouter-key"
+[[ ! -e "$PIREC/argv" && ! -e "$PH/.local" ]] || fail "missing key: pi ran or the agent dir was created"
+pi_home_same "missing key"
+ok "pi-orchestrator: missing key -> exit 1, one line naming 'security add-generic-password … fleet-openrouter-key', pi not started, nothing created"
+
+# c. real (fake-pi) launch, key from the keychain stub
+pi_reset
+rc=0; pio FAKE_SEC_KEY=sk-from-keychain >"$WORK/pio-l1.out" 2>"$WORK/pio-l1.err" || rc=$?
+[[ $rc -eq 0 && -s "$PIREC/argv" ]] || fail "fake-pi launch -> exit $rc, pi not run: $(cat "$WORK/pio-l1.err")"
+argv_after() { awk -v f="$1" 'p { print; exit } $0 == f { p = 1 }' "$PIREC/argv"; }
+[[ "$(argv_after --agent-dir)" == "$PIDIR" ]] || fail "pi --agent-dir is '$(argv_after --agent-dir)', want $PIDIR"
+case "$(argv_after --agent-dir)" in "$PH/.pi"|"$PH/.pi/"*) fail "pi was given an agent dir inside ~/.pi" ;; esac
+[[ "$(argv_after --provider)" == openrouter && "$(argv_after --model)" == google/gemini-4-carbon ]] || fail "pi model is not openrouter/google/gemini-4-carbon: $(tr '\n' ' ' < "$PIREC/argv")"
+[[ "$(grep -c -- '^--skill$' "$PIREC/argv")" == 2 ]] && grep -qx "$PK/skills/spec-writer" "$PIREC/argv" && grep -qx "$PK/skills/dispatch" "$PIREC/argv" \
+    && grep -qx -- --no-skills "$PIREC/argv" || fail "pi skills are not exactly the kit's two: $(tr '\n' ' ' < "$PIREC/argv")"
+[[ "$(argv_after --append-system-prompt)" == "$PK/pi/orchestrator/APPEND_SYSTEM.md" ]] || fail "pi --append-system-prompt is not the profile's APPEND_SYSTEM.md"
+[[ "$(cat "$PIREC/cwd")" == "$PK/orchestrator" ]] || fail "pi cwd is $(cat "$PIREC/cwd"), want $PK/orchestrator"
+grep -qx "PI_CODING_AGENT_DIR=$PIDIR" "$PIREC/env" && grep -qx "OPENROUTER_API_KEY=sk-from-keychain" "$PIREC/env" \
+    || fail "pi env lacks PI_CODING_AGENT_DIR=<profile> or the keychain key"
+grep -qiE 'hindsight|cmux' "$PIREC/argv" "$PIDIR/settings.json" "$PIDIR/mcp.json" && fail "a hindsight/cmux package reached pi's argv or the materialized profile"
+grep -qF "\"$WORK/piext/reviewStages\"" "$PIDIR/settings.json" && grep -qF "\"$WORK/piext/lysten-guardrails\"" "$PIDIR/settings.json" \
+    && ! grep -q '@FLEET_PI_EXTENSIONS@' "$PIDIR/settings.json" || fail "materialized settings.json does not reference the two extension packages by path"
+python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); m=json.load(open(sys.argv[2])); assert s["defaultProvider"]=="openrouter" and s["defaultModel"]=="google/gemini-4-carbon"; assert list(m["mcpServers"])==["linear"]' \
+    "$PIDIR/settings.json" "$PIDIR/mcp.json" || fail "materialized settings.json / mcp.json are not valid or not openrouter carbon + linear only"
+grep -q 'not in a Rex terminal' "$WORK/pio-l1.err" || fail "no warning when launched outside a Rex terminal"
+pi_home_same "fake-pi launch"
+ok "pi-orchestrator launch: agent dir outside ~/.pi (passed + PI_CODING_AGENT_DIR), openrouter/google/gemini-4-carbon, exactly the two kit skills, cwd orchestrator/, keychain key in env only, no hindsight/cmux, linear only, Rex warning outside Rex"
+
+# d. environment scrub; Rex variables pass through; no warning inside Rex; env key wins over the keychain
+pi_reset
+rc=0; pio OPENROUTER_API_KEY=sk-env-wins FAKE_SEC_KEY=sk-not-this PI_CMUX_ROLE=worker PI_CMUX_AGENT_ID=abs/x \
+    CMUX_WORKSPACE_ID=stale-ws CMUX_SURFACE_ID=stale-sf CMUX_SOCKET_PATH=/tmp/stale.sock \
+    PI_CODING_AGENT_SESSION_DIR="$PH/.pi/agent/sessions" REX_BLOCK=block:0000 REX_SESSION=session:1111 REX_SERVER=unix:///tmp/rex.sock \
+    >"$WORK/pio-scrub.out" 2>"$WORK/pio-scrub.err" || rc=$?
+[[ $rc -eq 0 ]] || fail "scrub launch -> exit $rc: $(cat "$WORK/pio-scrub.err")"
+grep -qE '^(PI_CMUX_|CMUX_|PI_CODING_AGENT_SESSION_DIR=)' "$PIREC/env" && fail "pi inherited a scrubbed variable: $(grep -E '^(PI_CMUX_|CMUX_|PI_CODING_AGENT_SESSION_DIR=)' "$PIREC/env")"
+grep -qx 'REX_BLOCK=block:0000' "$PIREC/env" && grep -qx 'REX_SESSION=session:1111' "$PIREC/env" && grep -qx 'REX_SERVER=unix:///tmp/rex.sock' "$PIREC/env" \
+    || fail "REX_BLOCK / REX_SESSION / REX_SERVER did not pass through untouched"
+grep -qx 'OPENROUTER_API_KEY=sk-env-wins' "$PIREC/env" && [[ ! -e "$PIREC/security-calls" ]] || fail "an OPENROUTER_API_KEY in the environment did not win over the keychain"
+grep -q 'not in a Rex terminal' "$WORK/pio-scrub.err" && fail "Rex warning printed inside a Rex terminal"
+pi_home_same "scrub"
+ok "pi-orchestrator env: PI_CMUX_ROLE/AGENT_ID, every CMUX_*, PI_CODING_AGENT_SESSION_DIR scrubbed; REX_* untouched; no warning in Rex; env key wins, keychain not read"
+
+# e. second launch is idempotent and keeps auth / OAuth / sessions; a caller PI_CODING_AGENT_DIR naming the profile is fine
+printf '{"openrouter":{"type":"api_key","key":"PROFILE-AUTH"}}\n' > "$PIDIR/auth.json"
+printf '{"linear":{"tokens":"PROFILE-OAUTH"}}\n' > "$PIDIR/mcp-auth.json"
+mkdir -p "$PIDIR/sessions/x" && echo keep > "$PIDIR/sessions/x/s.jsonl"
+cp "$PIDIR/settings.json" "$WORK/pio-settings.first"
+( cd "$PIDIR" && shasum auth.json mcp-auth.json sessions/x/s.jsonl ) > "$WORK/pio-keep.before"
+echo '{"stale":true}' > "$PIDIR/settings.json"
+pi_reset
+rc=0; pio OPENROUTER_API_KEY=k PI_CODING_AGENT_DIR="$PIDIR/" REX_BLOCK=block:0 >/dev/null 2>"$WORK/pio-l2.err" || rc=$?
+[[ $rc -eq 0 && -s "$PIREC/argv" ]] || fail "second launch -> exit $rc: $(cat "$WORK/pio-l2.err")"
+( cd "$PIDIR" && shasum auth.json mcp-auth.json sessions/x/s.jsonl ) | cmp -s - "$WORK/pio-keep.before" || fail "second launch changed auth.json / mcp-auth.json / sessions"
+cmp -s "$PIDIR/settings.json" "$WORK/pio-settings.first" || fail "second launch did not re-render settings.json from the committed profile"
+[[ -z "$(find "$PIDIR" -name '.*.tmp.*')" ]] || fail "launch left a temp file in the agent dir"
+pi_home_same "second launch"
+ok "pi-orchestrator relaunch: settings.json re-rendered from the profile, auth.json / mcp-auth.json / sessions byte-identical, no temp files; caller PI_CODING_AGENT_DIR = profile accepted"
+
+# f. refusals: agent dir is / is inside ~/.pi (also via a symlink), relative, inside the kit; caller PI_CODING_AGENT_DIR elsewhere; --agent-dir passthrough
+ln -s "$PH/.pi" "$PH/pilink"
+pio_refused() {  # NAME VAR=... -- [args]
+    local name="$1"; shift
+    pi_reset; rm -rf "$WORK/pio-new"
+    local rc=0; pio OPENROUTER_API_KEY=k "$@" >"$WORK/pio-ref.out" 2>"$WORK/pio-ref.err" || rc=$?
+    [[ $rc -eq 2 ]] || fail "$name: exit $rc (want 2): $(cat "$WORK/pio-ref.err")"
+    [[ "$(wc -l < "$WORK/pio-ref.err" | tr -d ' ')" == 1 ]] && grep -q 'REFUSED' "$WORK/pio-ref.err" || fail "$name: not one REFUSED line: $(cat "$WORK/pio-ref.err")"
+    [[ ! -e "$PIREC/argv" && ! -e "$WORK/pio-new" ]] || fail "$name: pi ran or a directory was created"
+    pi_home_same "$name"
+}
+pio_refused "FLEET_PI_HOME=~/.pi/agent" FLEET_PI_HOME="$PH/.pi/agent"
+pio_refused "FLEET_PI_HOME inside ~/.pi/agent" FLEET_PI_HOME="$PH/.pi/agent/fleet"
+pio_refused "FLEET_PI_HOME=~/.pi via a symlink" FLEET_PI_HOME="$PH/pilink/agent"
+pio_refused "FLEET_PI_HOME with .." FLEET_PI_HOME="$WORK/pio-new/../pihome/.pi/agent"
+pio_refused "FLEET_PI_HOME relative" FLEET_PI_HOME="pio-new"
+pio_refused "FLEET_PI_HOME inside the kit" FLEET_PI_HOME="$PK/state"
+pio_refused "--plan with FLEET_PI_HOME=~/.pi/agent" FLEET_PI_HOME="$PH/.pi/agent" -- --plan
+pio_refused "caller PI_CODING_AGENT_DIR=~/.pi/agent" PI_CODING_AGENT_DIR="$PH/.pi/agent"
+pio_refused "caller PI_CODING_AGENT_DIR elsewhere" PI_CODING_AGENT_DIR="$WORK/pio-new"
+pio_refused "--agent-dir among the extra args" -- -- --agent-dir "$PH/.pi/agent"
+pio_refused "--session-dir= among the extra args" -- -- --session-dir="$PH/.pi/agent/sessions"
+ok "pi-orchestrator refusals (exit 2, one line, nothing created, pi not run): ~/.pi/agent, inside it, via symlink, '..', relative, inside the kit, --plan too; caller PI_CODING_AGENT_DIR elsewhere; --agent-dir / --session-dir passthrough"
+
+# g. extra args pass through after the launcher's own
+pi_reset
+rc=0; pio OPENROUTER_API_KEY=k REX_BLOCK=block:0 -- -- --continue >/dev/null 2>&1 || rc=$?
+[[ $rc -eq 0 && "$(tail -n 1 "$PIREC/argv")" == --continue ]] || fail "extra pi args after -- did not reach pi last (exit $rc)"
+pi_home_same "passthrough"
+grep -q 'GLOBAL-SENTINEL' "$PH/.pi/agent/auth.json" || fail "the global auth.json sentinel changed"
+ok "pi-orchestrator: extra args after -- reach pi; sandbox \$HOME/.pi byte-identical after every case"
+
+echo "== 19b. pi-orchestrator audit fixes (FOLLOWUP-1: key never in argv, case/identity containment, unclean HOME, session-path args, symlinks)" >&2
+# F1 — the key is never an argument of ANY process. A recording `env` sits
+# first on PATH: if the launcher hands Pi its environment through
+# `env VAR=… pi`, the key is in env's argv and the recorder sees it (the fake
+# pi alone cannot: by the time it runs, env has turned arguments into
+# environment). The launcher's own argv and pi's argv are checked too.
+cat > "$WORK/pibin/env" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" >> "$PIREC/env-argv"
+exec /usr/bin/env "$@"
+EOF
+chmod +x "$WORK/pibin/env"
+pi_reset
+rc=0; pio FAKE_SEC_KEY=sk-ARGV-CANARY REX_BLOCK=block:0 >/dev/null 2>"$WORK/pio-f1.err" || rc=$?
+[[ $rc -eq 0 && -s "$PIREC/argv" ]] || fail "F1 launch -> exit $rc: $(cat "$WORK/pio-f1.err")"
+grep -qx 'OPENROUTER_API_KEY=sk-ARGV-CANARY' "$PIREC/env" || fail "F1: pi did not get the key in its environment"
+if grep -l 'sk-ARGV-CANARY' "$PIREC/env-argv" "$PIREC/argv" 2>/dev/null; then
+    fail "F1: the key appeared in a process's argv (env or pi; files above)"
+fi
+rm -f "$WORK/pibin/env"
+pi_home_same "F1"
+ok "pi-orchestrator F1: key reaches pi's environment only — never in the argv of env (recording env on PATH) or pi"
+
+# F2 — containment by identity on a case-insensitive filesystem (APFS default).
+# Only where the sandbox really is case-insensitive; never faked.
+if [[ -e "$PH/.PI" && "$PH/.PI" -ef "$PH/.pi" ]]; then
+    PKV="${PK%/*}/PIKIT"
+    [[ "$PKV" -ef "$PK" ]] || fail "F2 fixture: $PKV is not $PK on a case-insensitive FS"
+    pio_refused "F2 FLEET_PI_HOME=~/.PI/agent" FLEET_PI_HOME="$PH/.PI/agent"
+    pio_refused "F2 --plan FLEET_PI_HOME=~/.PI/agent" FLEET_PI_HOME="$PH/.PI/agent" -- --plan
+    pio_refused "F2 FLEET_PI_HOME inside the kit, case variant" FLEET_PI_HOME="$PKV/state"
+    pio_refused "F2 caller PI_CODING_AGENT_DIR=~/.PI/agent" PI_CODING_AGENT_DIR="$PH/.PI/agent"
+    PIDIRV="$PH/.local/state/FLEET-PI-ORCHESTRATOR"
+    [[ "$PIDIRV" -ef "$PIDIR" ]] || fail "F2 fixture: $PIDIRV is not the existing agent dir"
+    pi_reset
+    rc=0; pio OPENROUTER_API_KEY=k REX_BLOCK=block:0 PI_CODING_AGENT_DIR="$PIDIRV" >/dev/null 2>"$WORK/pio-f2.err" || rc=$?
+    [[ $rc -eq 0 && -s "$PIREC/argv" ]] || fail "F2: a different-case spelling of the right agent dir was refused (exit $rc): $(cat "$WORK/pio-f2.err")"
+    pi_home_same "F2"
+    ok "pi-orchestrator F2 (case-insensitive FS): ~/.PI/agent and a case variant of the kit refused (launch and --plan), caller ~/.PI/agent refused, case variant of the right agent dir accepted"
+else
+    echo "   note: F2 skipped — the sandbox filesystem is case-sensitive ($PH/.PI is not $PH/.pi)" >&2
+fi
+
+# F3 — a HOME that is not a clean absolute path is an error, not a silent /.pi
+pio_refused "F3 HOME=<home>/. with FLEET_PI_HOME=~/.pi/agent" HOME="$PH/." FLEET_PI_HOME="$PH/.pi/agent"
+pio_refused "F3 --plan HOME=<home>/." HOME="$PH/." FLEET_PI_HOME="$PH/.pi/agent" -- --plan
+pio_refused "F3 relative HOME" HOME="pihome"
+ok "pi-orchestrator F3: HOME with a '.' component or relative -> REFUSED (launch and --plan); no fallback to /.pi"
+
+# F4 — extra args cannot point session storage (or a key) outside the agent dir
+pio_refused "F4 --session <path>" -- -- --session "$PH/.pi/agent/sessions/x.jsonl"
+pio_refused "F4 --session=<path>" -- -- --session="$PH/.pi/agent/sessions/x.jsonl"
+pio_refused "F4 --session <file>.jsonl" -- -- --session x.jsonl
+pio_refused "F4 --fork <path>" -- -- --fork "$PH/.pi/agent/sessions/x.jsonl"
+pio_refused "F4 --fork=<path>" -- -- --fork="$PH/.pi/agent/sessions/x.jsonl"
+pio_refused "F4 --session with no value" -- -- --session
+pio_refused "F4 --export" -- -- --export "$PH/.pi/agent/sessions/x.jsonl"
+pio_refused "F4 --api-key" -- -- --api-key sk-x
+pio_refused "F4 --plan --session <path>" -- --plan -- --session "$PH/.pi/agent/sessions/x.jsonl"
+for pass in "--continue" "--resume" "--session-id orch-1" "--session 0a1b2c" "--session=0a1b2c" "--fork 0a1b2c"; do
+    pi_reset
+    # shellcheck disable=SC2086
+    rc=0; pio OPENROUTER_API_KEY=k REX_BLOCK=block:0 -- -- $pass >/dev/null 2>"$WORK/pio-f4.err" || rc=$?
+    [[ $rc -eq 0 && "$(tail -n 1 "$PIREC/argv")" == "${pass##* }" ]] || fail "F4: '$pass' did not pass through (exit $rc): $(cat "$WORK/pio-f4.err")"
+done
+pi_home_same "F4"
+ok "pi-orchestrator F4: --session/--fork with a path (both forms, *.jsonl, missing value), --export, --api-key refused (also with --plan); --continue, --resume, --session-id, bare session IDs pass"
+
+# F5 — no symlinks inside an existing agent dir
+for entry in sessions auth.json mcp-auth.json settings.json mcp.json; do
+    D5="$WORK/pihome5-$entry"
+    rm -rf "$D5"; mkdir -p "$D5"
+    ln -s "$PH/.pi/agent/$entry" "$D5/$entry"
+    pio_refused "F5 $entry symlink" FLEET_PI_HOME="$D5"
+done
+D5="$WORK/pihome5-deep"; rm -rf "$D5"; mkdir -p "$D5/sessions"
+ln -s "$PH/.pi/agent" "$D5/sessions/--cwd--"
+pio_refused "F5 sessions/<cwd> symlink" FLEET_PI_HOME="$D5"
+pio_refused "F5 --plan sessions symlink" FLEET_PI_HOME="$WORK/pihome5-sessions" -- --plan
+ok "pi-orchestrator F5: a symlinked sessions / auth.json / mcp-auth.json / settings.json / mcp.json or sessions/<cwd> in the agent dir -> REFUSED (launch and --plan)"
+
+echo "== 19c. pi-orchestrator audit pass 2 (FOLLOWUP-2: xtrace, symlinks at any depth, dangling symlinks on protected paths)" >&2
+# X1 — a traced shell never prints the key: `bash -x` and an inherited
+# SHELLOPTS=xtrace, for --plan and a fake-pi launch (key from env and from the
+# keychain stub). The canary must appear on neither stdout nor stderr.
+pio_trace() {  # MODE(bashx|shellopts) [VAR=value ...] -- [args]
+    local mode="$1"; shift
+    local envs=()
+    while [[ $# -gt 0 && "$1" != -- ]]; do envs+=("$1"); shift; done
+    [[ "${1:-}" == -- ]] && shift
+    if [[ "$mode" == bashx ]]; then
+        env -i HOME="$PH" PATH="$WORK/pibin:/usr/bin:/bin" TMPDIR="$WORK" PIREC="$PIREC" \
+            FLEET_PI_EXTENSIONS="$WORK/piext" "${envs[@]+"${envs[@]}"}" /bin/bash -x "$PIO" "$@"
+    else
+        env -i HOME="$PH" PATH="$WORK/pibin:/usr/bin:/bin" TMPDIR="$WORK" PIREC="$PIREC" \
+            FLEET_PI_EXTENSIONS="$WORK/piext" SHELLOPTS=xtrace "${envs[@]+"${envs[@]}"}" "$PIO" "$@"
+    fi
+}
+for mode in bashx shellopts; do
+    for keyvar in OPENROUTER_API_KEY FAKE_SEC_KEY; do
+        for args in "--plan" ""; do
+            pi_reset
+            # shellcheck disable=SC2086
+            rc=0; pio_trace "$mode" "$keyvar=sk-TRACE-CANARY" REX_BLOCK=block:0 -- $args >"$WORK/pio-x.out" 2>"$WORK/pio-x.err" || rc=$?
+            [[ $rc -eq 0 ]] || fail "X1 $mode $keyvar '${args:-launch}' -> exit $rc: $(tail -3 "$WORK/pio-x.err")"
+            if grep -q 'sk-TRACE-CANARY' "$WORK/pio-x.out" "$WORK/pio-x.err"; then
+                fail "X1: the key was printed under $mode ($keyvar, ${args:-launch}): $(grep -h 'sk-TRACE-CANARY' "$WORK/pio-x.out" "$WORK/pio-x.err" | head -2)"
+            fi
+            [[ -n "$args" ]] || grep -qx 'OPENROUTER_API_KEY=sk-TRACE-CANARY' "$PIREC/env" || fail "X1 $mode $keyvar: pi did not get the key"
+        done
+    done
+done
+pi_home_same "X1"
+ok "pi-orchestrator X1: under bash -x and SHELLOPTS=xtrace, --plan and a launch (env key, keychain key) never print the key"
+
+# X2 — no symlink at ANY depth in an existing agent dir
+D6="$WORK/pihome6"; rm -rf "$D6"; mkdir -p "$D6/sessions/--cwd--"
+ln -s "$PH/.pi/agent/sessions-s.jsonl" "$D6/sessions/--cwd--/s.jsonl"
+pio_refused "X2 sessions/<cwd>/<file> symlink (depth 3)" FLEET_PI_HOME="$D6"
+pio_refused "X2 --plan depth-3 symlink" FLEET_PI_HOME="$D6" -- --plan
+mkdir -p "$D6/a/b/c/d"; rm "$D6/sessions/--cwd--/s.jsonl"; ln -s "$PH/.pi" "$D6/a/b/c/d/e"
+pio_refused "X2 depth-5 symlink" FLEET_PI_HOME="$D6"
+ok "pi-orchestrator X2: a symlink 3 or 5 levels deep in the agent dir (session file link) -> REFUSED (launch and --plan)"
+
+# X3 — a symlink that does not resolve to an existing directory on a protected
+# path or the agent dir path is refused; its target is never created.
+PH7="$WORK/pihome7"; mkdir -p "$PH7"; ln -s "$WORK/pi7target" "$PH7/.pi"
+pio_refused "X3 dangling ~/.pi, FLEET_PI_HOME=<its target>/agent" HOME="$PH7" FLEET_PI_HOME="$WORK/pi7target/agent"
+pio_refused "X3 --plan dangling ~/.pi" HOME="$PH7" FLEET_PI_HOME="$WORK/pi7target/agent" -- --plan
+[[ ! -e "$WORK/pi7target" ]] || fail "X3: the dangling ~/.pi target was created"
+ln -s "$WORK/nowhere8" "$WORK/dangle8"
+pio_refused "X3 dangling component in the agent dir path" FLEET_PI_HOME="$WORK/dangle8/agent"
+pio_refused "X3 dangling component in caller PI_CODING_AGENT_DIR" PI_CODING_AGENT_DIR="$WORK/dangle8/agent"
+[[ ! -e "$WORK/nowhere8" ]] || fail "X3: a dangling component's target was created"
+ok "pi-orchestrator X3: dangling symlink as ~/.pi (launch and --plan) or inside the agent dir / caller PI_CODING_AGENT_DIR path -> REFUSED; targets never created"
+
+echo "== 19d. pi-orchestrator audit pass 3 (FOLLOWUP-3: no message echoes a credential-bearing argument)" >&2
+# A1 — --api-key's value never appears in any message, on either side of --
+# (a forgotten separator hits the outer parser's unknown-argument branch).
+for args in "--api-key=sk-ARG-CANARY" "--api-key sk-ARG-CANARY" "-- --api-key=sk-ARG-CANARY" "-- --api-key sk-ARG-CANARY"; do
+    for plan in "" "--plan"; do
+        pi_reset
+        # shellcheck disable=SC2086
+        rc=0; pio OPENROUTER_API_KEY=k -- $plan $args >"$WORK/pio-a1.out" 2>"$WORK/pio-a1.err" || rc=$?
+        [[ $rc -eq 2 && ! -e "$PIREC/argv" ]] || fail "A1 '$plan $args' -> exit $rc (want 2, pi not run): $(tail -1 "$WORK/pio-a1.err")"
+        if grep -q 'sk-ARG-CANARY' "$WORK/pio-a1.out" "$WORK/pio-a1.err"; then
+            fail "A1: '$plan $args' echoed the key: $(grep -h 'sk-ARG-CANARY' "$WORK/pio-a1.out" "$WORK/pio-a1.err" | head -1)"
+        fi
+    done
+done
+pi_home_same "A1"
+ok "pi-orchestrator A1: --api-key=K / --api-key K, before and after --, with and without --plan -> exit 2, the value on neither stdout nor stderr"
+
+echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator) verified" >&2

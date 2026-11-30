@@ -8,9 +8,9 @@
 #
 # Conventions this file follows:
 #   Linear states and labels  — orchestrator/linear-intake.md
-#   Spec rules and routing    — skills/spec-writer, orchestrator/CLAUDE.md
+#   Spec rules and routing    — skills/spec-writer, orchestrator/AGENTS.md
 #   Model pins                — t3/t3.env (local workers), this file (cloud only)
-#   Client → repo             — t3/clients.map (slugs) and orchestrator/CLAUDE.md
+#   Client → repo             — t3/clients.map (slugs) and orchestrator/AGENTS.md
 #   Branches                  — agent/{client}-{slug}; cloud slug starts with the issue id
 #   Review / CI jobs          — templates/AGENTS.md.template, ci/agent-ci.yml,
 #                               skills/dispatch (local audit via bin/codex-audit.sh)
@@ -91,7 +91,7 @@ spec_writer:
     launch: false
 
 routing:
-  # orchestrator/CLAUDE.md rubric. Highest tier any axis demands wins.
+  # orchestrator/AGENTS.md rubric. Highest tier any axis demands wins.
   # Record clarity / blast / failure-cost and the resulting tier on the spec.
   # The model for that tier is models.workers. Repo tier A/B/C is a review
   # level (models.repo_tiers), not a model.
@@ -158,7 +158,7 @@ models:
         reasoning_effort: high
       assumption: "Same cloud pin as spec_writer when judgment is needed. Delete stays model-free."
   # One step up after the worker's single gate retry, with the failure
-  # attached. Then stop. orchestrator/CLAUDE.md and skills/dispatch.
+  # attached. Then stop. orchestrator/AGENTS.md and skills/dispatch.
   escalation:
     - {from: T0, to: T1}
     - {from: T1, to: T2}
@@ -270,7 +270,7 @@ qa_agent:
 
 review_policy:
   # Repo tier from AGENTS.md. Client-intake work is Tier A regardless
-  # (orchestrator/CLAUDE.md). CI job ids match ci/agent-ci.yml.
+  # (orchestrator/AGENTS.md). CI job ids match ci/agent-ci.yml.
   # Tier A review is required before merge but runs outside this pipeline:
   # Zach's Fable agent, not a cloud-launched cross-vendor model. Grok Bot
   # reads CI, moves the issue to In Review, and flags the PR for Fable.
@@ -379,7 +379,7 @@ clients:
     base_branch: main
     monorepo: false
     intake_tier: A
-    tier_source: assigned in orchestrator/CLAUDE.md (no AGENTS.md)
+    tier_source: assigned in orchestrator/AGENTS.md (the repo has no AGENTS.md)
     module_path: .
     linear_projects:
       - name: ArcGIS
