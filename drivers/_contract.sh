@@ -16,8 +16,9 @@
 #   spawn  --repo R --branch B [--base BASE] --agent A --model M --spec F
 #          --client C --slug S --tier T                       -> handle
 #       Start a worker on branch B cut from BASE (empty BASE = the backend's
-#       own default-branch rule). A is the agent CLI / provider instance
-#       (t3.env's T3_TIER_*_INSTANCE: claudeAgent, codex), M the pinned model.
+#       own default-branch rule). A is the agent CLI / provider instance,
+#       derived from the tier's harness in routing/routes.tsv (claude ->
+#       claudeAgent, codex -> codex, pi -> pi), M the route's pinned model.
 #       F is the spec file the worker opens with. C/S/T are identity for
 #       titles, workspace names and failure reports.
 #       WORKTREE OWNERSHIP: spawn cuts (or causes the backend to cut) the
@@ -113,6 +114,21 @@ fleet_is_backend() {
         [[ "$1" == "$b" ]] && return 0
     done
     return 1
+}
+
+# fleet_backend_harnesses BACKEND — the harnesses (routing/routes.tsv) this
+# backend can launch, space-separated; exit 1 for an unknown backend.
+# bin/launch-worker.sh refuses a route whose harness is not listed here. The
+# one place to switch a harness on for a backend (Pi: LYS-771).
+fleet_backend_harnesses() {
+    case "${1:-}" in
+        t3code) echo "claude codex" ;;
+        cmux)   echo "claude codex" ;;
+        herdr)  echo "claude codex" ;;
+        rex)    echo "claude codex" ;;
+        mock)   echo "claude codex" ;;
+        *)      return 1 ;;
+    esac
 }
 
 # fleet_require_caller BACKEND OP — the launch-path guard (see above).

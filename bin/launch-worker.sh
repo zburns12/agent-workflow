@@ -3,7 +3,7 @@
 # launch-worker.sh v3 — the only permitted worker launch path (§2 of
 # patches/t3-control-plane-migration.md).
 #
-# This script resolves client / repo / tier / model / branch, then hands the
+# This script resolves client / repo / tier route / branch, then hands the
 # launch to a backend driver through the fleet driver contract
 # (drivers/_contract.sh — the authoritative definition). It contains no
 # backend-specific call; each control plane is one file in drivers/.
@@ -51,16 +51,36 @@
 # Every real plane gives the same result: isolated worktree on
 # agent/{client}-{slug}, pinned model per tier.
 #
+# Route table (LYS-769): --tier is resolved through routing/routes.tsv, one
+# row per tier naming harness (agent CLI: claude | codex | pi), provider (who
+# receives the task data), model, and where they apply the OpenRouter upstream
+# slug and keychain item name. The table is data: it is read field by field,
+# never sourced or evaluated, and every field must be plain
+# [A-Za-z0-9._/:@+-]. No pin, no launch: a missing or unreadable table, no row
+# or two rows for the tier, a row without exactly six fields, a harness
+# outside claude|codex|pi or a `-` model exits 2 before any driver runs. The
+# driver's --agent comes from the harness (claude -> claudeAgent, codex ->
+# codex, pi -> pi). T3_TIER_X_MODEL in the environment still overrides the X
+# model. A route whose harness the backend cannot launch
+# (drivers/_contract.sh fleet_backend_harnesses — pi everywhere until LYS-771)
+# resolves under --plan (`launchable: no ...`) and exits 2 on a real launch,
+# before the driver runs.
+#
 # stdout (for the orchestrator's ledger): `control-plane:` and `backend:`
-# from this script, then the driver's spawn lines — always `handle:` and
+# from this script, then the route lines `harness:`, `provider:`,
+# `route-model:` (suffixed ` (overridden by T3_TIER_X_MODEL)` when the
+# override is in effect) and, when the route has them, `upstream:` and
+# `key:`; then the driver's spawn lines — always `handle:` and
 # `worktree:` (the path the backend REPORTED, never a computed one), plus
 # `thread:`, `branch:`, `base:`, `model:`, `session:`, `next:` as the backend
 # provides them. Later operations on the worker go through bin/fleet-ctl.sh
 # with the handle.
-# --plan prints the resolved plane / backend / repo / tier / model (and, for
-# herdr, the session and permission mode it would use; for rex, the resolved
-# rex CLI, server and permission mode) and exits 0 without touching anything
-# (for rex it contacts no server; the stale-kit check below only reads).
+# --plan prints the resolved plane / backend / route / repo / tier / model
+# (and, for herdr, the session and permission mode it would use; for rex, the
+# resolved rex CLI, server and permission mode; last, for a route the backend
+# cannot launch yet, `launchable: no (...)`) and exits 0 without touching
+# anything (for rex it contacts no server; the stale-kit check below only
+# reads).
 #
 # Stale kit (LYS-728): before the driver runs (and for --plan), this script
 # compares the kit checkout it is running from (KIT_ROOT) with its origin's
@@ -84,12 +104,13 @@
 #   launch-worker.sh \
 #     --client <client-slug> \
 #     --task-slug <slug> \
-#     --tier <T2|T3|X> \
+#     --tier <T0|T1|T2|T3|X> \
 #     --spec <path-to-spec.md> \
 #     [--repo <repo_root>]     # defaults from t3/clients.map
 #     [--base <branch>]        # defaults to origin's default branch
 #
-# T0/T1 (pi) stay OUTSIDE this script and outside T3 entirely (§6).
+# T0/T1 (harness pi) resolve here but do not launch until a backend lists pi
+# in fleet_backend_harnesses (LYS-771); pi-orchestrator.sh is not this path.
 #
 # Denial protocol (SP-7 v2): on any launch failure the driver prints the
 # exact invocation, exit code, and a failure-layer triage (transport / server
@@ -284,7 +305,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 [[ -n "$CLIENT" && -n "$SLUG" && -n "$TIER" && -n "$SPEC" ]] \
-    || { echo "usage: launch-worker.sh --client C --task-slug S --tier T2|T3|X --spec F [--repo R] [--base B]" >&2; exit 2; }
+    || { echo "usage: launch-worker.sh --client C --task-slug S --tier T0|T1|T2|T3|X --spec F [--repo R] [--base B]" >&2; exit 2; }
 [[ -f "$SPEC" ]] || { echo "error: spec not found: $SPEC" >&2; exit 2; }
 
 # Resolve repo from clients.map when not given.
@@ -295,13 +316,62 @@ if [[ -z "$REPO" ]]; then
 fi
 [[ -d "$REPO/.git" ]] || { echo "error: $REPO is not a git repo root" >&2; exit 2; }
 
-# Tier → provider instance + pinned model (§2.2). No pin, no launch (§2.3).
-case "$TIER" in
-    T2) INSTANCE="$T3_TIER_T2_INSTANCE"; MODEL="$T3_TIER_T2_MODEL" ;;
-    T3) INSTANCE="$T3_TIER_T3_INSTANCE"; MODEL="$T3_TIER_T3_MODEL" ;;
-    X)  INSTANCE="$T3_TIER_X_INSTANCE";  MODEL="$T3_TIER_X_MODEL" ;;
-    *)  echo "error: tier must be T2, T3, or X (T0/T1 stay on the pi path, outside this script)" >&2; exit 2 ;;
+# Tier -> route (routing/routes.tsv, LYS-769). No pin, no launch: every
+# failure below exits 2 before anything is created or any driver runs.
+ROUTES="$KIT_ROOT/routing/routes.tsv"
+route_fail() { echo "error: route for tier '$TIER': $1 — no pin, no launch. Nothing was created." >&2; exit 2; }
+[[ "$TIER" =~ ^[A-Za-z0-9_-]{1,16}$ ]] || route_fail "tier must be a route-table tier name such as T0|T1|T2|T3|X"
+[[ -f "$ROUTES" && -r "$ROUTES" ]] || route_fail "route table $ROUTES is missing or unreadable"
+ROUTE=() ROUTE_ROWS=0 ROUTE_LINENO=0
+# Parsed, never sourced: `read -a` splits on whitespace with no expansion of
+# any kind, and each field is only ever compared or quoted.
+while IFS= read -r ROUTE_LINE || [[ -n "$ROUTE_LINE" ]]; do
+    ROUTE_LINENO=$((ROUTE_LINENO + 1))
+    ROUTE_LINE="${ROUTE_LINE%$'\r'}"
+    [[ "$ROUTE_LINE" =~ ^[[:space:]]*(#|$) ]] && continue
+    read -r -a ROUTE_FIELDS <<<"$ROUTE_LINE"
+    [[ "${#ROUTE_FIELDS[@]}" -eq 6 ]] \
+        || route_fail "$ROUTES line $ROUTE_LINENO has ${#ROUTE_FIELDS[@]} fields, not exactly six (tier harness provider model upstream key)"
+    [[ "${ROUTE_FIELDS[0]}" == "$TIER" ]] || continue
+    ROUTE_ROWS=$((ROUTE_ROWS + 1))
+    ROUTE=("${ROUTE_FIELDS[@]}")
+done < "$ROUTES" || route_fail "route table $ROUTES could not be read"
+[[ "$ROUTE_ROWS" -gt 0 ]] || route_fail "no row for this tier in $ROUTES"
+[[ "$ROUTE_ROWS" -eq 1 ]] || route_fail "$ROUTE_ROWS rows for this tier in $ROUTES (exactly one allowed)"
+for ROUTE_FIELD in "${ROUTE[@]}"; do
+    [[ "$ROUTE_FIELD" =~ ^[A-Za-z0-9._/:@+-]+$ ]] \
+        || route_fail "a field in $ROUTES has characters outside [A-Za-z0-9._/:@+-]"
+done
+HARNESS="${ROUTE[1]}" PROVIDER="${ROUTE[2]}" MODEL="${ROUTE[3]}" UPSTREAM="${ROUTE[4]}" KEY_NAME="${ROUTE[5]}"
+case "$HARNESS" in
+    claude) INSTANCE=claudeAgent ;;
+    codex)  INSTANCE=codex ;;
+    pi)     INSTANCE=pi ;;
+    *)      route_fail "harness '$HARNESS' is not one of claude|codex|pi" ;;
 esac
+[[ "$PROVIDER" != "-" ]] || route_fail "provider is '-'"
+[[ "$MODEL" != "-" ]] || route_fail "model is empty or '-'"
+# The X model override (kept from t3/t3.env's T3_TIER_X_MODEL default): read
+# from the environment only, X only, marked in the output.
+ROUTE_MODEL_NOTE=""
+if [[ "$TIER" == "X" && -n "${T3_TIER_X_MODEL:-}" ]]; then
+    MODEL="$T3_TIER_X_MODEL"
+    ROUTE_MODEL_NOTE=" (overridden by T3_TIER_X_MODEL)"
+fi
+# Can this backend launch the route's harness? (drivers/_contract.sh)
+LAUNCHABLE=0
+for ROUTE_FIELD in $(fleet_backend_harnesses "$FLEET_BACKEND"); do
+    [[ "$ROUTE_FIELD" == "$HARNESS" ]] && LAUNCHABLE=1
+done
+# print_route — the route lines, right after `backend:`.
+print_route() {
+    echo "harness: $HARNESS"
+    echo "provider: $PROVIDER"
+    echo "route-model: ${MODEL}${ROUTE_MODEL_NOTE}"
+    [[ "$UPSTREAM" == "-" ]] || echo "upstream: $UPSTREAM"
+    [[ "$KEY_NAME" == "-" ]] || echo "key: $KEY_NAME"
+}
+NOT_LAUNCHABLE="backend $FLEET_BACKEND has no $HARNESS harness yet, LYS-771"
 
 # Stale-kit warning (LYS-728): stderr only, before any driver output; never
 # changes stdout or the exit code.
@@ -310,6 +380,7 @@ esac
 if [[ "$PLAN_ONLY" == 1 ]]; then
     echo "control-plane: $CONTROL_PLANE ($BACKEND_SOURCE)"
     echo "backend: $FLEET_BACKEND"
+    print_route
     echo "repo: $REPO"
     echo "tier: $TIER -> ${INSTANCE}/${MODEL}"
     echo "branch: agent/${CLIENT}-${SLUG}"
@@ -330,8 +401,10 @@ if [[ "$PLAN_ONLY" == 1 ]]; then
         fi
         echo "rex-permission-mode: ${FLEET_REX_PERMISSION_MODE:-auto}"
     fi
+    [[ "$LAUNCHABLE" == 1 ]] || echo "launchable: no ($NOT_LAUNCHABLE)"
     exit 0
 fi
+[[ "$LAUNCHABLE" == 1 ]] || { echo "error: tier $TIER routes to harness $HARNESS: $NOT_LAUNCHABLE. Nothing was created." >&2; exit 2; }
 [[ -n "$INSTANCE" && -n "$MODEL" ]] || { echo "error: unresolved provider/model pin for tier $TIER" >&2; exit 1; }
 
 BRANCH="agent/${CLIENT}-${SLUG}"
@@ -351,6 +424,7 @@ set -e
 
 echo "control-plane: $CONTROL_PLANE ($BACKEND_SOURCE)"
 echo "backend: $FLEET_BACKEND"
+print_route
 [[ -n "$SPAWN_OUT" ]] && echo "$SPAWN_OUT"
 [[ $RC -eq 0 ]] || { default_backend_note; exit "$RC"; }
 
