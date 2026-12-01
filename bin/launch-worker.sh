@@ -56,9 +56,12 @@
 # receives the task data), model, and where they apply the OpenRouter upstream
 # slug and keychain item name. The table is data: it is read field by field,
 # never sourced or evaluated, and every field must be plain
-# [A-Za-z0-9._/:@+-]. No pin, no launch: a missing or unreadable table, no row
-# or two rows for the tier, a row without exactly six fields, a harness
-# outside claude|codex|pi or a `-` model exits 2 before any driver runs. The
+# [A-Za-z0-9._/:@+-]. No pin, no launch: EVERY row is validated before any is
+# used, and a missing or unreadable table, no row for the tier, a tier on two
+# rows, a row without exactly six fields, a harness outside claude|codex|pi,
+# a `-` provider or model, a harness/provider pair the harness CLI cannot use
+# (route_pair_ok), or upstream/key set when the provider is not openrouter (or
+# missing when it is) exits 2, naming the line, before any driver runs. The
 # driver's --agent comes from the harness (claude -> claudeAgent, codex ->
 # codex, pi -> pi). T3_TIER_X_MODEL in the environment still overrides the X
 # model. A route whose harness the backend cannot launch
@@ -322,35 +325,67 @@ ROUTES="$KIT_ROOT/routing/routes.tsv"
 route_fail() { echo "error: route for tier '$TIER': $1 — no pin, no launch. Nothing was created." >&2; exit 2; }
 [[ "$TIER" =~ ^[A-Za-z0-9_-]{1,16}$ ]] || route_fail "tier must be a route-table tier name such as T0|T1|T2|T3|X"
 [[ -f "$ROUTES" && -r "$ROUTES" ]] || route_fail "route table $ROUTES is missing or unreadable"
-ROUTE=() ROUTE_ROWS=0 ROUTE_LINENO=0
-# Parsed, never sourced: `read -a` splits on whitespace with no expansion of
-# any kind, and each field is only ever compared or quoted.
+# route_pair_ok HARNESS PROVIDER — THE harness/provider pair table. It states
+# what each harness CLI actually sends the task to: `claude` talks only to
+# Anthropic, `codex` only to OpenAI, `pi` to OpenRouter or a local LM Studio.
+# A row naming any other provider would print a label the CLI does not honour
+# (LYS-770 decides data eligibility from that label), so it is refused.
+route_pair_ok() {
+    case "$1/$2" in
+        claude/anthropic)            return 0 ;;
+        codex/openai)                return 0 ;;
+        pi/openrouter | pi/lmstudio) return 0 ;;
+        *)                           return 1 ;;
+    esac
+}
+# route_row_check — validate ROUTE_FIELDS (one data row, line ROUTE_LINENO);
+# route_fail on the first problem. Fields are only compared, never expanded.
+route_row_check() {
+    local f where="$ROUTES line $ROUTE_LINENO"
+    [[ "${#ROUTE_FIELDS[@]}" -eq 6 ]] \
+        || route_fail "$where has ${#ROUTE_FIELDS[@]} fields, not exactly six (tier harness provider model upstream key)"
+    for f in "${ROUTE_FIELDS[@]}"; do
+        [[ "$f" =~ ^[A-Za-z0-9._/:@+-]+$ ]] || route_fail "$where has a field with characters outside [A-Za-z0-9._/:@+-]"
+    done
+    [[ "${ROUTE_FIELDS[0]}" =~ ^[A-Za-z0-9_-]{1,16}$ ]] || route_fail "$where: tier name must match [A-Za-z0-9_-]{1,16}"
+    case "${ROUTE_FIELDS[1]}" in
+        claude | codex | pi) ;;
+        *) route_fail "$where: harness '${ROUTE_FIELDS[1]}' is not one of claude|codex|pi" ;;
+    esac
+    [[ "${ROUTE_FIELDS[2]}" != "-" ]] || route_fail "$where: provider is '-'"
+    [[ "${ROUTE_FIELDS[3]}" != "-" ]] || route_fail "$where: model is empty or '-'"
+    route_pair_ok "${ROUTE_FIELDS[1]}" "${ROUTE_FIELDS[2]}" \
+        || route_fail "$where: harness '${ROUTE_FIELDS[1]}' cannot use provider '${ROUTE_FIELDS[2]}' (claude: anthropic; codex: openai; pi: openrouter|lmstudio)"
+    if [[ "${ROUTE_FIELDS[2]}" == openrouter ]]; then
+        [[ "${ROUTE_FIELDS[4]}" != "-" && "${ROUTE_FIELDS[5]}" != "-" ]] \
+            || route_fail "$where: provider openrouter needs both an upstream and a key (neither may be '-')"
+    else
+        [[ "${ROUTE_FIELDS[4]}" == "-" && "${ROUTE_FIELDS[5]}" == "-" ]] \
+            || route_fail "$where: provider '${ROUTE_FIELDS[2]}' takes no upstream or key (both must be '-')"
+    fi
+    [[ " $ROUTE_SEEN " != *" ${ROUTE_FIELDS[0]}="* ]] \
+        || route_fail "$where: tier '${ROUTE_FIELDS[0]}' appears twice (exactly one row per tier)"
+    ROUTE_SEEN="$ROUTE_SEEN ${ROUTE_FIELDS[0]}=$ROUTE_LINENO"
+}
+# Every data row is validated before any is used: one bad row anywhere blocks
+# every launch and every --plan. Parsed, never sourced: `read -a` splits on
+# whitespace with no expansion of any kind.
+ROUTE=() ROUTE_LINENO=0 ROUTE_SEEN=""
 while IFS= read -r ROUTE_LINE || [[ -n "$ROUTE_LINE" ]]; do
     ROUTE_LINENO=$((ROUTE_LINENO + 1))
     ROUTE_LINE="${ROUTE_LINE%$'\r'}"
     [[ "$ROUTE_LINE" =~ ^[[:space:]]*(#|$) ]] && continue
     read -r -a ROUTE_FIELDS <<<"$ROUTE_LINE"
-    [[ "${#ROUTE_FIELDS[@]}" -eq 6 ]] \
-        || route_fail "$ROUTES line $ROUTE_LINENO has ${#ROUTE_FIELDS[@]} fields, not exactly six (tier harness provider model upstream key)"
-    [[ "${ROUTE_FIELDS[0]}" == "$TIER" ]] || continue
-    ROUTE_ROWS=$((ROUTE_ROWS + 1))
-    ROUTE=("${ROUTE_FIELDS[@]}")
+    route_row_check
+    if [[ "${ROUTE_FIELDS[0]}" == "$TIER" ]]; then ROUTE=("${ROUTE_FIELDS[@]}"); fi
 done < "$ROUTES" || route_fail "route table $ROUTES could not be read"
-[[ "$ROUTE_ROWS" -gt 0 ]] || route_fail "no row for this tier in $ROUTES"
-[[ "$ROUTE_ROWS" -eq 1 ]] || route_fail "$ROUTE_ROWS rows for this tier in $ROUTES (exactly one allowed)"
-for ROUTE_FIELD in "${ROUTE[@]}"; do
-    [[ "$ROUTE_FIELD" =~ ^[A-Za-z0-9._/:@+-]+$ ]] \
-        || route_fail "a field in $ROUTES has characters outside [A-Za-z0-9._/:@+-]"
-done
+[[ "${#ROUTE[@]}" -eq 6 ]] || route_fail "no row for this tier in $ROUTES"
 HARNESS="${ROUTE[1]}" PROVIDER="${ROUTE[2]}" MODEL="${ROUTE[3]}" UPSTREAM="${ROUTE[4]}" KEY_NAME="${ROUTE[5]}"
 case "$HARNESS" in
     claude) INSTANCE=claudeAgent ;;
     codex)  INSTANCE=codex ;;
     pi)     INSTANCE=pi ;;
-    *)      route_fail "harness '$HARNESS' is not one of claude|codex|pi" ;;
 esac
-[[ "$PROVIDER" != "-" ]] || route_fail "provider is '-'"
-[[ "$MODEL" != "-" ]] || route_fail "model is empty or '-'"
 # The X model override (kept from t3/t3.env's T3_TIER_X_MODEL default): read
 # from the environment only, X only, marked in the output.
 ROUTE_MODEL_NOTE=""

@@ -6,10 +6,14 @@
 # `-` means "not applicable". Exactly one row per tier.
 #   tier      the --tier value bin/launch-worker.sh accepts
 #   harness   the agent CLI that runs in the worktree: claude | codex | pi
-#   provider  who receives the task data: anthropic | openai | openrouter | lmstudio
+#   provider  who receives the task data, and only one its harness CLI really talks
+#             to: claude -> anthropic; codex -> openai; pi -> openrouter | lmstudio
 #   model     the pinned model string handed to the harness (never `-`)
-#   upstream  the single OpenRouter provider slug the route is pinned to
-#   key       a macOS keychain item NAME holding the provider key (never a key value)
+#   upstream  the single OpenRouter provider slug the route is pinned to: required
+#             for provider openrouter, `-` for every other provider
+#   key       a macOS keychain item NAME holding the provider key (never a key
+#             value): required for provider openrouter, `-` for every other provider
+# Every row is checked before any is used: one invalid row blocks every launch.
 # T3_TIER_X_MODEL in the environment still overrides the X model (launcher
 # output marks it). Model slugs for claude/codex must match what the backend
 # reports (t3: node t3/ws-client.mjs probe).

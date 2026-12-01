@@ -3049,7 +3049,7 @@ chmod 000 "$SB20/routing/routes.tsv"
 if [[ ! -r "$SB20/routing/routes.tsv" ]]; then closed20 "table unreadable" T3 "is missing or unreadable"; else chmod 644 "$SB20/routing/routes.tsv"; fi
 table20 "T2 claude anthropic claude-sonnet-5-5 - -";             closed20 "no row" T3 "no row for this tier"
 table20 "T3 claude anthropic claude-opus-5-5 - -" "T3 claude anthropic claude-opus-5-5 - -"
-                                                                 closed20 "two rows" T3 "2 rows for this tier"
+                                                                 closed20 "two rows" T3 "line 3: tier 'T3' appears twice"
 table20 "T3 claude anthropic claude-opus-5-5 -";                 closed20 "five fields" T3 "has 5 fields, not exactly six"
 table20 "T3 claude anthropic claude-opus-5-5 - - extra";         closed20 "seven fields" T3 "has 7 fields, not exactly six"
 table20 "T3 claude anthropic claude-opus-5-5 - -" "T0 pi lmstudio"
@@ -3062,20 +3062,49 @@ T3_TIER_X_MODEL=gpt-x closed20 "model - even with the X override" X "model is em
 table20 "T3 claude anthropic claude-opus-5-5 - -";               closed20 "tier not a table name" 'T3;id' "tier must be a route-table tier name"
 ok "fail closed (launch and --plan): table missing / unreadable, no row, two rows, 5 or 7 fields (any row), bad harness, '-' model, bad tier -> exit 2, one error line, driver never run, repo untouched"
 
-# Shell metacharacters in the table are data: never executed, and refused when on the tier's row.
+# FOLLOWUP-1 A: the provider must be one the harness CLI really talks to, and
+# upstream/key are set exactly when the provider is openrouter. On the tier's own row.
+G3="T3 claude anthropic claude-opus-5-5 - -"
+for row in "T3 claude openai claude-opus-5-5 - -" "T3 claude lmstudio claude-opus-5-5 - -" \
+           "T3 claude openrouter claude-opus-5-5 fireworks fleet-k" \
+           "T3 codex anthropic gpt-6-astra - -" "T3 codex lmstudio gpt-6-astra - -" \
+           "T3 codex openrouter gpt-6-astra fireworks fleet-k" \
+           "T3 pi anthropic z-ai/glm-5.3 - -" "T3 pi openai z-ai/glm-5.3 - -"; do
+    read -r _ h20 p20 _ <<<"$row"
+    table20 "$row"; closed20 "pair $h20/$p20" T3 "line 2: harness '$h20' cannot use provider '$p20'"
+done
+table20 "T1 pi openrouter z-ai/glm-5.3 - fleet-k";              closed20 "openrouter without upstream" T1 "line 2: provider openrouter needs both an upstream and a key"
+table20 "T1 pi openrouter z-ai/glm-5.3 fireworks -";            closed20 "openrouter without key" T1 "line 2: provider openrouter needs both an upstream and a key"
+table20 "T0 pi lmstudio qwen3-coder-next-mlx fireworks -";      closed20 "lmstudio with upstream" T0 "line 2: provider 'lmstudio' takes no upstream or key"
+table20 "T0 pi lmstudio qwen3-coder-next-mlx - fleet-k";        closed20 "lmstudio with key" T0 "line 2: provider 'lmstudio' takes no upstream or key"
+table20 "T3 claude anthropic claude-opus-5-5 - fleet-k";        closed20 "anthropic with key" T3 "line 2: provider 'anthropic' takes no upstream or key"
+ok "harness/provider pairs: claude only anthropic, codex only openai, pi only openrouter|lmstudio; upstream+key required for openrouter, '-' otherwise -> exit 2 naming the line, launch and --plan, driver never run"
+
+# FOLLOWUP-1 B: every row is validated before any is used — a bad row for
+# ANOTHER tier blocks the T3 launch and its --plan, naming that row's line.
+table20 "$G3" "T2 claude anthropic - - -";                     closed20 "other tier: '-' model" T3 "line 3: model is empty or '-'"
+table20 "$G3" "T2 bash anthropic claude-sonnet-5-5 - -";       closed20 "other tier: bad harness" T3 "line 3: harness 'bash' is not one of"
+table20 "$G3" "T2 claude anthropic claude-sonnet-5-5 - -" "T2 claude anthropic claude-sonnet-5-5 - -"
+                                                                 closed20 "other tier: duplicate" T3 "line 4: tier 'T2' appears twice"
+table20 "$G3" "T2 claude anthropic - - -" "T0 pi lmstudio x - -"
+                                                                 closed20 "other tier: first bad row named" T3 "line 3: model is empty"
+table20 "$G3" "T2 claude openai claude-sonnet-5-5 - -";        closed20 "other tier: bad pair" T3 "line 3: harness 'claude' cannot use provider 'openai'"
+table20 "$G3" "T1 pi openrouter z-ai/glm-5.3 - -";             closed20 "other tier: openrouter without upstream/key" T3 "line 3: provider openrouter needs both"
+table20 "$G3" "T2.x claude anthropic claude-sonnet-5-5 - -";   closed20 "other tier: bad tier name" T3 "line 3: tier name must match"
+ok "whole-table validation: a bad row for another tier ('-' model, bad harness, duplicate, bad pair, openrouter without upstream/key, bad tier name) blocks T3 launch and --plan, naming its line"
+
+# Shell metacharacters in the table are data: never executed, refused on any row.
 PWN="$WORK/pwned20"
 for f in "\$(touch\${IFS}$PWN)" "\`touch\${IFS}$PWN\`" "\$(touch$PWN)" ";touch\${IFS}$PWN"; do
-    table20 "T3 claude anthropic $f - -";  closed20 "metacharacter model on the tier's row: $f" T3 "has characters outside"
-    table20 "T3 claude anthropic claude-opus-5-5 - -" "T1 pi openrouter $f - -"
-    rm -f "$R20/argv"
-    lw20 mock T3 "r20-meta-$RANDOM" >/dev/null 2>"$R20/err" || fail "20: a metacharacter in another row broke the T3 launch: $(cat "$R20/err")"
-    cp "$R20/routes.orig" "$SB20/routing/routes.tsv"
+    table20 "T3 claude anthropic $f - -";  closed20 "metacharacter model on the tier's row: $f" T3 "line 2 has a field with characters outside"
+    table20 "T3 claude anthropic claude-opus-5-5 - -" "T1 pi openrouter $f fireworks fleet-k"
+    closed20 "metacharacter model on another tier's row: $f" T3 "line 3 has a field with characters outside"
 done
 [[ ! -e "$PWN" ]] || fail "20: a route-table field was EXECUTED ($PWN exists)"
 if grep -vE '^[[:space:]]*#' "$KIT_ROOT/bin/launch-worker.sh" | grep -nE '(^|[^A-Za-z_])eval[[:space:]]|(source|\.)[[:space:]]+[^ ]*rout' >&2; then
     fail "20: launch-worker.sh evaluates or sources something (lines above)"
 fi
-ok "metacharacter fields (\$(...), backticks, ;) on the tier's row -> refused, on another row -> ignored; never executed; no eval/source of the table"
+ok "metacharacter fields (\$(...), backticks, ;) on the tier's row or another row -> refused; never executed; no eval/source of the table"
 
 # T0 / T1: resolvable, not launchable on any backend yet (LYS-771).
 for t in T0 T1; do
