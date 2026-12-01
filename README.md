@@ -72,10 +72,12 @@ materialises the committed worker profile `pi/worker/` (settings with
 `reviewStages` + `lysten-guardrails` referenced by path, a fleet-worker
 system prompt, and `models.json` for the route: OpenRouter pinned to the
 route's upstream with fallbacks off, or LM Studio at `127.0.0.1:1234`) into
-`${FLEET_PI_WORKER_HOME:-~/.local/state/fleet-pi-worker}/{client}--{slug}`,
+`${FLEET_PI_WORKER_HOME:-~/.local/state/fleet-pi-worker}/{client}/{slug}`,
 reads the OpenRouter key from the route's keychain item in its own process
 (never an argument), refuses when LM Studio does not answer or list the
-model, scrubs the environment and execs `pi`. `--plan` shows what it would
+model (the LM Studio route also drops every proxy variable), refuses a
+stored credential in the agent dir, runs system tools by absolute path,
+scrubs the environment and execs `pi`. `--plan` shows what it would
 do without reading the keychain or contacting anything.
 
 Everything for Zach's agentic development system: per-repo agent standards

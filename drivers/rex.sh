@@ -741,7 +741,7 @@ case "$AGENT" in
         esac
         [[ "$PERM_MODE" == auto ]] || pi_refuse "FLEET_REX_PERMISSION_MODE '$PERM_MODE': Pi has no permission modes (only auto, the worker profile's setting)"
         [[ "$CLIENT" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$SLUG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
-            || pi_refuse "client and slug must match [A-Za-z0-9][A-Za-z0-9._-]* (they name the worker's Pi agent dir)"
+            || pi_refuse "client and slug must match [A-Za-z0-9][A-Za-z0-9._-]* (no /, no leading dot: they are the two levels <client>/<slug> of the worker's Pi agent dir)"
         PERM_ARGS=()
         PI_WORKER="$KIT_ROOT/bin/pi-worker.sh"
         [[ -x "$PI_WORKER" ]] || { echo "error: rex driver: $PI_WORKER missing or not executable. Nothing was created." >&2; exit 1; }
@@ -940,13 +940,16 @@ LAUNCH=(/usr/bin/env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SSE_
         "FLEET_REX_HOOK=$HOOK_SCRIPT" CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
         /bin/sh -c 'FLEET_REX_TTY="$(tty 2>/dev/null)" || FLEET_REX_TTY=; export FLEET_REX_TTY; exec "$@"'
         fleet-rex-worker "${AGENT_ARGV[@]}")
-# A Pi worker gets the same orchestrator-context drops and nothing else: no
-# claude hooks, no tty wrapper. bin/pi-worker.sh scrubs the rest (PI_*,
-# CMUX_*, provider keys) and execs pi, which keeps the pid.
+# A Pi worker gets the same orchestrator-context drops, plus every variable
+# that can make the bash running pi-worker.sh trace or run code before its
+# first line (BASH_ENV, ENV, SHELLOPTS, BASHOPTS, PS4, BASH_XTRACEFD;
+# FOLLOWUP-1 B) — no claude hooks, no tty wrapper. bin/pi-worker.sh scrubs the
+# rest (PI_*, CMUX_*, provider keys) and execs pi, which keeps the pid.
 if [[ "$KIND" == pi ]]; then
     LAUNCH=(/usr/bin/env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SSE_PORT
             -u CMUX_WORKSPACE_ID -u CMUX_SURFACE_ID -u CMUX_SOCKET_PATH -u T3CODE_THREADS_TOKEN
             -u FLEET_DRIVER_CALLER -u FLEET_BACKEND -u FLEET_REX_TTY
+            -u BASH_ENV -u ENV -u SHELLOPTS -u BASHOPTS -u PS4 -u BASH_XTRACEFD
             "${AGENT_ARGV[@]}")
 fi
 

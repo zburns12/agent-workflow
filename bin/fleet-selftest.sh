@@ -3195,6 +3195,8 @@ preamble22() {   # preamble22 SLUG TIER WORKTREE — the opening prompt, as buil
 }
 DROPS22=(-u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SSE_PORT -u CMUX_WORKSPACE_ID -u CMUX_SURFACE_ID
          -u CMUX_SOCKET_PATH -u T3CODE_THREADS_TOKEN -u FLEET_DRIVER_CALLER -u FLEET_BACKEND -u FLEET_REX_TTY)
+# FOLLOWUP-1 B: the pi launch line also drops what makes bash trace or run code before line 1.
+DROPS22SH=(-u BASH_ENV -u ENV -u SHELLOPTS -u BASHOPTS -u PS4 -u BASH_XTRACEFD)
 no_branch22() {
     if git -C "$RREPO22" show-ref --verify --quiet "refs/heads/agent/selftest-$1" || [[ -e "$RHOME22/code/.worktrees/selftest/$1" ]]; then
         fail "22: a refused pi spawn cut branch/worktree for $1"
@@ -3231,7 +3233,7 @@ for t in T1 T0; do
     rec="$RSTATE22/$(cut -d/ -f1 <<<"${h#rex:}")"
     [[ -f "$rec" && "$(stat -f %Lp "$RSTATE22")" == 700 && "$(stat -f %Lp "$rec")" == 600 ]] && grep -qx "label=selftest/$slug" "$rec" \
         && grep -qx "worktree=$wt" "$rec" && grep -qx "block=$(cut -d/ -f2 <<<"${h#rex:}")" "$rec" || fail "22: $t launch record: $(cat "$rec" 2>&1)"
-    { printf '%s\n' /usr/bin/env "${DROPS22[@]}" "$SB22/bin/pi-worker.sh" --client selftest --slug "$slug" --worktree "$wt" \
+    { printf '%s\n' /usr/bin/env "${DROPS22[@]}" "${DROPS22SH[@]}" "$SB22/bin/pi-worker.sh" --client selftest --slug "$slug" --worktree "$wt" \
         --provider "$prov" --model "$model" --upstream "$up" --key "$key" --; preamble22 "$slug" "$t" "$wt"; echo; } > "$WORK/p22.want"
     new_argv22 "$slug" > "$WORK/p22.got"
     cmp -s "$WORK/p22.want" "$WORK/p22.got" || fail "22: $t Rex command line:"$'\n'"$(diff "$WORK/p22.want" "$WORK/p22.got")"
@@ -3373,7 +3375,19 @@ grep -q 'LAUNCH FAILED: the pi process in Rex session session:.* exited during l
 ok "pi exiting during launch: exit 1 with handle + worktree on stdout, LAUNCH FAILED naming pi, last_exit, the screen tail, what exists, the kill line"
 
 # h. bin/pi-worker.sh under env -i: fake pi / security / curl / env, sandbox HOME
-PWK="$SB22" PWS="$SB22/bin/pi-worker.sh"
+PWS="$SB22/bin/pi-worker.sh"
+# The tool seam (FOLLOWUP-1 C): pi-worker.sh runs system tools from two
+# literal directories on ONE line. This sandbox copy gets that line rewritten
+# to PTOOLS22 (fake security + curl, the real sed/tr/find/readlink/python3/
+# mkdir/mv linked in). The committed file must carry the literal line exactly
+# once, and the copy must differ from it on that line only.
+PTOOLS22="$WORK/pitools22"
+mkdir -p "$PTOOLS22"
+for t in /usr/bin/sed /usr/bin/tr /usr/bin/find /usr/bin/readlink /usr/bin/python3 /bin/mkdir /bin/mv; do ln -s "$t" "$PTOOLS22/${t##*/}"; done
+[[ "$(grep -cx 'TOOL_USR=/usr/bin TOOL_BIN=/bin' "$KIT_ROOT/bin/pi-worker.sh")" == 1 ]] || fail "22: pi-worker.sh lacks the literal tool-directory line"
+if grep -nE '\$\{?(TOOL_USR|TOOL_BIN)[:}-]|(TOOL_USR|TOOL_BIN)=\$' "$KIT_ROOT/bin/pi-worker.sh" >&2; then fail "22: the tool directories can be set from outside (above)"; fi
+/usr/bin/sed -i.bak "s|^TOOL_USR=/usr/bin TOOL_BIN=/bin\$|TOOL_USR=$PTOOLS22 TOOL_BIN=$PTOOLS22|" "$PWS" && rm -f "$PWS.bak"
+[[ "$(diff "$KIT_ROOT/bin/pi-worker.sh" "$PWS" | grep -c '^[<>]')" == 2 ]] || fail "22: the sandbox pi-worker.sh differs from the kit's beyond the tool line"
 PH22="$WORK/pihome22" PB22="$WORK/pibin22" PR22="$WORK/pirec22" PSEC22="$WORK/pisec22" PX22="$WORK/piext22"
 mkdir -p "$PH22/.pi/agent" "$PB22" "$PR22" "$PSEC22" "$PX22/reviewStages" "$PX22/lysten-guardrails"
 printf '{"openrouter":{"type":"api_key","key":"GLOBAL-SENTINEL-22"}}\n' > "$PH22/.pi/agent/auth.json"
@@ -3393,19 +3407,19 @@ cat > "$PB22/pi" <<'EOF'
 : > "$PIREC/argv"
 for a in "$@"; do printf '%s\n' "$a" >> "$PIREC/argv"; done
 pwd -P > "$PIREC/cwd"
-/usr/bin/env | sed 's/^OPENROUTER_API_KEY=.*$/OPENROUTER_API_KEY=<redacted>/' | LC_ALL=C sort > "$PIREC/env"
-if [ -n "${OPENROUTER_API_KEY+x}" ]; then printf '%s' "$OPENROUTER_API_KEY" | shasum | cut -c1-16 > "$PIREC/key-sha"; fi
+/usr/bin/env | /usr/bin/sed 's/^OPENROUTER_API_KEY=.*$/OPENROUTER_API_KEY=<redacted>/' | LC_ALL=C /usr/bin/sort > "$PIREC/env"
+if [ -n "${OPENROUTER_API_KEY+x}" ]; then printf '%s' "$OPENROUTER_API_KEY" | /usr/bin/shasum | /usr/bin/cut -c1-16 > "$PIREC/key-sha"; fi
 /bin/ps -axww -o args= > "$PIREC/ps" 2>/dev/null
 exit 0
 EOF
-cat > "$PB22/security" <<'EOF'
+cat > "$PTOOLS22/security" <<'EOF'
 #!/bin/sh
 # fake macOS security: the item's fixture file, if any
 echo "$*" >> "$PIREC/security-calls"
 [ "$1" = find-generic-password ] && [ "$2" = -s ] && [ -f "$PISEC/$3" ] && { cat "$PISEC/$3"; exit 0; }
 exit 44
 EOF
-cat > "$PB22/curl" <<'EOF'
+cat > "$PTOOLS22/curl" <<'EOF'
 #!/bin/sh
 # fake curl for the LM Studio probe: FAKE_LMS = listed | other | down
 echo "$*" >> "$PIREC/curl-calls"
@@ -3420,8 +3434,8 @@ cat > "$PB22/env" <<'EOF'
 printf '%s\n' "$@" >> "$PIREC/env-argv"
 exec /usr/bin/env "$@"
 EOF
-chmod +x "$PB22"/*
-PIAD22="$PH22/.local/state/fleet-pi-worker/selftest--pw22"
+chmod +x "$PB22"/* "$PTOOLS22/security" "$PTOOLS22/curl"
+PIAD22="$PH22/.local/state/fleet-pi-worker/selftest/pw22"
 pi22_snap() { ( cd "$PH22/.pi" && find . -print | LC_ALL=C sort && find . -type f -exec shasum {} \; | LC_ALL=C sort ); }
 PISNAP22="$(pi22_snap)"
 pi22_same() { [[ "$(pi22_snap)" == "$PISNAP22" ]] || fail "22: $1: \$HOME/.pi in the sandbox HOME changed"; }
@@ -3600,5 +3614,106 @@ done
 grep -q '^lmstudio: http://127.0.0.1:1234/v1' "$WORK/pw22p.out" && grep -q '^key: none' "$WORK/pw22p.out" || fail "22: --plan T0 output: $(cat "$WORK/pw22p.out")"
 pi22_same "--plan"
 ok "pi-worker --plan (openrouter and lmstudio): exit 0, no keychain read, no LM Studio probe, nothing created, pi not run"
+
+# h8. FOLLOWUP-1 A: the lmstudio route never goes through a proxy; openrouter keeps the caller's proxy
+PROXY22=(HTTP_PROXY=http://proxy.invalid:3128 http_proxy=http://proxy.invalid:3128 HTTPS_PROXY=http://proxy.invalid:3128
+         ALL_PROXY=socks5://proxy.invalid:1080 FTP_PROXY=http://proxy.invalid:21 NO_PROXY=example.com no_proxy=example.com)
+pi22_reset
+rc=0; pw22 FAKE_LMS=listed "${PROXY22[@]}" -- "${PW_T0[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+[[ $rc -eq 0 && -s "$PR22/argv" ]] || fail "22: lmstudio with proxies -> exit $rc: $(cat "$WORK/pw22.err")"
+[[ "$(grep -iE '^[a-z_]*_proxy=' "$PR22/env")" == "NO_PROXY=127.0.0.1,localhost"$'\n'"no_proxy=127.0.0.1,localhost" ]] \
+    || fail "22: lmstudio proxy variables reaching pi: $(grep -iE '^[a-z_]*_proxy=' "$PR22/env" | tr '\n' ' ')"
+pi22_reset
+rc=0; pw22 "${PROXY22[@]}" -- "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+[[ $rc -eq 0 ]] || fail "22: openrouter with proxies -> exit $rc: $(cat "$WORK/pw22.err")"
+for kv in "${PROXY22[@]}"; do grep -qxF "$kv" "$PR22/env" || fail "22: openrouter route changed proxy variable $kv"; done
+pw22 -- --plan "${PW_T0[@]}" -- "$PW_PROMPT" >"$WORK/pw22p0.out" 2>/dev/null || true
+pw22 -- --plan "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw22p1.out" 2>/dev/null || true
+grep -q '^proxy: every \*_PROXY / \*_proxy variable unset; NO_PROXY=no_proxy=127.0.0.1,localhost' "$WORK/pw22p0.out" \
+    && grep -q '^proxy: inherited proxy variables kept' "$WORK/pw22p1.out" || fail "22: --plan proxy lines: $(cat "$WORK/pw22p0.out" "$WORK/pw22p1.out")"
+ok "pi-worker proxies: lmstudio drops HTTP(S)/ALL/FTP_PROXY in both cases and a hostile NO_PROXY, sets NO_PROXY=no_proxy=127.0.0.1,localhost; openrouter keeps every proxy variable as inherited; --plan says which"
+
+# h9. FOLLOWUP-1 B: an inherited BASH_ENV that turns tracing back on never prints the key
+printf "trap 'set -x' DEBUG\n" > "$WORK/bashenv22"
+pi22_reset
+rc=0; pw22 BASH_ENV="$WORK/bashenv22" ENV="$WORK/bashenv22" PS4='+TRACE22 ' -- "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw22x.out" 2>"$WORK/pw22x.err" || rc=$?
+[[ $rc -eq 0 && "$(cat "$PR22/key-sha" 2>/dev/null)" == "$CANARY_SHA22" ]] || fail "22: BASH_ENV launch -> exit $rc: $(cat "$WORK/pw22x.err")"
+grep -q '^+TRACE22 ' "$WORK/pw22x.err" || fail "22: the BASH_ENV trap never switched tracing on (the check proves nothing)"
+if grep -qF -- "$CANARY22" "$WORK/pw22x.out" "$WORK/pw22x.err"; then fail "22: BASH_ENV trap: the key was printed"; fi
+if grep -E '^(BASH_ENV|ENV|PS4|BASH_XTRACEFD|SHELLOPTS|BASHOPTS)=' "$PR22/env" >&2; then fail "22: a shell start-up variable reached pi (above)"; fi
+no_canary22 "BASH_ENV"
+ok "pi-worker with BASH_ENV='trap set -x DEBUG' (+ ENV, PS4): traps cleared and tracing off before the key exists, key never printed; BASH_ENV/ENV/PS4/SHELLOPTS/BASHOPTS never reach pi; the driver's pi launch line drops all six (section 22 b)"
+
+# h10. FOLLOWUP-1 C: tools by absolute path; pi only from absolute PATH entries, never from the worktree
+PWT22C="$WORK/piwt22c"
+mkdir -p "$PWT22C/.agent" "$PWT22C/bin"
+cp "$SPEC" "$PWT22C/.agent/SPEC.md"
+PWT22C="$(cd "$PWT22C" && pwd -P)"
+for t in security curl pi sed tr find python3 mkdir mv readlink; do
+    for d in "$PWT22C" "$PWT22C/bin"; do
+        printf '#!/bin/sh\ntouch "$PIREC/WT-RAN-%s"\nexit 0\n' "$t" > "$d/$t"; chmod +x "$d/$t"
+    done
+done
+PW_T1C=("${PW_T1[@]/$PWT22/$PWT22C}") PW_T0C=("${PW_T0[@]/$PWT22/$PWT22C}")
+pwc22() { ( cd "$PWT22C" && pw22 "$@" ); }   # Rex starts the worker in its worktree
+wt_ran22() { ls "$PR22" | grep '^WT-RAN-' || true; }
+pi22_reset
+rc=0; pwc22 PATH=".:$PB22:/usr/bin:/bin" -- "${PW_T1C[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+[[ $rc -eq 2 && ! -e "$PR22/argv" && ! -e "$PR22/security-calls" && -z "$(wt_ran22)" ]] && grep -q "REFUSED: PATH entry '.'" "$WORK/pw22.err" \
+    || fail "22: PATH starting with . -> exit $rc, ran: $(wt_ran22) $(cat "$WORK/pw22.err")"
+pi22_reset
+rc=0; pwc22 PATH="$PWT22C/bin:$PB22:/usr/bin:/bin" -- "${PW_T1C[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+[[ $rc -eq 2 && ! -e "$PR22/argv" && -z "$(wt_ran22)" ]] && grep -q "REFUSED: pi resolves to $PWT22C/bin/pi, inside the worktree" "$WORK/pw22.err" \
+    || fail "22: pi inside the worktree -> exit $rc, ran: $(wt_ran22) $(cat "$WORK/pw22.err")"
+pi22_reset
+rc=0; pwc22 PATH="$PB22::/usr/bin:/bin" -- "${PW_T1C[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+[[ $rc -eq 0 && "$(cat "$PR22/key-sha" 2>/dev/null)" == "$CANARY_SHA22" && -z "$(wt_ran22)" ]] \
+    || fail "22: pi found before an empty entry -> exit $rc, ran: $(wt_ran22) $(cat "$WORK/pw22.err")"
+for args in T1 T0; do
+    pi22_reset
+    if [[ "$args" == T1 ]]; then a=("${PW_T1C[@]}"); else a=("${PW_T0C[@]}"); fi
+    rc=0; pwc22 FAKE_LMS=listed PATH="$PB22:.:bin:/usr/bin:/bin" -- "${a[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+    [[ $rc -eq 0 && -s "$PR22/argv" && -z "$(wt_ran22)" ]] || fail "22: $args with . and bin on PATH after pi -> exit $rc, worktree tools ran: $(wt_ran22) $(cat "$WORK/pw22.err")"
+    [[ "$args" == T0 ]] && { [[ -s "$PR22/curl-calls" ]] || fail "22: T0 probe did not use the tool-dir curl"; }
+    [[ "$args" == T1 ]] && { [[ -s "$PR22/security-calls" ]] || fail "22: T1 did not use the tool-dir security"; }
+done
+ok "pi-worker tools: security/curl/sed/tr/find/python3/mkdir/mv/readlink from the literal tool line only (a worktree full of them, '.' and 'bin' on PATH -> none ran); pi refused when '.' precedes it on PATH or it lies in the worktree; the seam is one literal line in the committed file"
+
+# h11. FOLLOWUP-1 D: a stored credential in the agent dir is refused, never shown or changed
+for f in auth.json mcp-auth.json; do
+    pi22_reset; rm -rf "$PIAD22"; mkdir -p "$PIAD22"
+    printf '{"openrouter":{"type":"api_key","key":"STORED-SECRET-22"}}\n' > "$PIAD22/$f"
+    cp "$PIAD22/$f" "$WORK/auth22.before"
+    rc=0; pw22 -- "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+    [[ $rc -eq 2 && ! -e "$PR22/argv" && ! -e "$PR22/security-calls" && "$(wc -l < "$WORK/pw22.err" | tr -d ' ')" == 1 ]] \
+        && grep -qF "$PIAD22/$f holds stored credentials" "$WORK/pw22.err" || fail "22: stored $f -> exit $rc: $(cat "$WORK/pw22.err")"
+    if grep -q STORED-SECRET-22 "$WORK/pw22.out" "$WORK/pw22.err"; then fail "22: the stored $f content was printed"; fi
+    cmp -s "$WORK/auth22.before" "$PIAD22/$f" || fail "22: $f was changed"
+done
+for content in '' $' { \n } \n'; do
+    pi22_reset; rm -rf "$PIAD22"; mkdir -p "$PIAD22"
+    printf '%s' "$content" > "$PIAD22/auth.json"; printf '%s' "$content" > "$PIAD22/mcp-auth.json"
+    rc=0; pw22 -- "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+    [[ $rc -eq 0 && -s "$PR22/argv" ]] || fail "22: auth.json '$content' -> exit $rc: $(cat "$WORK/pw22.err")"
+    printf '%s' "$content" | cmp -s - "$PIAD22/auth.json" || fail "22: an empty/{} auth.json was rewritten"
+done
+rm -rf "$PIAD22"
+ok "pi-worker auth.json / mcp-auth.json with a credential -> exit 2, one line naming the file, content never printed, file byte-identical, no keychain read, pi not run; empty and {} (with whitespace) -> launch proceeds"
+
+# h12. FOLLOWUP-1 E: <client>/<slug> nest, so no two tasks share an agent dir; dot names refused
+ad22() { pw22 -- --plan --client "$1" --slug "$2" --worktree "$PWT22" --provider lmstudio --model "$T0_MODEL22" --upstream - --key - -- x 2>/dev/null \
+    | sed -n 's/^agent-dir: \([^ ]*\) .*/\1/p'; }
+A22="$(ad22 a--b c)" B22="$(ad22 a b--c)"
+[[ -n "$A22" && -n "$B22" && "$A22" != "$B22" && "$A22" == "$PH22/.local/state/fleet-pi-worker/a--b/c" && "$B22" == "$PH22/.local/state/fleet-pi-worker/a/b--c" ]] \
+    || fail "22: colliding pairs: '$A22' vs '$B22'"
+for bad in "client ." "client .." "client .hidden" "slug ." "slug .." "slug .x" "client a/b"; do
+    set -- $bad
+    if [[ "$1" == client ]]; then c="$2" sl=ok; else c=ok sl="$2"; fi
+    rc=0; pw22 -- --plan --client "$c" --slug "$sl" --worktree "$PWT22" --provider lmstudio --model m --upstream - --key - -- x >/dev/null 2>"$WORK/pw22.err" || rc=$?
+    [[ $rc -eq 2 ]] && grep -q 'no leading dot' "$WORK/pw22.err" || fail "22: --$1 '$2' -> exit $rc: $(cat "$WORK/pw22.err")"
+done
+set --
+pi22_same "FOLLOWUP-1"
+ok "pi-worker agent dir <client>/<slug>: a--b/c and a/b--c differ; '.', '..', a leading dot or a '/' in client or slug -> exit 2"
 
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, pi worker) verified" >&2

@@ -151,12 +151,15 @@ scripts so they cannot drift.
    launches the same way: same worktree, spec copy, session, launch record
    and `rex:` handle. Rex runs `bin/pi-worker.sh`, which materialises the
    worker profile `pi/worker/` into
-   `~/.local/state/fleet-pi-worker/{client}--{slug}` and execs `pi` with the
+   `~/.local/state/fleet-pi-worker/{client}/{slug}` and execs `pi` with the
    pinned model, no MCP and no skills. The `model:` line reads
    `pi/<provider>/<model> (…)`. T1/T1C go to OpenRouter pinned to the
    route's upstream only (`allow_fallbacks: false`); the key is read from
    the route's keychain item INSIDE the worker. T0 goes to LM Studio on
-   `127.0.0.1:1234` with no key. Pi reports its own OSC 7501 status, so
+   `127.0.0.1:1234` with no key and no proxy. T0 keeps model inference on
+   this Mac, but a Pi worker's own shell commands still have network
+   access, so "restricted" is not enforced against what the worker itself
+   runs. Pi reports its own OSC 7501 status, so
    `state` can say `blocked` (a dialog waits), `done` (a run finished —
    verify as always) or `working`. It reads `blocked` also when Pi reports
    an error that stopped the run. A Pi worker has no permission prompts

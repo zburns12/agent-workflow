@@ -138,6 +138,9 @@ many T0–T2 subtasks — re-score each subtask individually.
    OpenRouter key from the route's keychain item inside the worker (T1/T1C,
    upstream pinned, no fallbacks) or requires LM Studio to answer on
    `127.0.0.1:1234` with the model loaded (T0; it never starts LM Studio).
+   T0 keeps model inference on this Mac, but a Pi worker's own shell
+   commands still have network access, so "restricted" is not enforced
+   against what the worker itself runs.
    Pi reports its own OSC 7501 status, so `state` reads as for claude.
    Pi has no permission prompts and nothing denies a push: verify the
    branch was not pushed. A launch that fails with an LM Studio or
