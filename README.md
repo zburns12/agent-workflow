@@ -129,7 +129,12 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   naming harness (agent CLI), provider (who receives the task data), model,
   and where they apply the OpenRouter upstream and keychain item name. The
   single source of truth for tier pins; data that `bin/launch-worker.sh`
-  parses, never sources
+  parses, never sources. `classes.tsv` (client → data class, the floor) and
+  `providers.tsv` (provider and key → highest class it may receive, with
+  plan, source and checked date) are the data-class policy (LYS-770),
+  applied by `bin/fleet-policy.sh` in the launcher and `bin/codex-audit.sh`;
+  every launch decision is appended to
+  `${FLEET_ROUTING_LOG:-~/.local/state/fleet-routing/decisions.log}`
 - `computers.md` — the fleet's hosts (role, Tailscale, SSH, specs, T3
   server and version, default backend, tools), the T3 pin and its bump
   cadence

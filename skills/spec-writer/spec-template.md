@@ -2,6 +2,7 @@
 
 - Linear issue: {issue URL}
 - Repo: {repo_root} · module: {module_path or "repo root"} · tier: {A|B|C}
+- Data class: {internal|client-confidential|restricted}
 - Routing: clarity={low|med|high} blast={low|med|high} failure-cost={low|med|high} → {T0|T1|T2|T3}
 - Branch: agent/{client-slug}-{task-slug}
 

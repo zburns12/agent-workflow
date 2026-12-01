@@ -1,0 +1,20 @@
+# routing/classes.tsv — the data class of every client (LYS-770).
+# This file is DATA: bin/fleet-policy.sh parses it field by field; it is never
+# sourced, evaluated or expanded by a shell. Every row is checked before any is
+# used: one invalid row blocks every launch.
+# Format: whitespace-separated, two fields per row, `#` starts a comment line,
+# every field plain [A-Za-z0-9._/:@+-]. Exactly one row per client.
+#   client  the --client value bin/launch-worker.sh accepts
+#   class   internal < client-confidential < restricted (lowest to highest)
+# The client's class is the FLOOR: a spec header line `- Data class: <class>`
+# may raise it for one task, never lower it. A client with no row is refused,
+# never given a default. `restricted` data stays on this Mac (route T0).
+#
+# client       class
+betterblend  client-confidential
+abs          client-confidential
+arcgis       client-confidential
+lysten       internal
+website      internal
+outreach     internal
+fleet        internal

@@ -1,0 +1,35 @@
+# routing/providers.tsv — the highest data class each provider (and, for
+# OpenRouter, each key) may receive (LYS-770).
+# This file is DATA: bin/fleet-policy.sh parses it field by field; it is never
+# sourced, evaluated or expanded by a shell. Every row is checked before any is
+# used: one invalid row blocks every launch.
+# Format: whitespace-separated, six fields per row, `#` starts a comment line,
+# every field plain [A-Za-z0-9._/:@+-], `-` means "not applicable".
+#   provider   anthropic | openai | openrouter | lmstudio (routing/routes.tsv)
+#   key        the keychain item NAME the route uses: required for openrouter,
+#              `-` for every other provider (never a key value)
+#   max-class  the highest class it may receive: internal < client-confidential
+#              < restricted; a provider with max class C receives C and below
+#   plan       the commercial plan the fleet's login is on, or `-`
+#   source     where the terms were read, or `-`
+#   checked    the date the terms were last read, YYYY-MM-DD. A row older than
+#              FLEET_POLICY_MAX_AGE_DAYS (default 180) prints a warning at
+#              launch; it does not change the decision.
+# A (provider, key) pair appears once. A pair with no row receives nothing.
+# The comment above each row states the terms (design note LYS-752 §4).
+#
+# provider  key                            max-class            plan      source                                                               checked
+# Anthropic Team plan (commercial): not used for training unless the customer
+# opts in; retained 30 days (zero retention only on Enterprise).
+anthropic   -                              client-confidential  team      https://code.claude.com/docs/en/data-usage                           2026-12-01
+# OpenAI Business plan: not used for training by default; retention per the
+# DPA (retention controls are Enterprise only).
+openai      -                              client-confidential  business  https://help.openai.com/en/articles/11369540                         2026-12-01
+# OpenRouter, internal key: training and retention are the upstream's own
+# (fireworks); no zero-retention guardrail on this key, so internal data only.
+openrouter  fleet-openrouter-internal      internal             -         https://openrouter.ai/docs/guides/routing/provider-selection         2026-12-01
+# OpenRouter, confidential key: its guardrail enforces zero data retention and
+# a provider allowlist, so upstreams that train on or retain data are refused.
+openrouter  fleet-openrouter-confidential  client-confidential  -         https://openrouter.ai/docs/guides/privacy/zero-data-retention        2026-12-01
+# LM Studio on this Mac: no training, no retention; data never leaves the Mac.
+lmstudio    -                              restricted           -         -                                                                    2026-12-01
