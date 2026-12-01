@@ -23,7 +23,17 @@
 #           with --model pinned, permission mode ${FLEET_REX_PERMISSION_MODE:-auto}
 #           (meanings as in drivers/herdr.sh) and, for claude,
 #           --settings drivers/rex-claude-settings.json (the OSC 7501 status
-#           hooks, see drivers/rex-status.sh). The opening prompt is a short
+#           hooks, see drivers/rex-status.sh). `--agent pi` (LYS-771) runs
+#           bin/pi-worker.sh instead, with the route as plain arguments (no
+#           secret: the keychain item NAME, never a key); that script reads the
+#           key or probes LM Studio inside the worker's own process, then execs
+#           pi. It needs the route from launch-worker.sh in the environment
+#           (FLEET_ROUTE_HARNESS/PROVIDER/UPSTREAM/KEY, FLEET_DATA_CLASS) and
+#           refuses with exit 2, before any rex call, when they are missing or
+#           inconsistent. Pi reports its own OSC 7501 program status (pi 1.7.0
+#           docs/terminal-setup.md "Program status"; pi-worker.sh sets
+#           PI_PROGRAM_STATUS=1), so state maps a Pi worker like claude. The
+#           opening prompt is a short
 #           preamble naming the branch and worktree, ".agent/SPEC.md is your
 #           spec" and "do not rename this Rex session". `rex new` never asks an
 #           app to show or focus the session.
@@ -95,7 +105,12 @@
 #                              host label or a network address is refused:
 #                              "remote Rex hosts are not supported yet (LYS-725
 #                              phase 2)".
-#   FLEET_REX_PERMISSION_MODE  claude --permission-mode (default auto)
+#   FLEET_REX_PERMISSION_MODE  claude --permission-mode (default auto); pi
+#                              accepts only auto (Pi has no permission modes)
+#   FLEET_ROUTE_HARNESS / FLEET_ROUTE_PROVIDER / FLEET_ROUTE_UPSTREAM /
+#   FLEET_ROUTE_KEY / FLEET_DATA_CLASS
+#                              the route, from launch-worker.sh; read for
+#                              --agent pi only (see spawn above)
 #   FLEET_REX_OUTPUT_LINES     lines `output` prints (default 1000, 0 = all)
 #   FLEET_REX_CONFIRM_SECS     launch watch window for claude (default 20)
 #   FLEET_REX_STATE_DIR        launch records (default ~/.local/state/fleet-rex)
@@ -698,8 +713,41 @@ case "$AGENT" in
             *) echo "error: FLEET_REX_PERMISSION_MODE '$PERM_MODE' has no codex equivalent (auto|default)" >&2; exit "$FLEET_EXIT_USAGE" ;;
         esac
         ;;
+    pi)
+        KIND=pi
+        # LYS-771: the route reaches a Pi worker as arguments of
+        # bin/pi-worker.sh, so it must be complete and consistent here, before
+        # anything exists. A key item name is never echoed (a misplaced key
+        # value must not reach a log).
+        pi_refuse() { echo "error: rex driver: --agent pi refused: $1. Nothing was created." >&2; exit "$FLEET_EXIT_USAGE"; }
+        R_HARNESS="${FLEET_ROUTE_HARNESS:-}" R_PROVIDER="${FLEET_ROUTE_PROVIDER:-}"
+        R_UPSTREAM="${FLEET_ROUTE_UPSTREAM:-}" R_KEY="${FLEET_ROUTE_KEY:-}" R_CLASS="${FLEET_DATA_CLASS:-}"
+        [[ "$R_HARNESS" == pi ]] || pi_refuse "FLEET_ROUTE_HARNESS is '${R_HARNESS}', not pi"
+        case "$R_PROVIDER" in
+            openrouter)
+                [[ "$R_UPSTREAM" =~ ^[a-z0-9][a-z0-9._-]*$ ]] || pi_refuse "provider openrouter needs FLEET_ROUTE_UPSTREAM = an OpenRouter provider slug, got '${R_UPSTREAM}'"
+                case "$R_KEY" in
+                    fleet-openrouter-internal|fleet-openrouter-confidential) ;;
+                    *) pi_refuse "provider openrouter needs FLEET_ROUTE_KEY = fleet-openrouter-internal or fleet-openrouter-confidential (value not shown)" ;;
+                esac ;;
+            lmstudio)
+                [[ "$R_UPSTREAM" == - ]] || pi_refuse "provider lmstudio needs FLEET_ROUTE_UPSTREAM=-, got '${R_UPSTREAM}'"
+                [[ "$R_KEY" == - ]] || pi_refuse "provider lmstudio needs FLEET_ROUTE_KEY=- (value not shown)" ;;
+            *) pi_refuse "FLEET_ROUTE_PROVIDER is '${R_PROVIDER}', not a pi provider (openrouter, lmstudio)" ;;
+        esac
+        case "$R_CLASS" in
+            internal|client-confidential|restricted) ;;
+            *) pi_refuse "FLEET_DATA_CLASS is '${R_CLASS}', not internal, client-confidential or restricted" ;;
+        esac
+        [[ "$PERM_MODE" == auto ]] || pi_refuse "FLEET_REX_PERMISSION_MODE '$PERM_MODE': Pi has no permission modes (only auto, the worker profile's setting)"
+        [[ "$CLIENT" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ && "$SLUG" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+            || pi_refuse "client and slug must match [A-Za-z0-9][A-Za-z0-9._-]* (they name the worker's Pi agent dir)"
+        PERM_ARGS=()
+        PI_WORKER="$KIT_ROOT/bin/pi-worker.sh"
+        [[ -x "$PI_WORKER" ]] || { echo "error: rex driver: $PI_WORKER missing or not executable. Nothing was created." >&2; exit 1; }
+        ;;
     *)
-        echo "error: rex driver: unknown --agent '$AGENT' (claudeAgent -> claude, codex -> codex)" >&2
+        echo "error: rex driver: unknown --agent '$AGENT' (claudeAgent -> claude, codex -> codex, pi -> bin/pi-worker.sh)" >&2
         exit "$FLEET_EXIT_USAGE"
         ;;
 esac
@@ -862,6 +910,11 @@ fi
 PREAMBLE="You are the fleet worker for ${CLIENT}/${SLUG} (tier ${TIER}) on branch ${BRANCH}, in the worktree ${WT_PATH}. .agent/SPEC.md is your spec: read all of it now and follow it to the end. This terminal is the Rex session '${LABEL}', named by the fleet: do not rename this Rex session, even if a hook or skill tells you to."
 if [[ "$KIND" == claude ]]; then
     AGENT_ARGV=(claude --model "$MODEL" "${PERM_ARGS[@]}" --settings "$HOOK_SETTINGS" "$PREAMBLE")
+elif [[ "$KIND" == pi ]]; then
+    # The route as arguments; none is a secret (R_KEY is an item NAME).
+    AGENT_ARGV=("$PI_WORKER" --client "$CLIENT" --slug "$SLUG" --worktree "$WT_PATH"
+                --provider "$R_PROVIDER" --model "$MODEL" --upstream "$R_UPSTREAM" --key "$R_KEY"
+                -- "$PREAMBLE")
 else
     AGENT_ARGV=(codex --model "$MODEL" "${PERM_ARGS[@]+"${PERM_ARGS[@]}"}" "$PREAMBLE")
 fi
@@ -887,6 +940,15 @@ LAUNCH=(/usr/bin/env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SSE_
         "FLEET_REX_HOOK=$HOOK_SCRIPT" CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
         /bin/sh -c 'FLEET_REX_TTY="$(tty 2>/dev/null)" || FLEET_REX_TTY=; export FLEET_REX_TTY; exec "$@"'
         fleet-rex-worker "${AGENT_ARGV[@]}")
+# A Pi worker gets the same orchestrator-context drops and nothing else: no
+# claude hooks, no tty wrapper. bin/pi-worker.sh scrubs the rest (PI_*,
+# CMUX_*, provider keys) and execs pi, which keeps the pid.
+if [[ "$KIND" == pi ]]; then
+    LAUNCH=(/usr/bin/env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SSE_PORT
+            -u CMUX_WORKSPACE_ID -u CMUX_SURFACE_ID -u CMUX_SOCKET_PATH -u T3CODE_THREADS_TOKEN
+            -u FLEET_DRIVER_CALLER -u FLEET_BACKEND -u FLEET_REX_TTY
+            "${AGENT_ARGV[@]}")
+fi
 
 # ── Rex session ──
 rx new "$LABEL" -c "$WT_PATH" --keep-open --json -- "${LAUNCH[@]}"
@@ -964,7 +1026,7 @@ for i in $(seq 1 "$SAMPLES"); do
         HPID="$CPID"
         HANDLE="rex:${SID}/${BID}/${HPID}${SRV_SUFFIX}"
     fi
-    if [[ "$KIND" != claude ]]; then
+    if [[ "$KIND" == codex ]]; then
         (( i >= 6 )) && { START_NOTE="running (pid ${HPID}); no status reporting for codex"; break; }
         continue
     fi
@@ -983,13 +1045,15 @@ print("blocked" if "blocked" in states else ("some" if states else ""))
         if [[ -n "$SEEN" ]]; then
             if [[ "$SEEN" == blocked ]]; then
                 BLOCKED_AT_START=1; START_NOTE="BLOCKED at startup — the agent reports it is waiting on a human"
+            elif [[ "$KIND" == pi ]]; then
+                START_NOTE="running (pid ${HPID}) and reporting status (Pi's own OSC 7501 reports)"
             else
                 START_NOTE="running (pid ${HPID}) and reporting status (hooks live)"
             fi
             break
         fi
     fi
-    if (( i % 2 == 0 )) && trust_on_screen; then
+    if [[ "$KIND" == claude ]] && (( i % 2 == 0 )) && trust_on_screen; then
         BLOCKED_AT_START=1
         START_NOTE="BLOCKED at startup — Claude's folder-trust dialog is waiting on a human"
         break
@@ -1047,7 +1111,9 @@ fi
 if [[ -z "$START_NOTE" ]]; then
     # Every read that counted carried a pid or an exit (FOLLOWUP-3 #2), so a
     # launch reaching here always has HPID.
-    if [[ "$HAS_STATUS" == true ]]; then
+    if [[ "$HAS_STATUS" == true && "$KIND" == pi ]]; then
+        START_NOTE="running (pid ${HPID}); no status report within ${CONFIRM_SECS}s — Pi's OSC 7501 reports not confirmed yet (state reads working until one arrives)"
+    elif [[ "$HAS_STATUS" == true ]]; then
         START_NOTE="running (pid ${HPID}); no status report within ${CONFIRM_SECS}s — hooks not confirmed yet (state reads working until one arrives)"
     else
         START_NOTE="running (pid ${HPID}); this server has no program_status, so state can only say working or dead"
@@ -1061,6 +1127,15 @@ echo "handle: $HANDLE"
 echo "worktree: $WT_PATH"
 echo "branch: $BRANCH"
 [[ -n "$BASE_LINE" ]] && echo "base: $BASE_LINE"
-echo "model: ${AGENT}/${MODEL} (rex: $KIND, ${PERM_ARGS[*]:-no permission flags}; pinned)"
+if [[ "$KIND" == pi ]]; then
+    if [[ "$R_PROVIDER" == openrouter ]]; then
+        PI_ROUTE="upstream $R_UPSTREAM only, no fallbacks; key: keychain item $R_KEY, read inside the worker"
+    else
+        PI_ROUTE="LM Studio on 127.0.0.1:1234, no key"
+    fi
+    echo "model: pi/${R_PROVIDER}/${MODEL} (rex: pi via bin/pi-worker.sh; harness pi, provider $R_PROVIDER, $PI_ROUTE; data class $R_CLASS; no permission modes in Pi; pinned)"
+else
+    echo "model: ${AGENT}/${MODEL} (rex: $KIND, ${PERM_ARGS[*]:-no permission flags}; pinned)"
+fi
 echo "session: $LABEL (session:$SID on $SERVER_DESC: $START_NOTE; open it: Rex app or iOS app session picker -> '$LABEL')"
 exit 0

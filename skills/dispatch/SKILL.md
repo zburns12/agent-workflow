@@ -146,6 +146,31 @@ scripts so they cannot drift.
    `note: … older than the CLI` line means restart Rex from the app
    (Settings > Server) between dispatches when it suits — status still
    works. The fingerprint does not catch a method that behaves differently.
+   A Pi worker (T0, T1, T1C — harness `pi`; rex is the ONLY backend that
+   launches one, every other backend refuses with `launchable: no`)
+   launches the same way: same worktree, spec copy, session, launch record
+   and `rex:` handle. Rex runs `bin/pi-worker.sh`, which materialises the
+   worker profile `pi/worker/` into
+   `~/.local/state/fleet-pi-worker/{client}--{slug}` and execs `pi` with the
+   pinned model, no MCP and no skills. The `model:` line reads
+   `pi/<provider>/<model> (…)`. T1/T1C go to OpenRouter pinned to the
+   route's upstream only (`allow_fallbacks: false`); the key is read from
+   the route's keychain item INSIDE the worker. T0 goes to LM Studio on
+   `127.0.0.1:1234` with no key. Pi reports its own OSC 7501 status, so
+   `state` can say `blocked` (a dialog waits), `done` (a run finished —
+   verify as always) or `working`. It reads `blocked` also when Pi reports
+   an error that stopped the run. A Pi worker has no permission prompts
+   (Pi has no permission mode), so `blocked` never means a command waits
+   for approval, and nothing stops it from pushing: verify that the branch
+   was not pushed. Launch failures where `pi` never started (the process
+   exited; the screen tail shows a `pi-worker:` line):
+   `LM Studio is not answering … lms server start` → Zach starts LM Studio
+   (and loads the model) — never you; `does not list model` → the model is
+   not loaded; `keychain item … is missing` → the T1/T1C key was never
+   stored (Zach runs the `security add-generic-password` line it prints).
+   Record the failure and STOP, as for any failed launch. A driver exit 2
+   `--agent pi refused` means the launcher did not hand over a complete
+   route: a kit problem, report it.
 
    **cmux path** — the script cuts the worktree via `dispatch.sh` and
    prints the worktree path and the model pin; the launch itself is yours:
@@ -160,10 +185,6 @@ scripts so they cannot drift.
    - A stalled pane and a finished pane are both idle. Never infer
      completion from idleness — `cmux read-screen` the pane and read what
      is actually on it.
-   - T0/T1 (pi): export `PI_CMUX_ROLE=worker` and
-     `PI_CMUX_AGENT_ID={client}/{slug}` in the pane first, then launch pi
-     with the assigned model and the spec as the prompt. pi is not a T3
-     harness: pi tasks always run in cmux, whichever app you are in.
 
    Permission posture (both planes):
    - Runtime defaults to `auto` (classifier-mediated; the repo's committed
@@ -265,7 +286,7 @@ message asserts. (Zach may also nudge you manually — same procedure.)
    nothing — a worker whose spec said `.agent/SUMMARY.md` without an absolute
    path writes it relative to its own cwd (LYS-493), and a completion watch
    pointed only at the root path never fires. Relocate it to the root and
-   proceed. For pi workers, status is also in `$TMPDIR/pi-fleet`.
+   proceed.
 2. Reproduce the gates yourself: run `./gates.sh` at the worktree's repo
    root. The worker's claim of green is a claim until you reproduce it.
    Check `git log origin/main..HEAD` and `git status` FIRST, before reading
