@@ -189,10 +189,13 @@ fleet_policy_load() {
 # fp_spec_header SPEC — count the class lines before the first `## ` line
 # (FP_HDR_COUNT) and keep the last one's value (FP_HDR_VALUE). The scan runs
 # under LC_ALL=C (local to this function), so the same bytes give the same
-# answer in every caller's locale. A class line is ANY header line containing
-# `data`, then at most 8 bytes of anything, then `class` (any case): a
-# near-miss spelling (`Data-classification`, a non-breaking space, no colon)
-# counts as a class line and is then refused as unknown, never ignored. The
+# answer in every caller's locale. A class line is a header line that, after
+# its leading non-alphanumeric bytes (list marker, `*`, spaces, stray bytes),
+# BEGINS with `data`, then at most 8 bytes of anything, then `class` (any
+# case): a near-miss spelling (`Data-classification`, a non-breaking space, no
+# colon) counts as a class line and is then refused as unknown, never ignored.
+# A `data…class` later in a line (a title, Linear URL, branch or worktree path
+# carrying the task slug) does not count. The
 # value is what follows the line's first `:`, and only when the label before
 # it is exactly `data class` (one space, `-` or `_` between, any case,
 # markdown decoration around); no `:` or any other label makes it unknown. 0 or 2.
@@ -203,7 +206,7 @@ fp_spec_header() {
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"
         [[ "$line" == "## "* ]] && break
-        if [[ "$line" =~ [Dd][Aa][Tt][Aa].{0,8}[Cc][Ll][Aa][Ss][Ss] ]]; then
+        if [[ "$line" =~ ^[^A-Za-z0-9]*[Dd][Aa][Tt][Aa].{0,8}[Cc][Ll][Aa][Ss][Ss] ]]; then
             FP_HDR_COUNT=$((FP_HDR_COUNT + 1))
             if [[ "$line" != *:* ]]; then
                 FP_HDR_VALUE="?no-colon"

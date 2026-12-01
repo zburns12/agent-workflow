@@ -3322,10 +3322,26 @@ for loc21 in C en_US.UTF-8; do
     LC_ALL="$loc21" deny21 fleet T2 "$S21_NOCOLON" "the spec header names an unknown data class"
     LC_ALL="$loc21" allow21 fleet T2 "$S21_CC" client-confidential "spec header"
 done
+# FOLLOWUP-2: a data…class later in a line (title, Linear URL, branch and
+# worktree carrying the slug, shaped like LYS-770's own spec) is not a class line.
+slug21_header() {
+    printf '%s\n' "# Spec: fleet / data-class-gate" "" \
+        "- Linear issue: LYS-770 — https://linear.app/lysten/issue/LYS-770/phase-b2-data-classes-and-the-eligibility-gate-at-dispatch (parent LYS-752, Phase B)" \
+        "- Repo: /Users/example/code/agent-workflow · module: repo root · tier: internal tooling" "$@" \
+        "- Routing: clarity=high blast=high failure-cost=high → T3 (Opus) + Codex audit at verify" \
+        "- Branch: agent/fleet-data-class-gate (base: origin/main @ c060294)" \
+        "- Worktree root: /Users/example/code/.worktrees/fleet/data-class-gate" "" "## Task" "- Data class: restricted"
+}
+S21_SLUGC="$R21/spec-slugc.md" S21_SLUGN="$R21/spec-slugn.md"
+slug21_header "- Data class: internal" > "$S21_SLUGC"
+slug21_header > "$S21_SLUGN"
+allow21 fleet T2 "$S21_SLUGC" internal "spec header"
+allow21 fleet T2 "$S21_SLUGN" internal "client floor"
 grep -v '^openai ' "$R21/orig/providers.tsv" > "$SB21/routing/providers.tsv"
 deny21 fleet X "$S21_NONE" "no row for provider openai key - in routing/providers.tsv"
 restore21
 [[ ! -e "$PWN21" ]] || fail "21: a spec header value was EXECUTED"
+ok "slug-bearing header lines (title, Linear URL, branch, worktree with data-class in them) are not class lines: with one valid Data class line -> internal (spec header), without -> internal (client floor), both allowed on T2"
 ok "header scan under LC_ALL=C and en_US.UTF-8: a non-breaking space or a lone non-ASCII byte between Data and class, Data-classification, and a line with no colon -> a class line with an unknown class, denied on T2; the normal header line still allowed in both locales"
 ok "denied: betterblend T1 (internal key), restricted spec on T2 / X, raised class on T1, client with no row (incl. selftest), unknown class, class below the floor (T2, T1), two Data class lines, decorated/lower-case header lines, no provider row -> --plan exit 0 with the DENIED line; real launch exit 5, one DENIED: line, driver never run, nothing created, one denied record"
 
