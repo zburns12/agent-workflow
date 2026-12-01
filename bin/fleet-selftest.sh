@@ -3310,10 +3310,23 @@ deny21 fleet T2 "$S21_TWO" "the spec header has 2 'Data class:' lines (at most o
 deny21 fleet T2 "$S21_BOLD" "class restricted is higher than the max class client-confidential of provider anthropic key -"
 deny21 fleet T2 "$S21_LC" "class restricted is higher than the max class client-confidential of provider anthropic key -"
 deny21 fleet T2 "$S21_PWN" "the spec header names an unknown data class"
+# FOLLOWUP-1 A: the header scan is locale-independent and a near-miss fails closed.
+S21_NBSP="$(spec21 nbsp "$(printf -- '- Data\302\240class: restricted')")"
+S21_A0="$(spec21 a0 "$(printf -- '- Data\240class: restricted')")"
+S21_CLF="$(spec21 clf "- Data-classification: restricted")"
+S21_NOCOLON="$(spec21 nocolon "- Data class restricted")"
+for loc21 in C en_US.UTF-8; do
+    LC_ALL="$loc21" deny21 fleet T2 "$S21_NBSP" "the spec header names an unknown data class"
+    LC_ALL="$loc21" deny21 fleet T2 "$S21_A0" "the spec header names an unknown data class"
+    LC_ALL="$loc21" deny21 fleet T2 "$S21_CLF" "the spec header names an unknown data class"
+    LC_ALL="$loc21" deny21 fleet T2 "$S21_NOCOLON" "the spec header names an unknown data class"
+    LC_ALL="$loc21" allow21 fleet T2 "$S21_CC" client-confidential "spec header"
+done
 grep -v '^openai ' "$R21/orig/providers.tsv" > "$SB21/routing/providers.tsv"
 deny21 fleet X "$S21_NONE" "no row for provider openai key - in routing/providers.tsv"
 restore21
 [[ ! -e "$PWN21" ]] || fail "21: a spec header value was EXECUTED"
+ok "header scan under LC_ALL=C and en_US.UTF-8: a non-breaking space or a lone non-ASCII byte between Data and class, Data-classification, and a line with no colon -> a class line with an unknown class, denied on T2; the normal header line still allowed in both locales"
 ok "denied: betterblend T1 (internal key), restricted spec on T2 / X, raised class on T1, client with no row (incl. selftest), unknown class, class below the floor (T2, T1), two Data class lines, decorated/lower-case header lines, no provider row -> --plan exit 0 with the DENIED line; real launch exit 5, one DENIED: line, driver never run, nothing created, one denied record"
 
 # d. a tab or newline in a value cannot split a log line or a stdout line.
@@ -3524,6 +3537,44 @@ never_sent21 "with a restricted record"
 rc=0; cx21 "$WORK/cx21-restricted" --data-class internal >"$R21/out" 2>"$R21/err" || rc=$?
 [[ $rc -eq 5 ]] && grep -q '^DENIED: .*lower than the class restricted recorded at launch' "$R21/err" || fail "21: codex-audit --data-class below the record: exit $rc: $(cat "$R21/err")"
 never_sent21 "--data-class below the record"
+# FOLLOWUP-1 B: the last log line counts without a final newline; a damaged line naming the worktree refuses.
+cxrepo21 "$WORK/cx21-b"
+printf '%s\n%s' "2026-12-01T00:00:00Z	launched	fleet	b21	internal	client floor	T2	claude	anthropic	-	m	allowed	-	$WORK/cx21-b" \
+    "2026-12-01T00:00:01Z	launched	fleet	b21	restricted	spec header	T0	pi	lmstudio	-	m	allowed	-	$WORK/cx21-b" > "$WORK/cx21-b.log"
+CX21_ENV="FLEET_ROUTING_LOG=$WORK/cx21-b.log"
+rc=0; cx21 "$WORK/cx21-b" >"$R21/out" 2>"$R21/err" || rc=$?
+[[ $rc -eq 5 ]] && grep -q '^DENIED: codex-audit .*class restricted' "$R21/err" || fail "21: codex-audit, restricted record with no final newline: exit $rc: $(cat "$R21/out" "$R21/err")"
+never_sent21 "restricted record with no final newline"
+for bad21 in "2026-12-01T00:00:00Z	launched	fleet	b21	internal	client floor	T2	claude	anthropic	-	m	allowed	$WORK/cx21-b" \
+             "2026-12-01T00:00:00Z	launched	fleet	b21	secret	client floor	T2	claude	anthropic	-	m	allowed	-	$WORK/cx21-b"; do
+    printf '%s\n%s\n' "2026-12-01T00:00:00Z	launched	fleet	b21	internal	client floor	T2	claude	anthropic	-	m	allowed	-	$WORK/cx21-b" "$bad21" > "$WORK/cx21-b.log"
+    for flag21 in "" internal; do
+        rc=0; cx21 "$WORK/cx21-b" ${flag21:+--data-class "$flag21"} >"$R21/out" 2>"$R21/err" || rc=$?
+        [[ $rc -eq 5 && "$(wc -l < "$R21/err" | tr -d ' ')" == 1 ]] && grep -q '^DENIED: codex-audit: line 2 of the decision log' "$R21/err" \
+            || fail "21: codex-audit, damaged line naming the worktree (flag '${flag21:-none}'): exit $rc: $(cat "$R21/out" "$R21/err")"
+        never_sent21 "damaged line naming the worktree"
+    done
+done
+ok "codex-audit.sh: a restricted record on a last line with no newline -> exit 5; a damaged line naming the worktree (13 fields, unknown class) -> exit 5 naming the line, with or without --data-class; codex never given a prompt"
+
+# FOLLOWUP-1 C: a log path that is not a readable regular file refuses; flag-only says so.
+mkdir -p "$WORK/cx21-logdir"; printf 'x\n' > "$WORK/cx21-noread.log"; chmod 000 "$WORK/cx21-noread.log"
+ln -s "$LOG21" "$WORK/cx21-link.log"
+for log21 in /dev/null "$WORK/cx21-logdir" "$WORK/cx21-noread.log" "$WORK/cx21-link.log"; do
+    [[ "$log21" == "$WORK/cx21-noread.log" && -r "$log21" ]] && continue   # running as root: no unreadable file to test
+    CX21_ENV="FLEET_ROUTING_LOG=$log21"
+    rc=0; cx21 "$WORK/cx21-norec" --data-class internal >"$R21/out" 2>"$R21/err" || rc=$?
+    [[ $rc -eq 5 && "$(wc -l < "$R21/err" | tr -d ' ')" == 1 ]] && grep -q "^DENIED: codex-audit: the decision log $log21 exists but is not a readable regular file" "$R21/err" \
+        || fail "21: codex-audit with log $log21: exit $rc: $(cat "$R21/out" "$R21/err")"
+    never_sent21 "log $log21"
+done
+chmod 600 "$WORK/cx21-noread.log"
+CX21_ENV="FLEET_ROUTING_LOG=$WORK/cx21-absent.log"
+rc=0; cx21 "$WORK/cx21-norec" --data-class internal >"$R21/out" 2>"$R21/err" || rc=$?
+[[ $rc -eq 0 && -s "$CXR/prompt" ]] && grep -qxF "note: no launch record for $WORK/cx21-norec in $WORK/cx21-absent.log; class internal is taken from --data-class and is not verified." "$R21/err" \
+    || fail "21: codex-audit flag-only: exit $rc, want 0 and the note naming the log: $(cat "$R21/err")"
+CX21_ENV="FLEET_ROUTING_LOG=$LOG21"
+ok "codex-audit.sh: log path /dev/null, a directory, an unreadable file or a symlink -> exit 5, one DENIED: line, nothing sent; --data-class with no record -> exit 0 and one note: line naming the log path used"
 ok "codex-audit.sh (fake codex, env -i, temp HOME): no record and no flag -> exit 5 asking for --data-class; restricted (flag or launch record) and a flag below the record -> exit 5, one DENIED: line, codex never given a prompt (doctor only); internal by flag and by the launcher's own launched record -> exit 0, verdict unchanged"
 
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate) verified" >&2

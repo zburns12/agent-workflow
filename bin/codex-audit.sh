@@ -34,7 +34,11 @@
 # worktree is this worktree's real path. No class -> exit 5, one line asking
 # for --data-class; denied (restricted work) -> exit 5, one `DENIED:` line, and
 # no diff, prompt or file is sent to codex. Then Zach's own review of the diff
-# is the independent review. A policy table error exits 1.
+# is the independent review. A policy table error exits 1. A log path that
+# exists but is not a readable regular file, or a damaged line naming this
+# worktree, is also a refusal (exit 5).
+# Residual: a caller who points FLEET_ROUTING_LOG elsewhere on purpose reaches the
+# --data-class-only path; it is never silent (a `note:` line names the log used).
 #
 # WHY THIS IS A SCRIPT AND NOT AN AGENT
 # It used to be a persona subagent whose documented startup ran a helper under
@@ -98,15 +102,41 @@ source "$POLICY"
 WT_REAL="$(cd "$WORKTREE" && pwd -P)"
 REC_CLIENT="" REC_CLASS=""
 ROUTING_LOG="$(fleet_policy_log_path 2>/dev/null)" || ROUTING_LOG=""
-if [[ -n "$ROUTING_LOG" && -f "$ROUTING_LOG" && -r "$ROUTING_LOG" ]]; then
-    # The most recent `launched` line for this worktree wins. Fields are only
-    # compared; the worktree field is resolved in a subshell when it differs
-    # textually (a symlinked parent), never executed.
-    while IFS=$'\t' read -r _ rec_ev rec_client _ rec_class _ _ _ _ _ _ rec_decision _ rec_wt rec_extra; do
-        [[ "$rec_ev" == launched && "$rec_decision" == allowed && -z "$rec_extra" && "$rec_wt" == /* ]] || continue
+# A log path that exists but is not a readable regular file is refused, the
+# same rule the launcher's writer applies: a device, FIFO, directory, symlink
+# or unreadable file must never read as "no record".
+if [[ -n "$ROUTING_LOG" ]] && [[ -e "$ROUTING_LOG" || -L "$ROUTING_LOG" ]] \
+    && ! [[ -f "$ROUTING_LOG" && ! -L "$ROUTING_LOG" && -r "$ROUTING_LOG" ]]; then
+    echo "DENIED: codex-audit: the decision log $ROUTING_LOG exists but is not a readable regular file. Nothing was sent to codex." >&2
+    exit 5
+fi
+if [[ -n "$ROUTING_LOG" && -f "$ROUTING_LOG" ]]; then
+    # The most recent well-formed `launched` line for this worktree wins. The
+    # last line is read even without a final newline. A line that mentions this
+    # worktree's real path but is not a well-formed `launched` record (14
+    # fields, a known class, allowed, an absolute worktree) is a refusal, not a
+    # line to skip. Fields are only compared; the worktree field is resolved in
+    # a subshell when it differs textually (a symlinked parent), never executed.
+    REC_LINENO=0
+    while IFS= read -r rec_line || [[ -n "$rec_line" ]]; do
+        REC_LINENO=$((REC_LINENO + 1))
+        rec_ok=0
+        IFS=$'\t' read -r -a REC_F <<<"$rec_line"
+        if [[ ${#REC_F[@]} -eq 14 && "${REC_F[1]}" == launched && "${REC_F[11]}" == allowed && "${REC_F[13]}" == /* ]] \
+            && fleet_policy_rank "${REC_F[4]}" >/dev/null; then
+            rec_ok=1
+        fi
+        if [[ $rec_ok == 0 ]]; then
+            if [[ "$rec_line" == *"$WT_REAL"* ]]; then
+                echo "DENIED: codex-audit: line $REC_LINENO of the decision log $ROUTING_LOG names $WT_REAL but is not a well-formed 'launched' record. Nothing was sent to codex." >&2
+                exit 5
+            fi
+            continue
+        fi
+        rec_wt="${REC_F[13]}"
         if [[ "$rec_wt" == "$WT_REAL" ]] \
             || { [[ -d "$rec_wt" ]] && [[ "$(cd "$rec_wt" 2>/dev/null && pwd -P)" == "$WT_REAL" ]]; }; then
-            REC_CLIENT="$rec_client" REC_CLASS="$rec_class"
+            REC_CLIENT="${REC_F[2]}" REC_CLASS="${REC_F[4]}"
         fi
     done < "$ROUTING_LOG"
 fi
@@ -126,7 +156,8 @@ else
     fleet_policy_decide_class "$DATA_CLASS" openai - "--data-class" || POLICY_RC=$?
 fi
 case "$POLICY_RC" in
-    0) ;;
+    0) [[ -n "$REC_CLASS" ]] \
+           || echo "note: no launch record for $WT_REAL in ${ROUTING_LOG:-(no log path)}; class $DATA_CLASS is taken from --data-class and is not verified." >&2 ;;
     5) echo "DENIED: codex-audit for $WT_REAL: class $FP_CLASS, provider openai: $FP_REASON. Nothing was sent to codex; Zach's own review of the diff is the independent review." >&2
        exit 5 ;;
     *) echo "error: the data-class policy could not decide — nothing was sent to codex" >&2; exit 1 ;;
