@@ -86,6 +86,23 @@ scripts so they cannot drift.
    `FLEET_KIT_CHECK_SECS`, default 5; `0` disables it) and silent offline.
    Never invoke a driver directly; it refuses (exit 4) by design.
 
+   **Policy denial** — the launcher checks the task's data class
+   (`data-class:` line: the client's row in `routing/classes.tsv`, raised by
+   the spec's `Data class:` header) against what the route's provider may
+   receive (`routing/providers.tsv`) before anything is created. A denial
+   is an explained refusal, not a failed launch: `eligibility: DENIED (...)`
+   on stdout, one `DENIED:` line on stderr naming client, class, tier,
+   provider and reason, exit 5 (`--plan` shows the same line and exits 0).
+   Record the `DENIED:` line on the Linear issue, tell Zach, and relaunch
+   only on a route that is eligible for the class (for example `T1C`
+   instead of `T1` for client-confidential work, `T0` for restricted).
+   Never edit a class down, and never edit the policy tables to get a launch
+   through; a table error (exit 2) is reported, not patched. Every decision
+   is logged to `~/.local/state/fleet-routing/decisions.log`.
+   `bin/codex-audit.sh` runs the same check for OpenAI before it sends a
+   diff and refuses restricted work (exit 5); Zach's own review of the diff
+   is then the independent review, recorded at close-out.
+
    **t3 path** — the script creates the T3 thread (titled
    `{client}/{slug}`) with the spec as the opening turn; T3 cuts the
    worktree before the harness starts. It prints thread ID + worktree path

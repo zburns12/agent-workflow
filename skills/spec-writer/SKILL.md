@@ -53,3 +53,12 @@ in the spec:
 - Assumptions list — as above.
 - Routing recommendation — your rubric score (clarity / blast radius /
   failure cost) and the resulting tier, for the dispatch step to use.
+- Data class — the header line `- Data class: <class>` right after `Repo:`.
+  Start from the client's class in `routing/classes.tsv` (the floor). Raise
+  it when the task's artifact is more sensitive than the client's default
+  (credentials, personal data, a document the client marked private).
+  Never lower it: the launcher refuses a class below the floor. `restricted`
+  means the data must not leave this Mac, so the work must run on T0 (LM
+  Studio); route it there. Exactly one such line, one bare class name: the
+  launcher denies two lines or an unknown value. A client with no row in
+  `classes.tsv` cannot be dispatched until Zach adds one.

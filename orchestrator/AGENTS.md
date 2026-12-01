@@ -66,6 +66,16 @@ pi (well-specified, low-risk; log a scorecard line). T2 = Sonnet via Claude
 Code (default implementer). T3 = Opus via Claude Code (orchestration,
 architecture, security-sensitive, Tier-A judgment work).
 
+Data classes: `internal` < `client-confidential` < `restricted`. Each
+client's class (the floor) is in `routing/classes.tsv`; a spec's
+`Data class:` header may raise it, never lower it. What each provider (and
+each OpenRouter key) may receive is in `routing/providers.tsv`, and
+`bin/launch-worker.sh` checks eligibility before every launch: a denial
+(exit 5) is relaunched only on an eligible route (`T1C` for
+client-confidential pi work, `T0` for restricted). A Pi orchestrator session
+takes internal-class issues only until its own key carries a
+zero-data-retention guardrail (decision D-5; documented, not enforced).
+
 Escalation: a task that fails its single retry escalates ONE tier with the
 failure context attached. Decomposition exists to turn one T3 problem into
 many T0–T2 subtasks — re-score each subtask individually.

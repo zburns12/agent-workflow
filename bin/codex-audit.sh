@@ -10,6 +10,7 @@
 #
 # Usage:
 #   codex-audit.sh <worktree> <base-ref> [--context <file>] [--out <dir>]
+#                  [--data-class <class>]
 #
 #   <worktree>   path to the task worktree (the diff's repo)
 #   <base-ref>   what the branch is diffed against, e.g. origin/main or a SHA
@@ -17,10 +18,27 @@
 #                orchestrator already verified, what NOT to re-report. Strongly
 #                recommended — without it the audit re-reports things you know.
 #   --out        where to write verdict.json / codex.log (default: a temp dir)
+#   --data-class the worktree's data class (internal | client-confidential |
+#                restricted). Optional when bin/launch-worker.sh launched the
+#                worktree: the class is then read from its `launched` record in
+#                the decision log. It may raise the recorded class, never lower it.
 #
 # Exit codes: 0 = audit ran and returned a verdict (read `verdict` for the
 # result). 1 = the audit could not run. A failed audit is never a silent pass —
 # it exits non-zero and says why, so the caller cannot mistake it for "clean".
+# 5 = policy denial (LYS-770): the diff goes to OpenAI, so before codex sees
+# anything but the `codex doctor` preflight, the worktree's data class must be
+# eligible for provider `openai` (bin/fleet-policy.sh, the launcher's own
+# check). The class is --data-class, else the most recent `launched` line in
+# ${FLEET_ROUTING_LOG:-$HOME/.local/state/fleet-routing/decisions.log} whose
+# worktree is this worktree's real path. No class -> exit 5, one line asking
+# for --data-class; denied (restricted work) -> exit 5, one `DENIED:` line, and
+# no diff, prompt or file is sent to codex. Then Zach's own review of the diff
+# is the independent review. A policy table error exits 1. A log path that
+# exists but is not a readable regular file, or a damaged line naming this
+# worktree, is also a refusal (exit 5).
+# Residual: a caller who points FLEET_ROUTING_LOG elsewhere on purpose reaches the
+# --data-class-only path; it is never silent (a `note:` line names the log used).
 #
 # WHY THIS IS A SCRIPT AND NOT AN AGENT
 # It used to be a persona subagent whose documented startup ran a helper under
@@ -35,16 +53,18 @@
 
 set -uo pipefail
 
-WORKTREE="${1:?usage: codex-audit.sh <worktree> <base-ref> [--context <file>] [--out <dir>]}"
+WORKTREE="${1:?usage: codex-audit.sh <worktree> <base-ref> [--context <file>] [--out <dir>] [--data-class <class>]}"
 BASE_REF="${2:?missing <base-ref>}"
 shift 2
 
 CONTEXT_FILE=""
 OUT_DIR=""
+DATA_CLASS=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --context) CONTEXT_FILE="${2:?--context needs a file}"; shift 2 ;;
         --out)     OUT_DIR="${2:?--out needs a dir}";           shift 2 ;;
+        --data-class) DATA_CLASS="${2:?--data-class needs a class}"; shift 2 ;;
         *) echo "error: unknown argument: $1" >&2; exit 1 ;;
     esac
 done
@@ -71,6 +91,77 @@ if ! codex doctor >"$OUT_DIR/doctor.log" 2>&1; then
     tail -n 15 "$OUT_DIR/doctor.log" >&2
     exit 1
 fi
+
+# ── Data-class gate (LYS-770) ────────────────────────────────────────────────
+# Nothing below this block runs unless the worktree's class may go to OpenAI.
+POLICY="$KIT_ROOT/bin/fleet-policy.sh"
+[[ -f "$POLICY" && -r "$POLICY" ]] || {
+    echo "error: data-class policy $POLICY is missing or unreadable — nothing was sent to codex" >&2; exit 1; }
+# shellcheck source=fleet-policy.sh
+source "$POLICY"
+WT_REAL="$(cd "$WORKTREE" && pwd -P)"
+REC_CLIENT="" REC_CLASS=""
+ROUTING_LOG="$(fleet_policy_log_path 2>/dev/null)" || ROUTING_LOG=""
+# A log path that exists but is not a readable regular file is refused, the
+# same rule the launcher's writer applies: a device, FIFO, directory, symlink
+# or unreadable file must never read as "no record".
+if [[ -n "$ROUTING_LOG" ]] && [[ -e "$ROUTING_LOG" || -L "$ROUTING_LOG" ]] \
+    && ! [[ -f "$ROUTING_LOG" && ! -L "$ROUTING_LOG" && -r "$ROUTING_LOG" ]]; then
+    echo "DENIED: codex-audit: the decision log $ROUTING_LOG exists but is not a readable regular file. Nothing was sent to codex." >&2
+    exit 5
+fi
+if [[ -n "$ROUTING_LOG" && -f "$ROUTING_LOG" ]]; then
+    # The most recent well-formed `launched` line for this worktree wins. The
+    # last line is read even without a final newline. A line that mentions this
+    # worktree's real path but is not a well-formed `launched` record (14
+    # fields, a known class, allowed, an absolute worktree) is a refusal, not a
+    # line to skip. Fields are only compared; the worktree field is resolved in
+    # a subshell when it differs textually (a symlinked parent), never executed.
+    REC_LINENO=0
+    while IFS= read -r rec_line || [[ -n "$rec_line" ]]; do
+        REC_LINENO=$((REC_LINENO + 1))
+        rec_ok=0
+        IFS=$'\t' read -r -a REC_F <<<"$rec_line"
+        if [[ ${#REC_F[@]} -eq 14 && "${REC_F[1]}" == launched && "${REC_F[11]}" == allowed && "${REC_F[13]}" == /* ]] \
+            && fleet_policy_rank "${REC_F[4]}" >/dev/null; then
+            rec_ok=1
+        fi
+        if [[ $rec_ok == 0 ]]; then
+            if [[ "$rec_line" == *"$WT_REAL"* ]]; then
+                echo "DENIED: codex-audit: line $REC_LINENO of the decision log $ROUTING_LOG names $WT_REAL but is not a well-formed 'launched' record. Nothing was sent to codex." >&2
+                exit 5
+            fi
+            continue
+        fi
+        rec_wt="${REC_F[13]}"
+        if [[ "$rec_wt" == "$WT_REAL" ]] \
+            || { [[ -d "$rec_wt" ]] && [[ "$(cd "$rec_wt" 2>/dev/null && pwd -P)" == "$WT_REAL" ]]; }; then
+            REC_CLIENT="${REC_F[2]}" REC_CLASS="${REC_F[4]}"
+        fi
+    done < "$ROUTING_LOG"
+fi
+if [[ -z "$DATA_CLASS" && -z "$REC_CLASS" ]]; then
+    echo "DENIED: codex-audit: no data class for $WT_REAL — no 'launched' record for it in $ROUTING_LOG; pass --data-class <internal|client-confidential|restricted>. Nothing was sent to codex." >&2
+    exit 5
+fi
+POLICY_RC=0
+if [[ -n "$DATA_CLASS" && -n "$REC_CLASS" ]] && fleet_policy_rank "$DATA_CLASS" >/dev/null \
+    && [[ "$(fleet_policy_rank "$DATA_CLASS")" -lt "$(fleet_policy_rank "$REC_CLASS" || echo 9)" ]]; then
+    FP_CLASS="$DATA_CLASS" FP_REASON="--data-class $DATA_CLASS is lower than the class $REC_CLASS recorded at launch"
+    POLICY_RC=5
+elif [[ -n "$REC_CLIENT" ]]; then
+    # Recorded launch: the client's current floor applies again.
+    fleet_policy_decide "$REC_CLIENT" "" "${DATA_CLASS:-$REC_CLASS}" openai - || POLICY_RC=$?
+else
+    fleet_policy_decide_class "$DATA_CLASS" openai - "--data-class" || POLICY_RC=$?
+fi
+case "$POLICY_RC" in
+    0) [[ -n "$REC_CLASS" ]] \
+           || echo "note: no launch record for $WT_REAL in ${ROUTING_LOG:-(no log path)}; class $DATA_CLASS is taken from --data-class and is not verified." >&2 ;;
+    5) echo "DENIED: codex-audit for $WT_REAL: class $FP_CLASS, provider openai: $FP_REASON. Nothing was sent to codex; Zach's own review of the diff is the independent review." >&2
+       exit 5 ;;
+    *) echo "error: the data-class policy could not decide — nothing was sent to codex" >&2; exit 1 ;;
+esac
 
 git -C "$WORKTREE" rev-parse --verify --quiet "$BASE_REF" >/dev/null || {
     echo "error: base ref not found in $WORKTREE: $BASE_REF" >&2; exit 1; }
