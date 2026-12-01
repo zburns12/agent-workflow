@@ -34,6 +34,10 @@
 # bin/pi-orchestrator.sh (LYS-750) runs against a fake `pi` and a fake
 # `security` on PATH under `env -i`, with a sandbox HOME whose ~/.pi must stay
 # byte-identical: real Pi, the keychain and the network are never reached.
+# The route table (LYS-769, section 20) runs in a sandbox kit whose five
+# drivers record their spawn argv: T2/T3/X argv per backend against the
+# f29ffdb pins, fail-closed table parsing, T0/T1 refusal, the X override, and
+# shell metacharacters in the table never executed.
 #
 # Usage: fleet-selftest.sh [--keep]   # --keep skips teardown for inspection
 
@@ -86,6 +90,18 @@ isolate_git() {
 }
 isolate_git
 export FLEET_MOCK_DIR="$WORK/mock-state"
+# Tier pins come from the route table (LYS-769), read here with awk — never
+# sourced. route_col KIT TIER N prints field N of KIT's row for TIER;
+# route_agent KIT TIER the driver --agent its harness maps to.
+route_col() { awk -v t="$2" -v n="$3" '$1 !~ /^#/ && $1 == t { print $n; exit }' "$1/routing/routes.tsv"; }
+route_agent() {
+    case "$(route_col "$1" "$2" 2)" in
+        claude) echo claudeAgent ;;
+        codex)  echo codex ;;
+        pi)     echo pi ;;
+        *)      echo "UNMAPPED-HARNESS" ;;
+    esac
+}
 
 echo "== 1. launch-worker.sh has no backend-specific call" >&2
 LW="$KIT_ROOT/bin/launch-worker.sh"
@@ -100,7 +116,8 @@ ok "no ws-client / dispatch.sh / T3 URL+token / cmux call"
 
 echo "== 2. sandbox kit with tripwire drivers" >&2
 SB="$WORK/kit"
-mkdir -p "$SB/bin" "$SB/drivers" "$SB/t3"
+mkdir -p "$SB/bin" "$SB/drivers" "$SB/t3" "$SB/routing"
+cp "$KIT_ROOT/routing/routes.tsv" "$SB/routing/"
 cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$SB/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/mock.sh" "$SB/drivers/"
 cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB/t3/"
@@ -254,7 +271,8 @@ WT="$(line worktree)"
 [[ "$(git -C "$WT" rev-parse --abbrev-ref HEAD)" == "agent/selftest-seam" ]] || fail "worktree not on agent/selftest-seam"
 [[ "$(line branch)" == "agent/selftest-seam" ]] || fail "branch line"
 [[ "$(line base)" == "main" ]] || fail "base line"
-T3_PIN="$(. "$SB/t3/t3.env"; echo "$T3_TIER_T3_INSTANCE/$T3_TIER_T3_MODEL")"
+T3_PIN="$(route_agent "$SB" T3)/$(route_col "$SB" T3 4)"
+[[ "$T3_PIN" == claudeAgent/?* ]] || fail "route table T3 pin unreadable: '$T3_PIN'"
 [[ "$(line model)" == "$T3_PIN" ]] || fail "model line '$(line model)' is not the tier T3 pin '$T3_PIN'"
 ok "spawned $HANDLE, worktree $WT reported and real"
 
@@ -658,7 +676,8 @@ echo "== 10. drivers/t3code.sh against a stub ws-client (sandbox, no socket)" >&
 # a stub that answers from files. T3_WS_URL points at the discard port so even
 # the failure-triage curl reaches nothing.
 SB3="$WORK/kit-t3stub"
-mkdir -p "$SB3/bin" "$SB3/drivers" "$SB3/t3"
+mkdir -p "$SB3/bin" "$SB3/drivers" "$SB3/t3" "$SB3/routing"
+cp "$KIT_ROOT/routing/routes.tsv" "$SB3/routing/"
 cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$SB3/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/t3code.sh" "$SB3/drivers/"
 cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB3/t3/"
@@ -992,7 +1011,8 @@ echo "== 13. drivers/herdr.sh against a fake herdr (sandbox, temp HOME, no real 
 # fake unix-socket server. HOME is a temp dir: dispatch.sh cuts worktrees under
 # $HOME/code/.worktrees, never the real one. The real herdr is never invoked.
 SB5="$WORK/kit-herdrstub"
-mkdir -p "$SB5/bin" "$SB5/drivers" "$SB5/t3"
+mkdir -p "$SB5/bin" "$SB5/drivers" "$SB5/t3" "$SB5/routing"
+cp "$KIT_ROOT/routing/routes.tsv" "$SB5/routing/"
 cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$KIT_ROOT/bin/dispatch.sh" "$SB5/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/herdr.sh" "$KIT_ROOT/drivers/herdr.env" "$SB5/drivers/"
 cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB5/t3/"
@@ -1230,7 +1250,8 @@ if git -C "$HWT" rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2
 cmp -s "$SPEC" "$HWT/.agent/SPEC.md" || fail "spec not copied to <worktree>/.agent/SPEC.md"
 [[ "$(hline branch)" == "agent/selftest-hstub" ]] || fail "herdr branch line"
 [[ "$(hline base)" == origin/main* ]] || fail "herdr base line '$(hline base)'"
-T3_MODEL="$(. "$SB5/t3/t3.env"; echo "$T3_TIER_T3_MODEL")"
+T3_MODEL="$(route_col "$SB5" T3 4)"
+[[ -n "$T3_MODEL" ]] || fail "route table T3 model unreadable"
 [[ "$(hline model)" == "claudeAgent/${T3_MODEL} "* ]] || fail "herdr model line '$(hline model)'"
 hline session | grep -q '^fleet-selftest (server started by this spawn' || fail "herdr session line '$(hline session)'"
 hline session | grep -q 'herdr session attach fleet-selftest' || fail "session line lacks the attach command"
@@ -1586,7 +1607,7 @@ ok "t3-bump herdr-to: refuses a version that is not installed; rewrites version/
 if [[ -z "${FLEET_SELFTEST_NESTED:-}" ]]; then
     SB7="$WORK/kit-full"
     mkdir -p "$SB7"
-    cp -R "$KIT_ROOT/bin" "$KIT_ROOT/drivers" "$KIT_ROOT/t3" "$SB7/"
+    cp -R "$KIT_ROOT/bin" "$KIT_ROOT/drivers" "$KIT_ROOT/t3" "$KIT_ROOT/routing" "$SB7/"
     # what section 19 (pi-orchestrator) reads; orchestrator/ minus inbox/ and specs/
     cp -R "$KIT_ROOT/pi" "$KIT_ROOT/skills" "$SB7/"
     mkdir -p "$SB7/orchestrator"
@@ -1809,7 +1830,8 @@ echo "== 17. drivers/rex.sh against a fake rex (sandbox, temp HOME, no real Rex)
 # cuts worktrees there. The fake records every argv; the driver must pass
 # --autostart=false and -S <FLEET_REX_SERVER> on every call.
 SB8="$WORK/kit-rexstub"
-mkdir -p "$SB8/bin" "$SB8/drivers" "$SB8/t3"
+mkdir -p "$SB8/bin" "$SB8/drivers" "$SB8/t3" "$SB8/routing"
+cp "$KIT_ROOT/routing/routes.tsv" "$SB8/routing/"
 cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$KIT_ROOT/bin/dispatch.sh" "$SB8/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/rex.sh" "$KIT_ROOT/drivers/rex.env" \
    "$KIT_ROOT/drivers/rex-status.sh" "$KIT_ROOT/drivers/rex-claude-settings.json" "$SB8/drivers/"
@@ -2044,7 +2066,8 @@ RWT="$(rline worktree)"
 if git -C "$RWT" rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then fail "rex worktree branch has an upstream"; fi
 cmp -s "$SPEC" "$RWT/.agent/SPEC.md" || fail "spec not copied to <worktree>/.agent/SPEC.md"
 [[ "$(rline branch)" == "agent/selftest-rstub" && "$(rline base)" == origin/main* ]] || fail "rex branch/base lines"
-T2_MODEL="$(. "$SB8/t3/t3.env"; echo "$T3_TIER_T2_MODEL")"
+T2_MODEL="$(route_col "$SB8" T2 4)"
+[[ -n "$T2_MODEL" ]] || fail "route table T2 model unreadable"
 [[ "$(rline model)" == "claudeAgent/${T2_MODEL} (rex: claude, --permission-mode auto; pinned)" ]] || fail "rex model line '$(rline model)'"
 rline session | grep -q "^selftest/rstub (session:.* reporting status (hooks live); open it: Rex app or iOS app session picker -> 'selftest/rstub')" \
     || fail "rex session line '$(rline session)'"
@@ -2914,4 +2937,199 @@ done
 pi_home_same "A1"
 ok "pi-orchestrator A1: --api-key=K / --api-key K, before and after --, with and without --plan -> exit 2, the value on neither stdout nor stderr"
 
-echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator) verified" >&2
+echo "== 20. route table (routing/routes.tsv, LYS-769: unchanged T2/T3/X spawn args on every backend, fail-closed parsing, T0/T1 refused, X override, never executed)" >&2
+# Sandbox kit whose five drivers are recorders: each writes the exact argv it
+# received (one per line) to $R20/argv and reports a handle; drivers/mock.sh
+# then hands on to the real mock driver, so a launch that should have been
+# refused would cut a real branch and worktree in $REPO20.
+SB20="$WORK/kit20" R20="$WORK/rec20" REPO20="$WORK/repo20"
+mkdir -p "$SB20/bin" "$SB20/drivers" "$SB20/t3" "$SB20/routing" "$R20"
+cp "$KIT_ROOT/bin/launch-worker.sh" "$SB20/bin/"
+cp "$KIT_ROOT/drivers/_contract.sh" "$SB20/drivers/"
+cp "$KIT_ROOT/drivers/mock.sh" "$SB20/drivers/mock-real.sh"
+cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB20/t3/"
+cp "$KIT_ROOT/routing/routes.tsv" "$SB20/routing/"
+cp "$SB20/routing/routes.tsv" "$R20/routes.orig"
+for b in t3code cmux herdr rex mock; do
+    if [[ "$b" == mock ]]; then
+        tail_cmd='exec "$(dirname "$0")/mock-real.sh" "$@"'
+    else
+        tail_cmd="echo \"handle: $b:rec\"; echo \"worktree: $R20/wt\""
+    fi
+    cat > "$SB20/drivers/$b.sh" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$@" > "$R20/argv"
+$tail_cmd
+EOF
+done
+chmod +x "$SB20"/bin/*.sh "$SB20"/drivers/*.sh
+make_scratch_repo "$REPO20"
+L20="$SB20/bin/launch-worker.sh"
+# lw20 BACKEND TIER SLUG [--plan] — launch in the kit20 sandbox (env extras via `env` before the call).
+lw20() { local b="$1" t="$2" slug="$3"; shift 3; env FLEET_BACKEND="$b" "$L20" --client selftest --task-slug "$slug" --tier "$t" --spec "$SPEC" --repo "$REPO20" "$@"; }
+repo20_state() { git -C "$REPO20" for-each-ref --format='%(refname)'; git -C "$REPO20" worktree list --porcelain; }
+
+# The pins as they were in t3/t3.env at f29ffdb — literal on purpose: the
+# expected driver argv must not be derived from the table under test.
+pin20() {
+    case "$1" in
+        T2) echo "claudeAgent claude-sonnet-5-5" ;;
+        T3) echo "claudeAgent claude-opus-5-5" ;;
+        X)  echo "codex gpt-6-astra" ;;
+    esac
+}
+# want_argv20 TIER SLUG AGENT MODEL — the spawn argv base launch-worker.sh passed.
+want_argv20() {
+    printf '%s\n' spawn --repo "$REPO20" --branch "agent/selftest-$2" --base "" \
+        --agent "$3" --model "$4" --spec "$SPEC" --client selftest --slug "$2" --tier "$1"
+}
+for t in T2 T3 X; do
+    read -r a20 m20 <<<"$(pin20 "$t")"
+    for b in mock rex herdr t3code cmux; do
+        slug="r20-$t-$b"
+        rm -f "$R20/argv"
+        lw20 "$b" "$t" "$slug" >"$R20/out" 2>"$R20/err" </dev/null || fail "20: $t on $b exited non-zero: $(cat "$R20/err")"
+        want_argv20 "$t" "$slug" "$a20" "$m20" > "$R20/want"
+        cmp -s "$R20/want" "$R20/argv" || fail "20: $t on $b spawn argv differs from f29ffdb:"$'\n'"$(diff "$R20/want" "$R20/argv" 2>&1)"
+        # Launch output: control-plane, backend, then the route lines, then the driver's.
+        cp20="$b"; [[ "$b" == t3code ]] && cp20=t3
+        [[ "$(sed -n 1,2p "$R20/out")" == "control-plane: $cp20 (explicit FLEET_BACKEND)"$'\n'"backend: $b" ]] \
+            && [[ "$(sed -n 3,5p "$R20/out")" == "harness: $(route_col "$SB20" "$t" 2)"$'\n'"provider: $(route_col "$SB20" "$t" 3)"$'\n'"route-model: $m20" ]] \
+            && sed -n 6p "$R20/out" | grep -q '^handle: ' || fail "20: $t on $b launch output order: $(cat "$R20/out")"
+    done
+    # --plan: every pre-existing line, unchanged and in order, plus the route lines after backend:.
+    lw20 mock "$t" "plan-$t" --plan >"$R20/plan" 2>/dev/null || fail "20: --plan $t exited non-zero"
+    printf '%s\n' "control-plane: mock (explicit FLEET_BACKEND)" "backend: mock" "repo: $REPO20" \
+        "tier: $t -> $a20/$m20" "branch: agent/selftest-plan-$t" "spec: $SPEC" > "$R20/plan.want"
+    grep -vE '^(harness|provider|route-model|upstream|key): ' "$R20/plan" | cmp -s "$R20/plan.want" - \
+        || fail "20: --plan $t pre-existing lines changed:"$'\n'"$(grep -vE '^(harness|provider|route-model|upstream|key): ' "$R20/plan" | diff "$R20/plan.want" - 2>&1)"
+    [[ "$(sed -n 3,5p "$R20/plan")" == "harness: $(route_col "$SB20" "$t" 2)"$'\n'"provider: $(route_col "$SB20" "$t" 3)"$'\n'"route-model: $m20" ]] \
+        && ! grep -q '^launchable:\|^upstream:\|^key:' "$R20/plan" || fail "20: --plan $t route lines: $(cat "$R20/plan")"
+done
+ok "T2/T3/X: driver spawn argv byte-identical to f29ffdb on mock, rex, herdr, t3code and cmux; --plan keeps every old line in order, route lines follow backend:"
+
+# X override: environment only, X only, marked.
+rm -f "$R20/argv"
+T3_TIER_X_MODEL=gpt-selftest-override lw20 mock X r20-xovr >"$R20/out" 2>"$R20/err" || fail "20: X override launch: $(cat "$R20/err")"
+want_argv20 X r20-xovr codex gpt-selftest-override > "$R20/want"
+cmp -s "$R20/want" "$R20/argv" || fail "20: X override argv: $(diff "$R20/want" "$R20/argv" 2>&1)"
+grep -qx 'route-model: gpt-selftest-override (overridden by T3_TIER_X_MODEL)' "$R20/out" || fail "20: X override not marked: $(cat "$R20/out")"
+T3_TIER_X_MODEL=gpt-selftest-override lw20 mock X r20-xovr-plan --plan >"$R20/plan" 2>/dev/null
+grep -qx 'route-model: gpt-selftest-override (overridden by T3_TIER_X_MODEL)' "$R20/plan" \
+    && grep -qx 'tier: X -> codex/gpt-selftest-override' "$R20/plan" || fail "20: X override --plan: $(cat "$R20/plan")"
+T3_TIER_X_MODEL= lw20 mock X r20-xempty --plan >"$R20/plan" 2>/dev/null || fail "20: --plan X with an empty override exited non-zero"
+grep -qx 'route-model: gpt-6-astra' "$R20/plan" || fail "20: empty T3_TIER_X_MODEL must keep the table model: $(cat "$R20/plan")"
+rm -f "$R20/argv"
+T3_TIER_X_MODEL=gpt-selftest-override T3_TIER_T3_MODEL=bogus lw20 mock T3 r20-t3ovr >"$R20/out" 2>/dev/null || fail "20: T3 launch with stray overrides"
+want_argv20 T3 r20-t3ovr claudeAgent claude-opus-5-5 > "$R20/want"
+cmp -s "$R20/want" "$R20/argv" && ! grep -q 'overridden' "$R20/out" || fail "20: an override leaked into tier T3: $(cat "$R20/argv")"
+ok "X override: T3_TIER_X_MODEL changes the driver --model and marks route-model:; empty keeps the pin; no effect on other tiers"
+
+# Fail closed: each broken table exits 2 with one line naming the cause, and no driver runs.
+# closed20 NAME TIER WANT-REGEX — run a real launch and a --plan against the current kit20 table.
+closed20() {
+    local name="$1" t="$2" want="$3" before rc
+    before="$(repo20_state; find "$FLEET_MOCK_DIR" 2>/dev/null)"
+    for mode in launch plan; do
+        rm -f "$R20/argv"
+        rc=0
+        if [[ "$mode" == plan ]]; then lw20 mock "$t" r20-closed --plan >"$R20/out" 2>"$R20/err" </dev/null || rc=$?
+        else lw20 mock "$t" r20-closed >"$R20/out" 2>"$R20/err" </dev/null || rc=$?; fi
+        [[ $rc -eq 2 ]] || fail "20 closed '$name' ($mode): exit $rc, want 2: $(cat "$R20/out" "$R20/err")"
+        [[ ! -e "$R20/argv" ]] || fail "20 closed '$name' ($mode): the driver ran"
+        [[ ! -s "$R20/out" && "$(wc -l < "$R20/err" | tr -d ' ')" == 1 ]] && grep -q "^error: route for tier '$t': .*$want" "$R20/err" \
+            || fail "20 closed '$name' ($mode): want one stderr line matching '$want': $(cat "$R20/out" "$R20/err")"
+    done
+    [[ "$before" == "$(repo20_state; find "$FLEET_MOCK_DIR" 2>/dev/null)" ]] || fail "20 closed '$name': the sandbox repo or mock state changed"
+    rm -f "$SB20/routing/routes.tsv"; cp "$R20/routes.orig" "$SB20/routing/routes.tsv"
+}
+table20() { printf '%s\n' "# selftest table" "$@" > "$SB20/routing/routes.tsv"; }
+rm "$SB20/routing/routes.tsv";                                   closed20 "table missing" T3 "is missing or unreadable"
+chmod 000 "$SB20/routing/routes.tsv"
+if [[ ! -r "$SB20/routing/routes.tsv" ]]; then closed20 "table unreadable" T3 "is missing or unreadable"; else chmod 644 "$SB20/routing/routes.tsv"; fi
+table20 "T2 claude anthropic claude-sonnet-5-5 - -";             closed20 "no row" T3 "no row for this tier"
+table20 "T3 claude anthropic claude-opus-5-5 - -" "T3 claude anthropic claude-opus-5-5 - -"
+                                                                 closed20 "two rows" T3 "line 3: tier 'T3' appears twice"
+table20 "T3 claude anthropic claude-opus-5-5 -";                 closed20 "five fields" T3 "has 5 fields, not exactly six"
+table20 "T3 claude anthropic claude-opus-5-5 - - extra";         closed20 "seven fields" T3 "has 7 fields, not exactly six"
+table20 "T3 claude anthropic claude-opus-5-5 - -" "T0 pi lmstudio"
+                                                                 closed20 "short row for another tier" T3 "has 3 fields"
+table20 "T3 bash anthropic claude-opus-5-5 - -";                 closed20 "harness outside claude|codex|pi" T3 "harness 'bash' is not one of claude|codex|pi"
+table20 "T3 claudeAgent anthropic claude-opus-5-5 - -";          closed20 "instance name as harness" T3 "harness 'claudeAgent' is not one of"
+table20 "T3 claude anthropic - - -";                             closed20 "model -" T3 "model is empty or '-'"
+table20 "X codex openai - - -"
+T3_TIER_X_MODEL=gpt-x closed20 "model - even with the X override" X "model is empty or '-'"
+table20 "T3 claude anthropic claude-opus-5-5 - -";               closed20 "tier not a table name" 'T3;id' "tier must be a route-table tier name"
+ok "fail closed (launch and --plan): table missing / unreadable, no row, two rows, 5 or 7 fields (any row), bad harness, '-' model, bad tier -> exit 2, one error line, driver never run, repo untouched"
+
+# FOLLOWUP-1 A: the provider must be one the harness CLI really talks to, and
+# upstream/key are set exactly when the provider is openrouter. On the tier's own row.
+G3="T3 claude anthropic claude-opus-5-5 - -"
+for row in "T3 claude openai claude-opus-5-5 - -" "T3 claude lmstudio claude-opus-5-5 - -" \
+           "T3 claude openrouter claude-opus-5-5 fireworks fleet-k" \
+           "T3 codex anthropic gpt-6-astra - -" "T3 codex lmstudio gpt-6-astra - -" \
+           "T3 codex openrouter gpt-6-astra fireworks fleet-k" \
+           "T3 pi anthropic z-ai/glm-5.3 - -" "T3 pi openai z-ai/glm-5.3 - -"; do
+    read -r _ h20 p20 _ <<<"$row"
+    table20 "$row"; closed20 "pair $h20/$p20" T3 "line 2: harness '$h20' cannot use provider '$p20'"
+done
+table20 "T1 pi openrouter z-ai/glm-5.3 - fleet-k";              closed20 "openrouter without upstream" T1 "line 2: provider openrouter needs both an upstream and a key"
+table20 "T1 pi openrouter z-ai/glm-5.3 fireworks -";            closed20 "openrouter without key" T1 "line 2: provider openrouter needs both an upstream and a key"
+table20 "T0 pi lmstudio qwen3-coder-next-mlx fireworks -";      closed20 "lmstudio with upstream" T0 "line 2: provider 'lmstudio' takes no upstream or key"
+table20 "T0 pi lmstudio qwen3-coder-next-mlx - fleet-k";        closed20 "lmstudio with key" T0 "line 2: provider 'lmstudio' takes no upstream or key"
+table20 "T3 claude anthropic claude-opus-5-5 - fleet-k";        closed20 "anthropic with key" T3 "line 2: provider 'anthropic' takes no upstream or key"
+ok "harness/provider pairs: claude only anthropic, codex only openai, pi only openrouter|lmstudio; upstream+key required for openrouter, '-' otherwise -> exit 2 naming the line, launch and --plan, driver never run"
+
+# FOLLOWUP-1 B: every row is validated before any is used — a bad row for
+# ANOTHER tier blocks the T3 launch and its --plan, naming that row's line.
+table20 "$G3" "T2 claude anthropic - - -";                     closed20 "other tier: '-' model" T3 "line 3: model is empty or '-'"
+table20 "$G3" "T2 bash anthropic claude-sonnet-5-5 - -";       closed20 "other tier: bad harness" T3 "line 3: harness 'bash' is not one of"
+table20 "$G3" "T2 claude anthropic claude-sonnet-5-5 - -" "T2 claude anthropic claude-sonnet-5-5 - -"
+                                                                 closed20 "other tier: duplicate" T3 "line 4: tier 'T2' appears twice"
+table20 "$G3" "T2 claude anthropic - - -" "T0 pi lmstudio x - -"
+                                                                 closed20 "other tier: first bad row named" T3 "line 3: model is empty"
+table20 "$G3" "T2 claude openai claude-sonnet-5-5 - -";        closed20 "other tier: bad pair" T3 "line 3: harness 'claude' cannot use provider 'openai'"
+table20 "$G3" "T1 pi openrouter z-ai/glm-5.3 - -";             closed20 "other tier: openrouter without upstream/key" T3 "line 3: provider openrouter needs both"
+table20 "$G3" "T2.x claude anthropic claude-sonnet-5-5 - -";   closed20 "other tier: bad tier name" T3 "line 3: tier name must match"
+ok "whole-table validation: a bad row for another tier ('-' model, bad harness, duplicate, bad pair, openrouter without upstream/key, bad tier name) blocks T3 launch and --plan, naming its line"
+
+# Shell metacharacters in the table are data: never executed, refused on any row.
+PWN="$WORK/pwned20"
+for f in "\$(touch\${IFS}$PWN)" "\`touch\${IFS}$PWN\`" "\$(touch$PWN)" ";touch\${IFS}$PWN"; do
+    table20 "T3 claude anthropic $f - -";  closed20 "metacharacter model on the tier's row: $f" T3 "line 2 has a field with characters outside"
+    table20 "T3 claude anthropic claude-opus-5-5 - -" "T1 pi openrouter $f fireworks fleet-k"
+    closed20 "metacharacter model on another tier's row: $f" T3 "line 3 has a field with characters outside"
+done
+[[ ! -e "$PWN" ]] || fail "20: a route-table field was EXECUTED ($PWN exists)"
+if grep -vE '^[[:space:]]*#' "$KIT_ROOT/bin/launch-worker.sh" | grep -nE '(^|[^A-Za-z_])eval[[:space:]]|(source|\.)[[:space:]]+[^ ]*rout' >&2; then
+    fail "20: launch-worker.sh evaluates or sources something (lines above)"
+fi
+ok "metacharacter fields (\$(...), backticks, ;) on the tier's row or another row -> refused; never executed; no eval/source of the table"
+
+# T0 / T1: resolvable, not launchable on any backend yet (LYS-771).
+for t in T0 T1; do
+    for b in mock rex herdr t3code cmux; do
+        lw20 "$b" "$t" "plan-$t" --plan >"$R20/plan" 2>/dev/null || fail "20: --plan $t on $b exited non-zero"
+        [[ "$(sed -n 3p "$R20/plan")" == "harness: pi" && "$(tail -1 "$R20/plan")" == "launchable: no (backend $b has no pi harness yet, LYS-771)" ]] \
+            && grep -qx "route-model: $(route_col "$SB20" "$t" 4)" "$R20/plan" && grep -qx "tier: $t -> pi/$(route_col "$SB20" "$t" 4)" "$R20/plan" \
+            || fail "20: --plan $t on $b: $(cat "$R20/plan")"
+        before="$(repo20_state; find "$FLEET_MOCK_DIR" 2>/dev/null)"
+        rm -f "$R20/argv"; rc=0
+        lw20 "$b" "$t" "r20-$t-$b" >"$R20/out" 2>"$R20/err" </dev/null || rc=$?
+        [[ $rc -eq 2 && ! -e "$R20/argv" && ! -s "$R20/out" && "$(wc -l < "$R20/err" | tr -d ' ')" == 1 ]] && grep -q 'LYS-771' "$R20/err" \
+            || fail "20: real $t launch on $b: exit $rc, driver ran: $([[ -e "$R20/argv" ]] && echo yes || echo no): $(cat "$R20/out" "$R20/err")"
+        [[ "$before" == "$(repo20_state; find "$FLEET_MOCK_DIR" 2>/dev/null)" ]] \
+            && ! git -C "$REPO20" show-ref --verify --quiet "refs/heads/agent/selftest-r20-$t-$b" || fail "20: real $t launch on $b created something"
+    done
+done
+grep -qx 'upstream: fireworks' "$R20/plan" && grep -qx 'key: fleet-openrouter-internal' "$R20/plan" || fail "20: T1 --plan lacks upstream/key: $(cat "$R20/plan")"
+ok "T0/T1: --plan resolves (route lines, upstream/key for T1) with 'launchable: no ... LYS-771', exit 0; a real launch exits 2 naming LYS-771 before any driver, nothing created"
+
+# t3.env no longer carries tier pins; nothing in the kit reads T3_TIER_* but the X override.
+if grep -n 'T3_TIER_' "$KIT_ROOT/t3/t3.env" >&2; then fail "20: t3/t3.env still has T3_TIER_* lines (above)"; fi
+if grep -rn 'T3_TIER_' "$KIT_ROOT/bin" "$KIT_ROOT/drivers" "$KIT_ROOT/t3" | grep -v '/bin/fleet-selftest.sh:' | grep -v 'T3_TIER_X_MODEL' >&2; then
+    fail "20: something still reads a T3_TIER_* pin (lines above)"
+fi
+ok "t3/t3.env has no tier pins; only the T3_TIER_X_MODEL environment override remains"
+
+echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table) verified" >&2

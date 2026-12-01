@@ -121,10 +121,15 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   a repo-specific copy at `.claude/settings.json` in each repo
 - `t3/` — T3 Code control-plane machinery (Phase 0 of
   `patches/t3-control-plane-migration.md`): `t3.env` (pinned t3 version,
-  tier → provider/model pins — the single source of truth for pins per
-  §7.4), `ws-client.mjs` (direct WS client speaking the T3 orchestration V2
+  port, state dir, token lookup — tier pins moved to `routing/routes.tsv`),
+  `ws-client.mjs` (direct WS client speaking the T3 orchestration V2
   contract, verified against t3@0.1.8; the dispatch transport),
   `clients.map` (client → repo_root, mirrors orchestrator/AGENTS.md)
+- `routing/` — `routes.tsv`, the route table (LYS-769): one row per tier
+  naming harness (agent CLI), provider (who receives the task data), model,
+  and where they apply the OpenRouter upstream and keychain item name. The
+  single source of truth for tier pins; data that `bin/launch-worker.sh`
+  parses, never sources
 - `computers.md` — the fleet's hosts (role, Tailscale, SSH, specs, T3
   server and version, default backend, tools), the T3 pin and its bump
   cadence
@@ -185,8 +190,8 @@ program_status`; a server older than its CLI is one `note:` line).
 
 1. Run the T3 Code desktop app (it hosts the server on port 3773) with
    the `claudeAgent` and `codex` provider instances enabled and
-   authenticated. Pair the mobile app via T3 Connect. The instance IDs and
-   model slugs pinned in `t3/t3.env` must match what the server reports.
+   authenticated. Pair the mobile app via T3 Connect. The model slugs pinned
+   in `routing/routes.tsv` must match what the server reports.
 
 2. Mint and store the orchestrator's bearer token:
 
