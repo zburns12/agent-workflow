@@ -13,6 +13,10 @@
 #             for provider openrouter, `-` for every other provider
 #   key       a macOS keychain item NAME holding the provider key (never a key
 #             value): required for provider openrouter, `-` for every other provider
+# T1C is T1 on the OpenRouter key whose guardrail enforces zero data retention
+# (fleet-openrouter-confidential, LYS-770): same model and upstream, eligible
+# for client-confidential data where T1's internal key is not
+# (routing/providers.tsv). A key needs its own tier name: one row per tier.
 # Every row is checked before any is used: one invalid row blocks every launch.
 # T3_TIER_X_MODEL in the environment still overrides the X model (launcher
 # output marks it). Model slugs for claude/codex must match what the backend
@@ -23,4 +27,5 @@ T3      claude   anthropic   claude-opus-5-5       -          -
 T2      claude   anthropic   claude-sonnet-5-5     -          -
 X       codex    openai      gpt-6-astra           -          -
 T1      pi       openrouter  z-ai/glm-5.3          fireworks  fleet-openrouter-internal
+T1C     pi       openrouter  z-ai/glm-5.3          fireworks  fleet-openrouter-confidential
 T0      pi       lmstudio    qwen3-coder-next-mlx  -          -

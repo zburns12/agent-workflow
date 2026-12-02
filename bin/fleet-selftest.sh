@@ -75,6 +75,10 @@ unset REX_SESSION REX_BLOCK REX_SERVER REX_CLIENT REX_BIN_DIR FLEET_REX_SERVER F
 export FLEET_REX_BIN="$WORK/no-rex-here/rex" FLEET_REX_APP_BIN="$WORK/no-rex-here/rex-app"
 # Launch records (drivers/rex.sh) never go to ~/.local/state/fleet-rex from a test.
 export FLEET_REX_STATE_DIR="$WORK/rex-state"
+# Data-class decisions (LYS-770) never go to ~/.local/state/fleet-routing from
+# a test. Sections before 21 assert exact stderr, so the provider-row age
+# warning is off for them; section 21 sets its own limit.
+export FLEET_ROUTING_LOG="$WORK/routing-log/decisions.log" FLEET_POLICY_MAX_AGE_DAYS=999999
 # isolate_git — clear every repository-selection variable git honours, so
 # `git -C <dir>` really means <dir>. Inherited GIT_DIR / GIT_WORK_TREE (a git
 # hook, `git rebase --exec`, a user shell) would otherwise point init / add /
@@ -94,6 +98,14 @@ export FLEET_MOCK_DIR="$WORK/mock-state"
 # sourced. route_col KIT TIER N prints field N of KIT's row for TIER;
 # route_agent KIT TIER the driver --agent its harness maps to.
 route_col() { awk -v t="$2" -v n="$3" '$1 !~ /^#/ && $1 == t { print $n; exit }' "$1/routing/routes.tsv"; }
+# policy_kit KIT — the data-class policy (LYS-770) in a sandbox kit: the
+# policy script, both tables, and a class for the test client `selftest`.
+policy_kit() {
+    mkdir -p "$1/bin" "$1/routing"
+    cp "$KIT_ROOT/bin/fleet-policy.sh" "$1/bin/"
+    cp "$KIT_ROOT/routing/classes.tsv" "$KIT_ROOT/routing/providers.tsv" "$1/routing/"
+    printf 'selftest internal\n' >> "$1/routing/classes.tsv"
+}
 route_agent() {
     case "$(route_col "$1" "$2" 2)" in
         claude) echo claudeAgent ;;
@@ -118,6 +130,7 @@ echo "== 2. sandbox kit with tripwire drivers" >&2
 SB="$WORK/kit"
 mkdir -p "$SB/bin" "$SB/drivers" "$SB/t3" "$SB/routing"
 cp "$KIT_ROOT/routing/routes.tsv" "$SB/routing/"
+policy_kit "$SB"
 cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$SB/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/mock.sh" "$SB/drivers/"
 cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB/t3/"
@@ -678,6 +691,7 @@ echo "== 10. drivers/t3code.sh against a stub ws-client (sandbox, no socket)" >&
 SB3="$WORK/kit-t3stub"
 mkdir -p "$SB3/bin" "$SB3/drivers" "$SB3/t3" "$SB3/routing"
 cp "$KIT_ROOT/routing/routes.tsv" "$SB3/routing/"
+policy_kit "$SB3"
 cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$SB3/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/t3code.sh" "$SB3/drivers/"
 cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB3/t3/"
@@ -1013,6 +1027,7 @@ echo "== 13. drivers/herdr.sh against a fake herdr (sandbox, temp HOME, no real 
 SB5="$WORK/kit-herdrstub"
 mkdir -p "$SB5/bin" "$SB5/drivers" "$SB5/t3" "$SB5/routing"
 cp "$KIT_ROOT/routing/routes.tsv" "$SB5/routing/"
+policy_kit "$SB5"
 cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$KIT_ROOT/bin/dispatch.sh" "$SB5/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/herdr.sh" "$KIT_ROOT/drivers/herdr.env" "$SB5/drivers/"
 cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB5/t3/"
@@ -1832,6 +1847,7 @@ echo "== 17. drivers/rex.sh against a fake rex (sandbox, temp HOME, no real Rex)
 SB8="$WORK/kit-rexstub"
 mkdir -p "$SB8/bin" "$SB8/drivers" "$SB8/t3" "$SB8/routing"
 cp "$KIT_ROOT/routing/routes.tsv" "$SB8/routing/"
+policy_kit "$SB8"
 cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$KIT_ROOT/bin/dispatch.sh" "$SB8/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/rex.sh" "$KIT_ROOT/drivers/rex.env" \
    "$KIT_ROOT/drivers/rex-status.sh" "$KIT_ROOT/drivers/rex-claude-settings.json" "$SB8/drivers/"
@@ -2949,6 +2965,7 @@ cp "$KIT_ROOT/drivers/_contract.sh" "$SB20/drivers/"
 cp "$KIT_ROOT/drivers/mock.sh" "$SB20/drivers/mock-real.sh"
 cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB20/t3/"
 cp "$KIT_ROOT/routing/routes.tsv" "$SB20/routing/"
+policy_kit "$SB20"
 cp "$SB20/routing/routes.tsv" "$R20/routes.orig"
 for b in t3code cmux herdr rex mock; do
     if [[ "$b" == mock ]]; then
@@ -2991,18 +3008,20 @@ for t in T2 T3 X; do
         lw20 "$b" "$t" "$slug" >"$R20/out" 2>"$R20/err" </dev/null || fail "20: $t on $b exited non-zero: $(cat "$R20/err")"
         want_argv20 "$t" "$slug" "$a20" "$m20" > "$R20/want"
         cmp -s "$R20/want" "$R20/argv" || fail "20: $t on $b spawn argv differs from f29ffdb:"$'\n'"$(diff "$R20/want" "$R20/argv" 2>&1)"
-        # Launch output: control-plane, backend, then the route lines, then the driver's.
+        # Launch output: control-plane, backend, then the route lines, then the
+        # data-class decision (LYS-770, section 21), then the driver's.
         cp20="$b"; [[ "$b" == t3code ]] && cp20=t3
         [[ "$(sed -n 1,2p "$R20/out")" == "control-plane: $cp20 (explicit FLEET_BACKEND)"$'\n'"backend: $b" ]] \
             && [[ "$(sed -n 3,5p "$R20/out")" == "harness: $(route_col "$SB20" "$t" 2)"$'\n'"provider: $(route_col "$SB20" "$t" 3)"$'\n'"route-model: $m20" ]] \
-            && sed -n 6p "$R20/out" | grep -q '^handle: ' || fail "20: $t on $b launch output order: $(cat "$R20/out")"
+            && sed -n 6,7p "$R20/out" | grep -c '^data-class: \|^eligibility: allowed$' | grep -qx 2 \
+            && sed -n 8p "$R20/out" | grep -q '^handle: ' || fail "20: $t on $b launch output order: $(cat "$R20/out")"
     done
     # --plan: every pre-existing line, unchanged and in order, plus the route lines after backend:.
     lw20 mock "$t" "plan-$t" --plan >"$R20/plan" 2>/dev/null || fail "20: --plan $t exited non-zero"
     printf '%s\n' "control-plane: mock (explicit FLEET_BACKEND)" "backend: mock" "repo: $REPO20" \
         "tier: $t -> $a20/$m20" "branch: agent/selftest-plan-$t" "spec: $SPEC" > "$R20/plan.want"
-    grep -vE '^(harness|provider|route-model|upstream|key): ' "$R20/plan" | cmp -s "$R20/plan.want" - \
-        || fail "20: --plan $t pre-existing lines changed:"$'\n'"$(grep -vE '^(harness|provider|route-model|upstream|key): ' "$R20/plan" | diff "$R20/plan.want" - 2>&1)"
+    grep -vE '^(harness|provider|route-model|upstream|key|data-class|eligibility): ' "$R20/plan" | cmp -s "$R20/plan.want" - \
+        || fail "20: --plan $t pre-existing lines changed:"$'\n'"$(grep -vE '^(harness|provider|route-model|upstream|key|data-class|eligibility): ' "$R20/plan" | diff "$R20/plan.want" - 2>&1)"
     [[ "$(sed -n 3,5p "$R20/plan")" == "harness: $(route_col "$SB20" "$t" 2)"$'\n'"provider: $(route_col "$SB20" "$t" 3)"$'\n'"route-model: $m20" ]] \
         && ! grep -q '^launchable:\|^upstream:\|^key:' "$R20/plan" || fail "20: --plan $t route lines: $(cat "$R20/plan")"
 done
@@ -3132,6 +3151,448 @@ if grep -rn 'T3_TIER_' "$KIT_ROOT/bin" "$KIT_ROOT/drivers" "$KIT_ROOT/t3" | grep
 fi
 ok "t3/t3.env has no tier pins; only the T3_TIER_X_MODEL environment override remains"
 
+echo "== 21. data classes and the eligibility gate (LYS-770: policy tables, launcher gate, decision log, codex-audit.sh, never executed)" >&2
+# Sandbox kit with the REAL policy tables (no `selftest` row: the clients here
+# are fleet, betterblend and unknown ones) and a recorder mock driver: it
+# writes its argv and the five driver-contract variables (S2), then hands on
+# to the real mock driver, so an allowed launch cuts a real worktree in
+# $REPO21 and a refused one must leave it untouched. Every decision log is
+# under $WORK; codex is a fake on PATH under `env -i` with a temp HOME.
+SB21="$WORK/kit21" R21="$WORK/rec21" REPO21="$WORK/repo21" PWN21="$WORK/pwned21"
+mkdir -p "$SB21/bin" "$SB21/drivers" "$SB21/t3" "$SB21/routing" "$R21/orig"
+cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-policy.sh" "$KIT_ROOT/bin/codex-audit.sh" "$SB21/bin/"
+cp "$KIT_ROOT/drivers/_contract.sh" "$SB21/drivers/"
+cp "$KIT_ROOT/drivers/mock.sh" "$SB21/drivers/mock-real.sh"
+cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB21/t3/"
+cp "$KIT_ROOT/routing/routes.tsv" "$KIT_ROOT/routing/classes.tsv" "$KIT_ROOT/routing/providers.tsv" "$SB21/routing/"
+cp "$SB21"/routing/*.tsv "$R21/orig/"
+printf '{}\n' > "$SB21/codex-audit.schema.json"   # codex is a fake here: only the file's presence is checked
+cat > "$SB21/drivers/mock.sh" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$@" > "$R21/argv"
+for v in FLEET_ROUTE_HARNESS FLEET_ROUTE_PROVIDER FLEET_ROUTE_UPSTREAM FLEET_ROUTE_KEY FLEET_DATA_CLASS; do
+    printf '%s=%s\n' "\$v" "\${!v-UNSET}"
+done > "$R21/env"
+exec "\$(dirname "\$0")/mock-real.sh" "\$@"
+EOF
+chmod +x "$SB21"/bin/*.sh "$SB21"/drivers/*.sh
+make_scratch_repo "$REPO21"
+L21="$SB21/bin/launch-worker.sh" P21="$SB21/bin/fleet-policy.sh"
+LOG21="$WORK/log21/decisions.log" NOLOG21="$WORK/log21-plan/decisions.log"
+N21=0
+# spec21 NAME [HEADER-LINE...] — a spec whose header holds the given lines; the
+# body repeats a Data class line after `## Task`, which must be ignored.
+spec21() {
+    local f="$R21/spec-$1.md"; shift
+    printf '%s\n' "# Spec: selftest 21" "- Repo: scratch" "$@" "" "## Task" "- Data class: restricted" "SPEC-MARKER-21" > "$f"
+    echo "$f"
+}
+S21_NONE="$(spec21 none)"
+S21_R="$(spec21 r "- Data class: restricted")"
+S21_CC="$(spec21 cc "- Data class: client-confidential")"
+S21_I="$(spec21 i "- Data class: internal")"
+S21_X="$(spec21 x "- Data class: top-secret")"
+S21_TWO="$(spec21 two "- Data class: internal" "- Data class: internal")"
+S21_BOLD="$(spec21 bold "- **Data class:** restricted")"
+S21_LC="$(spec21 lc "- data class: restricted")"
+S21_PWN="$(spec21 pwn "- Data class: \$(touch $PWN21)")"
+# lw21 LOG CLIENT TIER SLUG SPEC [args] — the kit21 launcher on the mock backend.
+lw21() { local log="$1" c="$2" t="$3" s="$4" f="$5"; shift 5; env FLEET_BACKEND=mock FLEET_ROUTING_LOG="$log" "$L21" --client "$c" --task-slug "$s" --tier "$t" --spec "$f" --repo "$REPO21" "$@"; }
+state21() { git -C "$REPO21" for-each-ref --format='%(refname)'; git -C "$REPO21" worktree list --porcelain; find "$FLEET_MOCK_DIR" 2>/dev/null || true; }
+lines21() { if [[ -f "$LOG21" ]]; then wc -l < "$LOG21" | tr -d ' '; else echo 0; fi; }
+# field21 N [LINE-FROM-END] — field N of the log's last (or N-th from last) line.
+field21() { tail -n "${2:-1}" "$LOG21" | head -1 | awk -F'\t' -v n="$1" '{ print $n }'; }
+# rec21 [LINE-FROM-END] — fields 2..14 of a log line joined by `|`, after checking it has 14 and a UTC time.
+rec21() {
+    local l; l="$(tail -n "${1:-1}" "$LOG21" | head -1)"
+    [[ "$(awk -F'\t' '{ print NF }' <<<"$l")" == 14 ]] || { echo "NOT-14-FIELDS: $l"; return 0; }
+    [[ "$(cut -f1 <<<"$l")" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || { echo "BAD-TIME: $l"; return 0; }
+    cut -f2-14 <<<"$l" | tr '\t' '|'
+}
+restore21() { rm -f "$SB21"/routing/*.tsv; cp "$R21"/orig/*.tsv "$SB21/routing/"; }
+pi_launchable21() { ( source "$SB21/drivers/_contract.sh"; fleet_backend_harnesses mock ) | grep -qw pi; }
+
+# a. allowed real launches: argv byte-identical to the pins, S2 in the driver's
+# environment, decision lines after the route lines, a decision and a launched record.
+pin21() {   # literal on purpose, as in section 20: AGENT MODEL HARNESS PROVIDER
+    case "$1" in
+        T2) echo "claudeAgent claude-sonnet-5-5 claude anthropic" ;;
+        T3) echo "claudeAgent claude-opus-5-5 claude anthropic" ;;
+        X)  echo "codex gpt-6-astra codex openai" ;;
+    esac
+}
+allow21() {   # allow21 CLIENT TIER SPEC CLASS SOURCE
+    local c="$1" t="$2" f="$3" class="$4" src="$5" slug n0 a m h p rc wt
+    N21=$((N21 + 1)); slug="a21-$N21"
+    read -r a m h p <<<"$(pin21 "$t")"
+    n0="$(lines21)"; rm -f "$R21/argv" "$R21/env"
+    rc=0; lw21 "$LOG21" "$c" "$t" "$slug" "$f" >"$R21/out" 2>"$R21/err" </dev/null || rc=$?
+    [[ $rc -eq 0 ]] || fail "21: allowed $c on $t ($class) exited $rc: $(cat "$R21/out" "$R21/err")"
+    printf '%s\n' spawn --repo "$REPO21" --branch "agent/$c-$slug" --base "" --agent "$a" --model "$m" --spec "$f" \
+        --client "$c" --slug "$slug" --tier "$t" > "$R21/want"
+    cmp -s "$R21/want" "$R21/argv" || fail "21: $c on $t: spawn argv changed:"$'\n'"$(diff "$R21/want" "$R21/argv" 2>&1)"
+    printf '%s\n' "FLEET_ROUTE_HARNESS=$h" "FLEET_ROUTE_PROVIDER=$p" "FLEET_ROUTE_UPSTREAM=-" "FLEET_ROUTE_KEY=-" "FLEET_DATA_CLASS=$class" \
+        | cmp -s - "$R21/env" || fail "21: $c on $t: driver environment (S2): $(cat "$R21/env")"
+    [[ "$(sed -n 1,7p "$R21/out")" == "control-plane: mock (explicit FLEET_BACKEND)"$'\n'"backend: mock"$'\n'"harness: $h"$'\n'"provider: $p"$'\n'"route-model: $m"$'\n'"data-class: $class ($src)"$'\n'"eligibility: allowed" ]] \
+        && sed -n 8p "$R21/out" | grep -q '^handle: mock:' || fail "21: $c on $t launch output: $(cat "$R21/out")"
+    ! grep -q 'DENIED\|warning' "$R21/err" || fail "21: $c on $t: unexpected stderr: $(cat "$R21/err")"
+    wt="$(sed -n 's/^worktree: //p' "$R21/out" | head -1)"
+    [[ -n "$wt" && -d "$wt" && "$(lines21)" -eq $((n0 + 2)) ]] || fail "21: $c on $t: want a worktree and 2 new log lines, got $(lines21) - $n0"
+    [[ "$(rec21 2)" == "decision|$c|$slug|$class|$src|$t|$h|$p|-|$m|allowed|-|-" ]] || fail "21: decision record: $(rec21 2)"
+    [[ "$(rec21 1)" == "launched|$c|$slug|$class|$src|$t|$h|$p|-|$m|allowed|-|$wt" ]] || fail "21: launched record: $(rec21 1)"
+    WT21="$wt"
+}
+allow21 fleet T2 "$S21_NONE" internal "client floor"
+WT21_FLEET="$WT21"
+allow21 betterblend T2 "$S21_NONE" client-confidential "client floor"
+allow21 fleet T2 "$S21_CC" client-confidential "spec header"
+allow21 fleet X "$S21_I" internal "spec header"
+allow21 betterblend T3 "$S21_CC" client-confidential "spec header"
+[[ "$(stat -f %Lp "$WORK/log21" 2>/dev/null || stat -c %a "$WORK/log21")" == 700 && "$(stat -f %Lp "$LOG21" 2>/dev/null || stat -c %a "$LOG21")" == 600 ]] \
+    || fail "21: log directory / file modes are not 700 / 600"
+grep -q 'SPEC-MARKER-21\|Spec: selftest' "$LOG21" && fail "21: spec text reached the decision log"
+ok "allowed: fleet T2 (client floor), betterblend T2, header raise to client-confidential, X, betterblend T3 -> exit 0, argv byte-identical to the pins, driver sees the five S2 variables, data-class/eligibility after the route lines; one decision + one launched record each (14 fields, worktree on launched), log 700/600, no spec text"
+
+# b. --plan: exact output for an allowed T2; T1 / T1C / T0 resolve with the
+# decision; nothing is written and the log directory is never created.
+lw21 "$NOLOG21" fleet T2 p21 "$S21_NONE" --plan >"$R21/plan" 2>"$R21/err" || fail "21: --plan fleet T2 exited non-zero"
+printf '%s\n' "control-plane: mock (explicit FLEET_BACKEND)" "backend: mock" "harness: claude" "provider: anthropic" "route-model: claude-sonnet-5-5" \
+    "data-class: internal (client floor)" "eligibility: allowed" "repo: $REPO21" "tier: T2 -> claudeAgent/claude-sonnet-5-5" \
+    "branch: agent/fleet-p21" "spec: $S21_NONE" | cmp -s - "$R21/plan" || fail "21: --plan fleet T2 output: $(cat "$R21/plan")"
+launchable21=""; pi_launchable21 || launchable21="launchable: no (backend mock has no pi harness yet, LYS-771)"
+plan21() {   # plan21 CLIENT TIER SPEC UPSTREAM KEY MODEL DATA-CLASS-LINE
+    lw21 "$NOLOG21" "$1" "$2" p21 "$3" --plan >"$R21/plan" 2>"$R21/err" || fail "21: --plan $1 $2 exited non-zero: $(cat "$R21/err")"
+    { printf '%s\n' "control-plane: mock (explicit FLEET_BACKEND)" "backend: mock" "harness: pi" "provider: $( [[ "$2" == T0 ]] && echo lmstudio || echo openrouter)" "route-model: $6"
+      [[ "$4" == - ]] || printf '%s\n' "upstream: $4" "key: $5"
+      printf '%s\n' "$7" "eligibility: allowed" "repo: $REPO21" "tier: $2 -> pi/$6" "branch: agent/$1-p21" "spec: $3"
+      [[ -z "$launchable21" ]] || echo "$launchable21"; } | cmp -s - "$R21/plan" || fail "21: --plan $1 $2: $(cat "$R21/plan")"
+}
+plan21 fleet T1 "$S21_NONE" fireworks fleet-openrouter-internal z-ai/glm-5.3 "data-class: internal (client floor)"
+plan21 betterblend T1C "$S21_NONE" fireworks fleet-openrouter-confidential z-ai/glm-5.3 "data-class: client-confidential (client floor)"
+plan21 fleet T0 "$S21_R" - - qwen3-coder-next-mlx "data-class: restricted (spec header)"
+plan21 betterblend T0 "$S21_R" - - qwen3-coder-next-mlx "data-class: restricted (spec header)"
+[[ ! -e "$WORK/log21-plan" ]] || fail "21: --plan created the decision log directory"
+ok "--plan: allowed T2 output exact (decision lines right after the route lines, every old line in order); fleet T1 and betterblend T1C allowed, a restricted spec on T0 allowed by policy, each with 'launchable: no' while pi is not launchable; nothing written, no log directory"
+
+# c. denials: --plan prints the DENIED decision and exits 0; a real launch
+# exits 5 with one DENIED: line, the driver never runs, nothing is created,
+# and exactly one `decision ... denied` record is written.
+deny21() {   # deny21 CLIENT TIER SPEC REASON
+    local c="$1" t="$2" f="$3" why="$4" p rc before n0 slug
+    p="$(route_col "$SB21" "$t" 3)"
+    rc=0; lw21 "$NOLOG21" "$c" "$t" d21-plan "$f" --plan >"$R21/plan" 2>"$R21/err" </dev/null || rc=$?
+    [[ $rc -eq 0 ]] && grep -qxF "eligibility: DENIED ($why)" "$R21/plan" \
+        && [[ "$(grep -B1 '^eligibility:' "$R21/plan" | head -1)" == "data-class: "* ]] \
+        && [[ "$(grep -B2 '^eligibility:' "$R21/plan" | head -1)" =~ ^(route-model|upstream|key):\  ]] \
+        || fail "21: denied --plan $c $t: exit $rc, want 0 and 'eligibility: DENIED ($why)' after data-class and the route lines: $(cat "$R21/plan" "$R21/err")"
+    [[ ! -e "$WORK/log21-plan" ]] || fail "21: denied --plan created the decision log directory"
+    N21=$((N21 + 1)); slug="d21-$N21"
+    before="$(state21)"; n0="$(lines21)"; rm -f "$R21/argv"
+    rc=0; lw21 "$LOG21" "$c" "$t" "$slug" "$f" >"$R21/out" 2>"$R21/err" </dev/null || rc=$?
+    [[ $rc -eq 5 && ! -e "$R21/argv" ]] || fail "21: denied $c on $t: exit $rc (want 5), driver ran: $([[ -e "$R21/argv" ]] && echo yes || echo no): $(cat "$R21/err")"
+    [[ "$(wc -l < "$R21/err" | tr -d ' ')" == 1 ]] && grep -q "^DENIED: client .*, class .*, tier $t, provider $p (key " "$R21/err" && grep -qF -- "$why" "$R21/err" \
+        || fail "21: denied $c on $t: want one stderr DENIED: line naming client, class, tier, provider and '$why': $(cat "$R21/err")"
+    grep -qxF "eligibility: DENIED ($why)" "$R21/out" || fail "21: denied $c on $t stdout: $(cat "$R21/out")"
+    [[ "$before" == "$(state21)" ]] || fail "21: denied $c on $t created a branch, worktree or mock state"
+    [[ "$(lines21)" -eq $((n0 + 1)) && "$(field21 2)" == decision && "$(field21 12)" == denied && "$(field21 13)" == "$why" && "$(field21 14)" == - ]] \
+        || fail "21: denied $c on $t: want one 'decision ... denied' record: $(tail -1 "$LOG21")"
+}
+deny21 betterblend T1 "$S21_NONE" "class client-confidential is higher than the max class internal of provider openrouter key fleet-openrouter-internal"
+deny21 fleet T2 "$S21_R" "class restricted is higher than the max class client-confidential of provider anthropic key -"
+deny21 betterblend X "$S21_R" "class restricted is higher than the max class client-confidential of provider openai key -"
+deny21 fleet T1 "$S21_CC" "class client-confidential is higher than the max class internal of provider openrouter key fleet-openrouter-internal"
+deny21 nobody T2 "$S21_NONE" "client 'nobody' has no row in routing/classes.tsv"
+deny21 selftest T2 "$S21_NONE" "client 'selftest' has no row in routing/classes.tsv"
+deny21 fleet T2 "$S21_X" "the spec header names an unknown data class"
+deny21 betterblend T2 "$S21_I" "the spec header names class internal, lower than client 'betterblend' floor client-confidential"
+deny21 betterblend T1 "$S21_I" "the spec header names class internal, lower than client 'betterblend' floor client-confidential"
+deny21 fleet T2 "$S21_TWO" "the spec header has 2 'Data class:' lines (at most one)"
+deny21 fleet T2 "$S21_BOLD" "class restricted is higher than the max class client-confidential of provider anthropic key -"
+deny21 fleet T2 "$S21_LC" "class restricted is higher than the max class client-confidential of provider anthropic key -"
+deny21 fleet T2 "$S21_PWN" "the spec header names an unknown data class"
+# FOLLOWUP-1 A: the header scan is locale-independent and a near-miss fails closed.
+S21_NBSP="$(spec21 nbsp "$(printf -- '- Data\302\240class: restricted')")"
+S21_A0="$(spec21 a0 "$(printf -- '- Data\240class: restricted')")"
+S21_CLF="$(spec21 clf "- Data-classification: restricted")"
+S21_NOCOLON="$(spec21 nocolon "- Data class restricted")"
+for loc21 in C en_US.UTF-8; do
+    LC_ALL="$loc21" deny21 fleet T2 "$S21_NBSP" "the spec header names an unknown data class"
+    LC_ALL="$loc21" deny21 fleet T2 "$S21_A0" "the spec header names an unknown data class"
+    LC_ALL="$loc21" deny21 fleet T2 "$S21_CLF" "the spec header names an unknown data class"
+    LC_ALL="$loc21" deny21 fleet T2 "$S21_NOCOLON" "the spec header names an unknown data class"
+    LC_ALL="$loc21" allow21 fleet T2 "$S21_CC" client-confidential "spec header"
+done
+# FOLLOWUP-2: a data…class later in a line (title, Linear URL, branch and
+# worktree carrying the slug, shaped like LYS-770's own spec) is not a class line.
+slug21_header() {
+    printf '%s\n' "# Spec: fleet / data-class-gate" "" \
+        "- Linear issue: LYS-770 — https://linear.app/lysten/issue/LYS-770/phase-b2-data-classes-and-the-eligibility-gate-at-dispatch (parent LYS-752, Phase B)" \
+        "- Repo: /Users/example/code/agent-workflow · module: repo root · tier: internal tooling" "$@" \
+        "- Routing: clarity=high blast=high failure-cost=high → T3 (Opus) + Codex audit at verify" \
+        "- Branch: agent/fleet-data-class-gate (base: origin/main @ c060294)" \
+        "- Worktree root: /Users/example/code/.worktrees/fleet/data-class-gate" "" "## Task" "- Data class: restricted"
+}
+S21_SLUGC="$R21/spec-slugc.md" S21_SLUGN="$R21/spec-slugn.md"
+slug21_header "- Data class: internal" > "$S21_SLUGC"
+slug21_header > "$S21_SLUGN"
+allow21 fleet T2 "$S21_SLUGC" internal "spec header"
+allow21 fleet T2 "$S21_SLUGN" internal "client floor"
+grep -v '^openai ' "$R21/orig/providers.tsv" > "$SB21/routing/providers.tsv"
+deny21 fleet X "$S21_NONE" "no row for provider openai key - in routing/providers.tsv"
+restore21
+[[ ! -e "$PWN21" ]] || fail "21: a spec header value was EXECUTED"
+ok "slug-bearing header lines (title, Linear URL, branch, worktree with data-class in them) are not class lines: with one valid Data class line -> internal (spec header), without -> internal (client floor), both allowed on T2"
+ok "header scan under LC_ALL=C and en_US.UTF-8: a non-breaking space or a lone non-ASCII byte between Data and class, Data-classification, and a line with no colon -> a class line with an unknown class, denied on T2; the normal header line still allowed in both locales"
+ok "denied: betterblend T1 (internal key), restricted spec on T2 / X, raised class on T1, client with no row (incl. selftest), unknown class, class below the floor (T2, T1), two Data class lines, decorated/lower-case header lines, no provider row -> --plan exit 0 with the DENIED line; real launch exit 5, one DENIED: line, driver never run, nothing created, one denied record"
+
+# d. a tab or newline in a value cannot split a log line or a stdout line.
+n0="$(lines21)"; rm -f "$R21/argv"
+rc=0; lw21 "$LOG21" "$(printf 'flee\tt\nx')" T2 "$(printf 'sl\tug\nz')" "$S21_NONE" >"$R21/out" 2>"$R21/err" </dev/null || rc=$?
+[[ $rc -eq 5 && ! -e "$R21/argv" && "$(lines21)" -eq $((n0 + 1)) && "$(rec21)" == "decision|flee?t?x|sl?ug?z|-|unresolved|T2|claude|anthropic|-|claude-sonnet-5-5|denied|client 'flee?t?x' has no row in routing/classes.tsv|-" ]] \
+    || fail "21: tab/newline in client/slug: exit $rc, record: $(tail -2 "$LOG21")"
+grep -qxF "eligibility: DENIED (client 'flee?t?x' has no row in routing/classes.tsv)" "$R21/out" && [[ "$(wc -l < "$R21/err" | tr -d ' ')" == 1 ]] \
+    || fail "21: tab/newline reached stdout/stderr unsanitised: $(cat "$R21/out" "$R21/err")"
+awk -F'\t' 'NF != 14 { bad = 1 } END { exit bad }' "$LOG21" || fail "21: a decision log line does not have 14 fields"
+ok "a tab or newline in client / slug -> replaced by '?' in the record, the DENIED: and eligibility lines; every log line keeps 14 fields"
+
+# e. the log: unwritable -> refused before the driver (exit 2), nothing created.
+logfail21() {   # logfail21 NAME LOG-PATH
+    local before rc; before="$(state21)"; rm -f "$R21/argv"
+    rc=0; lw21 "$2" fleet T2 lf21 "$S21_NONE" >"$R21/out" 2>"$R21/err" </dev/null || rc=$?
+    [[ $rc -eq 2 && ! -e "$R21/argv" && "$before" == "$(state21)" ]] && grep -q 'not recorded' "$R21/err" \
+        || fail "21: unwritable log ($1): exit $rc (want 2), driver ran: $([[ -e "$R21/argv" ]] && echo yes || echo no): $(cat "$R21/err")"
+}
+printf 'x\n' > "$WORK/log21-file"
+logfail21 "parent is a file" "$WORK/log21-file/decisions.log"
+mkdir -p "$WORK/log21-dir/decisions.log"
+logfail21 "log path is a directory" "$WORK/log21-dir/decisions.log"
+mkdir -p "$WORK/log21-ro"; chmod 500 "$WORK/log21-ro"
+if ! ( : >> "$WORK/log21-ro/probe" ) 2>/dev/null; then logfail21 "read-only directory" "$WORK/log21-ro/decisions.log"; fi
+chmod 700 "$WORK/log21-ro"
+ln -s "$WORK/log21-symlink-target" "$WORK/log21-link.log"
+logfail21 "log path is a symlink" "$WORK/log21-link.log"
+[[ ! -e "$WORK/log21-symlink-target" ]] || fail "21: the decision log followed a symlink"
+ok "decision log unwritable (parent is a file, path is a directory or symlink, read-only directory) -> exit 2 before the driver, nothing created"
+
+# f. policy tables fail closed: every error exits 2 in --plan and in a real
+# launch, one error line, no stdout, driver never run, nothing logged.
+closed21() {   # closed21 NAME WANT [ENV=VAL...]
+    local name="$1" want="$2" before n0 rc mode; shift 2
+    before="$(state21)"; n0="$(lines21)"
+    for mode in plan launch; do
+        rm -f "$R21/argv"; rc=0
+        if [[ "$mode" == plan ]]; then env "$@" FLEET_BACKEND=mock FLEET_ROUTING_LOG="$NOLOG21" "$L21" --client fleet --task-slug c21 --tier T2 --spec "$S21_NONE" --repo "$REPO21" --plan >"$R21/out" 2>"$R21/err" </dev/null || rc=$?
+        else env "$@" FLEET_BACKEND=mock FLEET_ROUTING_LOG="$LOG21" "$L21" --client fleet --task-slug c21 --tier T2 --spec "$S21_NONE" --repo "$REPO21" >"$R21/out" 2>"$R21/err" </dev/null || rc=$?; fi
+        [[ $rc -eq 2 && ! -e "$R21/argv" && ! -s "$R21/out" && "$(wc -l < "$R21/err" | tr -d ' ')" == 1 ]] && grep -q '^error: data-class policy' "$R21/err" && grep -qF -- "$want" "$R21/err" \
+            || fail "21 closed '$name' ($mode): exit $rc (want 2), want one error line with '$want': $(cat "$R21/out" "$R21/err")"
+    done
+    [[ "$before" == "$(state21)" && "$(lines21)" == "$n0" && ! -e "$WORK/log21-plan" ]] || fail "21 closed '$name': something was created or logged"
+    restore21
+}
+ctab21() { printf '%s\n' "# selftest classes" "$@" > "$SB21/routing/classes.tsv"; }
+ptab21() { printf '%s\n' "# selftest providers" "$@" > "$SB21/routing/providers.tsv"; }
+GOODP21="anthropic - client-confidential team - 2026-12-01"
+rm "$SB21/routing/classes.tsv";                       closed21 "classes.tsv missing" "routing/classes.tsv is missing or unreadable"
+rm "$SB21/routing/providers.tsv";                     closed21 "providers.tsv missing" "routing/providers.tsv is missing or unreadable"
+chmod 000 "$SB21/routing/providers.tsv"
+if [[ ! -r "$SB21/routing/providers.tsv" ]]; then closed21 "providers.tsv unreadable" "is missing or unreadable"; else chmod 644 "$SB21/routing/providers.tsv"; restore21; fi
+ctab21;                                               closed21 "classes.tsv empty" "routing/classes.tsv has no rows"
+ctab21 "fleet internal extra";                        closed21 "classes: three fields" "routing/classes.tsv line 2 has 3 fields, not exactly 2"
+ctab21 "fleet secret";                                closed21 "classes: unknown class" "class 'secret' is not one of"
+ctab21 "fleet internal" "fleet restricted";           closed21 "classes: client twice" "line 3: client 'fleet' appears twice"
+ctab21 "fleet internal" "abs";                        closed21 "classes: short row for another client" "line 3 has 1 fields"
+ptab21 "anthropic - client-confidential team -";      closed21 "providers: five fields" "routing/providers.tsv line 2 has 5 fields, not exactly 6"
+ptab21 "azure - client-confidential - - 2026-12-01";  closed21 "providers: unknown provider" "provider 'azure' is not one of"
+ptab21 "anthropic k client-confidential - - 2026-12-01"; closed21 "providers: anthropic with a key" "provider 'anthropic' takes no key"
+ptab21 "$GOODP21" "openrouter - internal - - 2026-12-01"; closed21 "providers: openrouter without a key" "line 3: provider openrouter needs a key name"
+ptab21 "anthropic - top - - 2026-12-01";              closed21 "providers: unknown max-class" "max-class 'top' is not one of"
+ptab21 "anthropic - internal - - 2026-02-30";         closed21 "providers: impossible date" "checked '2026-02-30' is not a date"
+ptab21 "anthropic - internal - - 26-12-01";           closed21 "providers: short date" "checked '26-12-01' is not a date"
+ptab21 "anthropic - internal - - 2999-01-01";         closed21 "providers: future date" "checked 2999-01-01 is in the future"
+ptab21 "$GOODP21" "$GOODP21";                         closed21 "providers: pair twice" "line 3: provider 'anthropic' key '-' appears twice"
+closed21 "FLEET_POLICY_MAX_AGE_DAYS not a number" "FLEET_POLICY_MAX_AGE_DAYS must be a whole number" FLEET_POLICY_MAX_AGE_DAYS=abc
+for f in "\$(touch\${IFS}$PWN21)" "\`touch\${IFS}$PWN21\`" "\$(touch$PWN21)" ";touch\${IFS}$PWN21"; do
+    ctab21 "fleet $f";                                closed21 "metacharacter class: $f" "line 2 has a field with characters outside"
+    ctab21 "fleet internal" "x$f internal";           closed21 "metacharacter client on another row: $f" "line 3 has a field with characters outside"
+    ptab21 "$GOODP21" "openrouter $f internal - - 2026-12-01"; closed21 "metacharacter key: $f" "line 3 has a field with characters outside"
+done
+[[ ! -e "$PWN21" ]] || fail "21: a policy-table field was EXECUTED ($PWN21 exists)"
+if grep -vE '^[[:space:]]*#' "$KIT_ROOT/bin/fleet-policy.sh" | grep -nE '(^|[^A-Za-z_])(eval|source)[[:space:]]|(^|[;&|][[:space:]]*)\.[[:space:]]' >&2; then
+    fail "21: fleet-policy.sh evaluates or sources something (lines above)"
+fi
+mv "$P21" "$R21/policy.sh"
+rc=0; lw21 "$NOLOG21" fleet T2 c21 "$S21_NONE" --plan >"$R21/out" 2>"$R21/err" || rc=$?
+mv "$R21/policy.sh" "$P21"
+[[ $rc -eq 2 && ! -s "$R21/out" ]] && grep -q 'data-class policy .* is missing or unreadable' "$R21/err" || fail "21: no fleet-policy.sh in the kit: exit $rc: $(cat "$R21/err")"
+ok "fail closed (launch and --plan): either table missing / unreadable / empty, wrong field count (any row), unknown class / provider / max-class, key rules, bad or future date, duplicate client or pair, bad FLEET_POLICY_MAX_AGE_DAYS, no policy script, \$(...) / backticks / ; in a field -> exit 2, one error line, nothing run, logged or executed"
+
+# g. a stale `checked` date warns once, naming the row, and changes nothing.
+today21="$(date +%Y-%m-%d)"
+awk -v d="$today21" '$1 !~ /^#/ && NF == 6 { $6 = d } { print }' "$R21/orig/providers.tsv" > "$SB21/routing/providers.tsv"
+env -u FLEET_POLICY_MAX_AGE_DAYS FLEET_BACKEND=mock FLEET_ROUTING_LOG="$NOLOG21" "$L21" --client fleet --task-slug s21 --tier T2 --spec "$S21_NONE" --repo "$REPO21" --plan >"$R21/plan" 2>"$R21/err" \
+    && [[ ! -s "$R21/err" ]] || fail "21: rows checked today still warn: $(cat "$R21/err")"
+awk '$1 == "anthropic" { $6 = "2000-01-03" } { print }' "$SB21/routing/providers.tsv" > "$R21/p.tmp" && cp "$R21/p.tmp" "$SB21/routing/providers.tsv"
+aline21="$(grep -n '^anthropic ' "$SB21/routing/providers.tsv" | cut -d: -f1)"
+FLEET_POLICY_MAX_AGE_DAYS=180 lw21 "$NOLOG21" fleet T2 s21 "$S21_NONE" --plan >"$R21/plan" 2>"$R21/err" || fail "21: a stale row blocked --plan"
+[[ "$(wc -l < "$R21/err" | tr -d ' ')" == 1 ]] && grep -q "^warning: data-class policy: routing/providers.tsv line $aline21 (anthropic, key -) was checked 2000-01-03" "$R21/err" \
+    && grep -qx 'eligibility: allowed' "$R21/plan" || fail "21: stale row warning: $(cat "$R21/plan" "$R21/err")"
+restore21
+ok "a provider row checked more than FLEET_POLICY_MAX_AGE_DAYS ago -> one stderr warning naming the row, decision unchanged; rows checked today -> no warning"
+
+# h. T3_TIER_X_MODEL is validated against the route-table character set.
+for f in "gpt;id" "\$(touch\${IFS}$PWN21)" "gpt 6" "\`touch $PWN21\`"; do
+    for mode in plan launch; do
+        rm -f "$R21/argv"; rc=0
+        if [[ "$mode" == plan ]]; then T3_TIER_X_MODEL="$f" lw21 "$NOLOG21" fleet X x21 "$S21_NONE" --plan >"$R21/out" 2>"$R21/err" </dev/null || rc=$?
+        else T3_TIER_X_MODEL="$f" lw21 "$LOG21" fleet X x21 "$S21_NONE" >"$R21/out" 2>"$R21/err" </dev/null || rc=$?; fi
+        [[ $rc -eq 2 && ! -e "$R21/argv" ]] && grep -q 'T3_TIER_X_MODEL has characters outside' "$R21/err" \
+            || fail "21: T3_TIER_X_MODEL='$f' ($mode): exit $rc, driver ran: $([[ -e "$R21/argv" ]] && echo yes || echo no): $(cat "$R21/err")"
+    done
+done
+[[ ! -e "$PWN21" ]] || fail "21: T3_TIER_X_MODEL was EXECUTED"
+ok "T3_TIER_X_MODEL outside [A-Za-z0-9._/:@+-] -> exit 2 before the driver (launch and --plan), never executed"
+
+# i. bin/fleet-policy.sh as a command: exit 0 / 5, and 2 for usage or table errors.
+pc21() {   # pc21 WANT-RC DESCRIPTION ARGS... — stdout in $R21/pc
+    local want="$1" what="$2" rc=0; shift 2
+    "$P21" "$@" >"$R21/pc" 2>"$R21/pcerr" </dev/null || rc=$?
+    [[ $rc -eq $want ]] || fail "21: fleet-policy.sh $what: exit $rc, want $want: $(cat "$R21/pc" "$R21/pcerr")"
+}
+pc21 0 "fleet on anthropic" check --client fleet --provider anthropic --key -
+[[ "$(cat "$R21/pc")" == "data-class: internal (client floor)"$'\n'"eligibility: allowed" ]] || fail "21: policy command output: $(cat "$R21/pc")"
+pc21 5 "betterblend on the internal key" check --client betterblend --provider openrouter --key fleet-openrouter-internal
+grep -qx 'eligibility: DENIED (class client-confidential is higher than the max class internal of provider openrouter key fleet-openrouter-internal)' "$R21/pc" || fail "21: policy command denial: $(cat "$R21/pc")"
+pc21 0 "betterblend on the confidential key" check --client betterblend --provider openrouter --key fleet-openrouter-confidential
+pc21 0 "restricted spec on lmstudio" check --client fleet --provider lmstudio --key - --spec "$S21_R"
+grep -qx 'data-class: restricted (spec header)' "$R21/pc" || fail "21: policy command --spec: $(cat "$R21/pc")"
+pc21 5 "--class restricted on openai" check --client fleet --provider openai --key - --class restricted
+pc21 5 "--class below the floor" check --client betterblend --provider lmstudio --key - --class internal
+pc21 5 "--class unknown" check --client fleet --provider lmstudio --key - --class secret
+pc21 5 "unknown provider" check --client fleet --provider azure --key -
+pc21 2 "--spec and --class together" check --client fleet --provider anthropic --key - --spec "$S21_R" --class restricted
+pc21 2 "no --key" check --client fleet --provider anthropic
+pc21 2 "no verb" --client fleet --provider anthropic --key -
+pc21 2 "unknown flag" check --client fleet --provider anthropic --key - --tier T2
+ctab21 "fleet secret"
+pc21 2 "invalid table" check --client fleet --provider anthropic --key -
+restore21
+ok "fleet-policy.sh check: allowed -> 0, denied -> 5 (reason printed), usage errors and an invalid table -> 2"
+
+# j. bin/codex-audit.sh: a fake codex on PATH under env -i, a temp HOME. The
+# fake records every call and the prompt; `exec` writes a verdict.
+CXB="$WORK/cx21bin" CXR="$WORK/cx21rec" CXH="$WORK/cx21home"
+mkdir -p "$CXB" "$CXH"
+cat > "$CXB/codex" <<'EOF'
+#!/bin/sh
+# fake codex: record the call; exec records its stdin (the prompt) and writes a verdict
+echo "$1" >> "$CXREC/calls"
+[ "$1" = doctor ] && exit 0
+if [ "$1" = exec ]; then
+    cat > "$CXREC/prompt"
+    out=""
+    while [ $# -gt 0 ]; do [ "$1" = --output-last-message ] && out="$2"; shift; done
+    printf '{"findings":[],"verdict":"fake-clean"}\n' > "$out"
+    exit 0
+fi
+exit 3
+EOF
+chmod +x "$CXB/codex"
+# cx21 WORKTREE [ARGS...] — codex-audit.sh from kit21; env CX21_ENV adds variables.
+cx21() {
+    local wt="$1"; shift
+    rm -rf "$CXR" "$WORK/cx21out"; mkdir -p "$CXR"
+    env -i HOME="$CXH" PATH="$CXB:/usr/bin:/bin" TMPDIR="$WORK" CXREC="$CXR" FLEET_POLICY_MAX_AGE_DAYS=999999 ${CX21_ENV:+"$CX21_ENV"} \
+        "$SB21/bin/codex-audit.sh" "$wt" main --out "$WORK/cx21out" "$@"
+}
+never_sent21() {   # never_sent21 WHAT — codex saw at most `doctor`, and no prompt
+    [[ ! -e "$CXR/prompt" ]] && ! grep -qv '^doctor$' "$CXR/calls" 2>/dev/null || fail "21: codex-audit $1: codex was given more than doctor: $(cat "$CXR/calls" 2>/dev/null)"
+}
+cxrepo21() {   # cxrepo21 DIR — a repo whose HEAD is one commit ahead of main
+    make_scratch_repo "$1"
+    git -C "$1" checkout -q -b feature
+    echo change > "$1/changed.txt"
+    git -C "$1" add changed.txt && git -C "$1" -c user.email=selftest@local -c user.name=selftest commit -qm change
+}
+cxrepo21 "$WORK/cx21-norec"
+# no record, no flag -> 5, one line asking for --data-class (explicit log path, then the default under HOME)
+for CX21_ENV in "FLEET_ROUTING_LOG=$LOG21" ""; do
+    rc=0; cx21 "$WORK/cx21-norec" >"$R21/out" 2>"$R21/err" || rc=$?
+    [[ $rc -eq 5 && ! -s "$R21/out" && "$(wc -l < "$R21/err" | tr -d ' ')" == 1 ]] && grep -q 'pass --data-class' "$R21/err" \
+        || fail "21: codex-audit with no record (${CX21_ENV:-default log}): exit $rc: $(cat "$R21/out" "$R21/err")"
+    never_sent21 "with no record"
+done
+[[ ! -e "$CXH/.local" ]] || fail "21: codex-audit created something under HOME"
+CX21_ENV="FLEET_ROUTING_LOG=$LOG21"
+# --data-class restricted -> 5, DENIED:, never sent
+rc=0; cx21 "$WORK/cx21-norec" --data-class restricted >"$R21/out" 2>"$R21/err" || rc=$?
+[[ $rc -eq 5 && ! -s "$R21/out" && "$(wc -l < "$R21/err" | tr -d ' ')" == 1 ]] && grep -q '^DENIED: codex-audit .*class restricted, provider openai' "$R21/err" \
+    || fail "21: codex-audit --data-class restricted: exit $rc: $(cat "$R21/out" "$R21/err")"
+never_sent21 "--data-class restricted"
+grep -q '^doctor$' "$CXR/calls" || fail "21: codex-audit: the doctor preflight no longer runs first"
+rc=0; cx21 "$WORK/cx21-norec" --data-class top-secret >"$R21/out" 2>"$R21/err" || rc=$?
+[[ $rc -eq 5 ]] && grep -q '^DENIED: .*unknown data class' "$R21/err" || fail "21: codex-audit --data-class unknown: exit $rc: $(cat "$R21/err")"
+never_sent21 "--data-class unknown"
+# --data-class internal -> exactly as before: exit 0, the verdict on stdout, the prompt sent
+rc=0; cx21 "$WORK/cx21-norec" --data-class internal >"$R21/out" 2>"$R21/err" || rc=$?
+[[ $rc -eq 0 && "$(cat "$R21/out")" == '{"findings":[],"verdict":"fake-clean"}' && -s "$CXR/prompt" ]] && ! grep -q 'DENIED' "$R21/err" \
+    || fail "21: codex-audit --data-class internal: exit $rc: $(cat "$R21/out" "$R21/err")"
+# by log record: the fleet T2 worktree launched in (a), with a commit on it
+echo change > "$WT21_FLEET/changed.txt"
+git -C "$WT21_FLEET" add changed.txt && git -C "$WT21_FLEET" -c user.email=selftest@local -c user.name=selftest commit -qm change
+rc=0; cx21 "$WT21_FLEET" >"$R21/out" 2>"$R21/err" || rc=$?
+[[ $rc -eq 0 && "$(cat "$R21/out")" == '{"findings":[],"verdict":"fake-clean"}' && -s "$CXR/prompt" ]] \
+    || fail "21: codex-audit by the launched record (internal): exit $rc: $(cat "$R21/out" "$R21/err")"
+# a restricted record (written as the launcher writes it; T0 cannot launch yet), latest line wins
+cxrepo21 "$WORK/cx21-restricted"
+printf '%s\n' "2026-12-01T00:00:00Z	launched	fleet	r21	internal	client floor	T2	claude	anthropic	-	m	allowed	-	$WORK/cx21-restricted" \
+    "2026-12-01T00:00:01Z	launched	fleet	r21	restricted	spec header	T0	pi	lmstudio	-	m	allowed	-	$WORK/cx21-restricted" >> "$LOG21"
+rc=0; cx21 "$WORK/cx21-restricted" >"$R21/out" 2>"$R21/err" || rc=$?
+[[ $rc -eq 5 && "$(wc -l < "$R21/err" | tr -d ' ')" == 1 ]] && grep -q '^DENIED: codex-audit .*class restricted' "$R21/err" \
+    || fail "21: codex-audit with a restricted record: exit $rc: $(cat "$R21/out" "$R21/err")"
+never_sent21 "with a restricted record"
+rc=0; cx21 "$WORK/cx21-restricted" --data-class internal >"$R21/out" 2>"$R21/err" || rc=$?
+[[ $rc -eq 5 ]] && grep -q '^DENIED: .*lower than the class restricted recorded at launch' "$R21/err" || fail "21: codex-audit --data-class below the record: exit $rc: $(cat "$R21/err")"
+never_sent21 "--data-class below the record"
+# FOLLOWUP-1 B: the last log line counts without a final newline; a damaged line naming the worktree refuses.
+cxrepo21 "$WORK/cx21-b"
+printf '%s\n%s' "2026-12-01T00:00:00Z	launched	fleet	b21	internal	client floor	T2	claude	anthropic	-	m	allowed	-	$WORK/cx21-b" \
+    "2026-12-01T00:00:01Z	launched	fleet	b21	restricted	spec header	T0	pi	lmstudio	-	m	allowed	-	$WORK/cx21-b" > "$WORK/cx21-b.log"
+CX21_ENV="FLEET_ROUTING_LOG=$WORK/cx21-b.log"
+rc=0; cx21 "$WORK/cx21-b" >"$R21/out" 2>"$R21/err" || rc=$?
+[[ $rc -eq 5 ]] && grep -q '^DENIED: codex-audit .*class restricted' "$R21/err" || fail "21: codex-audit, restricted record with no final newline: exit $rc: $(cat "$R21/out" "$R21/err")"
+never_sent21 "restricted record with no final newline"
+for bad21 in "2026-12-01T00:00:00Z	launched	fleet	b21	internal	client floor	T2	claude	anthropic	-	m	allowed	$WORK/cx21-b" \
+             "2026-12-01T00:00:00Z	launched	fleet	b21	secret	client floor	T2	claude	anthropic	-	m	allowed	-	$WORK/cx21-b"; do
+    printf '%s\n%s\n' "2026-12-01T00:00:00Z	launched	fleet	b21	internal	client floor	T2	claude	anthropic	-	m	allowed	-	$WORK/cx21-b" "$bad21" > "$WORK/cx21-b.log"
+    for flag21 in "" internal; do
+        rc=0; cx21 "$WORK/cx21-b" ${flag21:+--data-class "$flag21"} >"$R21/out" 2>"$R21/err" || rc=$?
+        [[ $rc -eq 5 && "$(wc -l < "$R21/err" | tr -d ' ')" == 1 ]] && grep -q '^DENIED: codex-audit: line 2 of the decision log' "$R21/err" \
+            || fail "21: codex-audit, damaged line naming the worktree (flag '${flag21:-none}'): exit $rc: $(cat "$R21/out" "$R21/err")"
+        never_sent21 "damaged line naming the worktree"
+    done
+done
+ok "codex-audit.sh: a restricted record on a last line with no newline -> exit 5; a damaged line naming the worktree (13 fields, unknown class) -> exit 5 naming the line, with or without --data-class; codex never given a prompt"
+
+# FOLLOWUP-1 C: a log path that is not a readable regular file refuses; flag-only says so.
+mkdir -p "$WORK/cx21-logdir"; printf 'x\n' > "$WORK/cx21-noread.log"; chmod 000 "$WORK/cx21-noread.log"
+ln -s "$LOG21" "$WORK/cx21-link.log"
+for log21 in /dev/null "$WORK/cx21-logdir" "$WORK/cx21-noread.log" "$WORK/cx21-link.log"; do
+    [[ "$log21" == "$WORK/cx21-noread.log" && -r "$log21" ]] && continue   # running as root: no unreadable file to test
+    CX21_ENV="FLEET_ROUTING_LOG=$log21"
+    rc=0; cx21 "$WORK/cx21-norec" --data-class internal >"$R21/out" 2>"$R21/err" || rc=$?
+    [[ $rc -eq 5 && "$(wc -l < "$R21/err" | tr -d ' ')" == 1 ]] && grep -q "^DENIED: codex-audit: the decision log $log21 exists but is not a readable regular file" "$R21/err" \
+        || fail "21: codex-audit with log $log21: exit $rc: $(cat "$R21/out" "$R21/err")"
+    never_sent21 "log $log21"
+done
+chmod 600 "$WORK/cx21-noread.log"
+CX21_ENV="FLEET_ROUTING_LOG=$WORK/cx21-absent.log"
+rc=0; cx21 "$WORK/cx21-norec" --data-class internal >"$R21/out" 2>"$R21/err" || rc=$?
+[[ $rc -eq 0 && -s "$CXR/prompt" ]] && grep -qxF "note: no launch record for $WORK/cx21-norec in $WORK/cx21-absent.log; class internal is taken from --data-class and is not verified." "$R21/err" \
+    || fail "21: codex-audit flag-only: exit $rc, want 0 and the note naming the log: $(cat "$R21/err")"
+CX21_ENV="FLEET_ROUTING_LOG=$LOG21"
+ok "codex-audit.sh: log path /dev/null, a directory, an unreadable file or a symlink -> exit 5, one DENIED: line, nothing sent; --data-class with no record -> exit 0 and one note: line naming the log path used"
+ok "codex-audit.sh (fake codex, env -i, temp HOME): no record and no flag -> exit 5 asking for --data-class; restricted (flag or launch record) and a flag below the record -> exit 5, one DENIED: line, codex never given a prompt (doctor only); internal by flag and by the launcher's own launched record -> exit 0, verdict unchanged"
+
 echo "== 22. Pi worker on the rex backend (LYS-771: fake rex, fake pi, fake security, fake curl, temp HOME, env -i)" >&2
 # Real launch-worker.sh / fleet-ctl.sh / rex.sh / dispatch.sh / pi-worker.sh in
 # a sandbox kit; rex is section 17's stateful fake (its own state dir here).
@@ -3141,6 +3602,7 @@ echo "== 22. Pi worker on the rex backend (LYS-771: fake rex, fake pi, fake secu
 SB22="$WORK/kit22"
 mkdir -p "$SB22/bin" "$SB22/drivers" "$SB22/t3" "$SB22/routing" "$SB22/pi"
 cp "$KIT_ROOT/routing/routes.tsv" "$SB22/routing/"
+policy_kit "$SB22"     # the launcher's data-class gate (LYS-770) fails closed without it
 cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$KIT_ROOT/bin/dispatch.sh" "$KIT_ROOT/bin/pi-worker.sh" "$SB22/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/rex.sh" "$KIT_ROOT/drivers/rex-status.sh" \
    "$KIT_ROOT/drivers/rex-claude-settings.json" "$SB22/drivers/"
@@ -3318,6 +3780,7 @@ cp "$KIT_ROOT/bin/launch-worker.sh" "$SB22L/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$SB22L/drivers/"
 cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB22L/t3/"
 cp "$KIT_ROOT/routing/routes.tsv" "$SB22L/routing/"
+policy_kit "$SB22L"
 for b in t3code cmux herdr rex mock; do
     printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "%s/argv"\necho "handle: %s:rec"; echo "worktree: %s/wt"\n' "$R22L" "$b" "$R22L" > "$SB22L/drivers/$b.sh"
 done
@@ -3716,4 +4179,4 @@ set --
 pi22_same "FOLLOWUP-1"
 ok "pi-worker agent dir <client>/<slug>: a--b/c and a/b--c differ; '.', '..', a leading dot or a '/' in client or slug -> exit 2"
 
-echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, pi worker) verified" >&2
+echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker) verified" >&2

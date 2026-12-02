@@ -69,11 +69,34 @@
 # resolves under --plan (`launchable: no ...`) and exits 2 on a real launch,
 # before the driver runs.
 #
+# Data-class gate (LYS-770): after the route resolves and before the
+# launchable check and the driver, bin/fleet-policy.sh (sourced; the one
+# implementation, also used by codex-audit.sh) resolves the task's data class
+# — the client's row in routing/classes.tsv is the floor, a spec header line
+# `- Data class: <class>` may raise it, never lower it — and decides whether
+# the route's provider (and, for openrouter, its key) may receive that class
+# (routing/providers.tsv). A denied real launch prints one stderr `DENIED:`
+# line naming client, class, tier, provider and reason and exits 5 with
+# nothing created; a denied --plan prints `eligibility: DENIED (...)` and
+# exits 0, like `launchable: no`. A missing or invalid policy table exits 2
+# in both modes. The launcher never picks another route by itself: a re-route
+# is a new launch through the same gate. Every real decision (allow and deny)
+# is appended to the decision log
+# ${FLEET_ROUTING_LOG:-$HOME/.local/state/fleet-routing/decisions.log} before
+# the driver runs, and a successful spawn adds a `launched` line with the
+# worktree; a log that cannot be written refuses the launch (exit 2). --plan
+# never writes the log. The driver gets the route and class in its
+# environment: FLEET_ROUTE_HARNESS, FLEET_ROUTE_PROVIDER, FLEET_ROUTE_UPSTREAM,
+# FLEET_ROUTE_KEY (a keychain item NAME or `-`) and FLEET_DATA_CLASS; its
+# spawn arguments are unchanged.
+#
 # stdout (for the orchestrator's ledger): `control-plane:` and `backend:`
 # from this script, then the route lines `harness:`, `provider:`,
 # `route-model:` (suffixed ` (overridden by T3_TIER_X_MODEL)` when the
 # override is in effect) and, when the route has them, `upstream:` and
-# `key:`; then the driver's spawn lines — always `handle:` and
+# `key:`; then `data-class: <class> (<client floor | spec header>)` and
+# `eligibility: allowed` (or `eligibility: DENIED (<reason>)`); then the
+# driver's spawn lines — always `handle:` and
 # `worktree:` (the path the backend REPORTED, never a computed one), plus
 # `thread:`, `branch:`, `base:`, `model:`, `session:`, `next:` as the backend
 # provides them. Later operations on the worker go through bin/fleet-ctl.sh
@@ -107,7 +130,7 @@
 #   launch-worker.sh \
 #     --client <client-slug> \
 #     --task-slug <slug> \
-#     --tier <T0|T1|T2|T3|X> \
+#     --tier <T0|T1|T1C|T2|T3|X> \
 #     --spec <path-to-spec.md> \
 #     [--repo <repo_root>]     # defaults from t3/clients.map
 #     [--base <branch>]        # defaults to origin's default branch
@@ -308,7 +331,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 [[ -n "$CLIENT" && -n "$SLUG" && -n "$TIER" && -n "$SPEC" ]] \
-    || { echo "usage: launch-worker.sh --client C --task-slug S --tier T0|T1|T2|T3|X --spec F [--repo R] [--base B]" >&2; exit 2; }
+    || { echo "usage: launch-worker.sh --client C --task-slug S --tier T0|T1|T1C|T2|T3|X --spec F [--repo R] [--base B]" >&2; exit 2; }
 [[ -f "$SPEC" ]] || { echo "error: spec not found: $SPEC" >&2; exit 2; }
 
 # Resolve repo from clients.map when not given.
@@ -390,6 +413,8 @@ esac
 # from the environment only, X only, marked in the output.
 ROUTE_MODEL_NOTE=""
 if [[ "$TIER" == "X" && -n "${T3_TIER_X_MODEL:-}" ]]; then
+    [[ "$T3_TIER_X_MODEL" =~ ^[A-Za-z0-9._/:@+-]+$ ]] \
+        || route_fail "T3_TIER_X_MODEL has characters outside [A-Za-z0-9._/:@+-]"
     MODEL="$T3_TIER_X_MODEL"
     ROUTE_MODEL_NOTE=" (overridden by T3_TIER_X_MODEL)"
 fi
@@ -408,6 +433,18 @@ print_route() {
 }
 NOT_LAUNCHABLE="backend $FLEET_BACKEND has no $HARNESS harness yet, LYS-771"
 
+# Data-class gate (LYS-770): decided here, before the launchable check and
+# before anything is created. A table error exits 2 with one error line from
+# the policy (launch and --plan alike); a denial is reported below.
+POLICY="$KIT_ROOT/bin/fleet-policy.sh"
+[[ -f "$POLICY" && -r "$POLICY" ]] \
+    || { echo "error: data-class policy $POLICY is missing or unreadable — fail closed, no decision. Nothing was created." >&2; exit 2; }
+# shellcheck source=fleet-policy.sh
+source "$POLICY"
+POLICY_RC=0
+fleet_policy_decide "$CLIENT" "$SPEC" "" "$PROVIDER" "$KEY_NAME" || POLICY_RC=$?
+[[ $POLICY_RC -eq 0 || $POLICY_RC -eq 5 ]] || exit 2
+
 # Stale-kit warning (LYS-728): stderr only, before any driver output; never
 # changes stdout or the exit code.
 ( kit_stale_check "$KIT_CHECK_SECS" ) 3>&2 >/dev/null 2>&1 </dev/null || true
@@ -416,6 +453,7 @@ if [[ "$PLAN_ONLY" == 1 ]]; then
     echo "control-plane: $CONTROL_PLANE ($BACKEND_SOURCE)"
     echo "backend: $FLEET_BACKEND"
     print_route
+    fleet_policy_print
     echo "repo: $REPO"
     echo "tier: $TIER -> ${INSTANCE}/${MODEL}"
     echo "branch: agent/${CLIENT}-${SLUG}"
@@ -439,6 +477,18 @@ if [[ "$PLAN_ONLY" == 1 ]]; then
     [[ "$LAUNCHABLE" == 1 ]] || echo "launchable: no ($NOT_LAUNCHABLE)"
     exit 0
 fi
+# Every real decision is logged before anything else happens; an unwritable
+# log refuses the launch (an unrecorded decision is not auditable).
+fleet_policy_log decision "$CLIENT" "$SLUG" "$FP_CLASS" "$FP_SOURCE" "$TIER" "$HARNESS" "$PROVIDER" "$KEY_NAME" "$MODEL" \
+    "$FP_DECISION" "${FP_REASON:--}" - || { echo "error: the decision was not recorded, so tier $TIER is not launched. Nothing was created." >&2; exit 2; }
+if [[ "$FP_DECISION" != allowed ]]; then
+    echo "control-plane: $CONTROL_PLANE ($BACKEND_SOURCE)"
+    echo "backend: $FLEET_BACKEND"
+    print_route
+    fleet_policy_print
+    echo "DENIED: client $(fp_clean "$CLIENT"), class $FP_CLASS ($FP_SOURCE), tier $TIER, provider $PROVIDER (key $KEY_NAME): $FP_REASON. Nothing was created. Relaunch only on a route eligible for this class; never lower the class or edit the policy tables to get a launch through." >&2
+    exit 5
+fi
 [[ "$LAUNCHABLE" == 1 ]] || { echo "error: tier $TIER routes to harness $HARNESS: $NOT_LAUNCHABLE. Nothing was created." >&2; exit 2; }
 [[ -n "$INSTANCE" && -n "$MODEL" ]] || { echo "error: unresolved provider/model pin for tier $TIER" >&2; exit 1; }
 
@@ -449,6 +499,10 @@ BRANCH="agent/${CLIENT}-${SLUG}"
 # Whatever the driver printed is emitted even on failure — a spawn that got as
 # far as creating a thread must leave its ID in the record.
 export FLEET_DRIVER_CALLER=launch-worker
+# The route and the decided class, for the driver (shared contract with
+# drivers/rex.sh, LYS-771). FLEET_ROUTE_KEY is a keychain item NAME, never a key.
+export FLEET_ROUTE_HARNESS="$HARNESS" FLEET_ROUTE_PROVIDER="$PROVIDER" FLEET_ROUTE_UPSTREAM="$UPSTREAM" \
+    FLEET_ROUTE_KEY="$KEY_NAME" FLEET_DATA_CLASS="$FP_CLASS"
 set +e
 SPAWN_OUT="$("$DRIVER" spawn \
     --repo "$REPO" --branch "$BRANCH" --base "$BASE" \
@@ -460,6 +514,7 @@ set -e
 echo "control-plane: $CONTROL_PLANE ($BACKEND_SOURCE)"
 echo "backend: $FLEET_BACKEND"
 print_route
+fleet_policy_print
 [[ -n "$SPAWN_OUT" ]] && echo "$SPAWN_OUT"
 [[ $RC -eq 0 ]] || { default_backend_note; exit "$RC"; }
 
@@ -472,3 +527,9 @@ if [[ "$HANDLE" != "${FLEET_BACKEND}:"?* || -z "$WT_REPORTED" ]]; then
     default_backend_note
     exit 1
 fi
+# The launched record: what bin/codex-audit.sh reads to find this worktree's
+# class. The worker exists now, so a failure here warns and does not fail the
+# launch (a re-launch would be a second worker).
+fleet_policy_log launched "$CLIENT" "$SLUG" "$FP_CLASS" "$FP_SOURCE" "$TIER" "$HARNESS" "$PROVIDER" "$KEY_NAME" "$MODEL" \
+    "$FP_DECISION" - "$WT_REPORTED" \
+    || echo "warning: the 'launched' record for $WT_REPORTED was not written; bin/codex-audit.sh will need --data-class $FP_CLASS for this worktree." >&2
