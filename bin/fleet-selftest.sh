@@ -3125,9 +3125,9 @@ if grep -vE '^[[:space:]]*#' "$KIT_ROOT/bin/launch-worker.sh" | grep -nE '(^|[^A
 fi
 ok "metacharacter fields (\$(...), backticks, ;) on the tier's row or another row -> refused; never executed; no eval/source of the table"
 
-# T0 / T1: resolvable, not launchable on any backend yet (LYS-771).
+# T0 / T1: resolvable, not launchable on any backend but rex (LYS-771; rex: section 22).
 for t in T0 T1; do
-    for b in mock rex herdr t3code cmux; do
+    for b in mock herdr t3code cmux; do
         lw20 "$b" "$t" "plan-$t" --plan >"$R20/plan" 2>/dev/null || fail "20: --plan $t on $b exited non-zero"
         [[ "$(sed -n 3p "$R20/plan")" == "harness: pi" && "$(tail -1 "$R20/plan")" == "launchable: no (backend $b has no pi harness yet, LYS-771)" ]] \
             && grep -qx "route-model: $(route_col "$SB20" "$t" 4)" "$R20/plan" && grep -qx "tier: $t -> pi/$(route_col "$SB20" "$t" 4)" "$R20/plan" \
@@ -3593,4 +3593,590 @@ CX21_ENV="FLEET_ROUTING_LOG=$LOG21"
 ok "codex-audit.sh: log path /dev/null, a directory, an unreadable file or a symlink -> exit 5, one DENIED: line, nothing sent; --data-class with no record -> exit 0 and one note: line naming the log path used"
 ok "codex-audit.sh (fake codex, env -i, temp HOME): no record and no flag -> exit 5 asking for --data-class; restricted (flag or launch record) and a flag below the record -> exit 5, one DENIED: line, codex never given a prompt (doctor only); internal by flag and by the launcher's own launched record -> exit 0, verdict unchanged"
 
-echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate) verified" >&2
+echo "== 22. Pi worker on the rex backend (LYS-771: fake rex, fake pi, fake security, fake curl, temp HOME, env -i)" >&2
+# Real launch-worker.sh / fleet-ctl.sh / rex.sh / dispatch.sh / pi-worker.sh in
+# a sandbox kit; rex is section 17's stateful fake (its own state dir here).
+# bin/pi-worker.sh runs under `env -i` with fake pi / security / curl / env
+# first on PATH and a sandbox HOME whose ~/.pi must stay byte-identical. No
+# real Rex, Pi, keychain, LM Studio or network is reached.
+SB22="$WORK/kit22"
+mkdir -p "$SB22/bin" "$SB22/drivers" "$SB22/t3" "$SB22/routing" "$SB22/pi"
+cp "$KIT_ROOT/routing/routes.tsv" "$SB22/routing/"
+policy_kit "$SB22"     # the launcher's data-class gate (LYS-770) fails closed without it
+cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$KIT_ROOT/bin/dispatch.sh" "$KIT_ROOT/bin/pi-worker.sh" "$SB22/bin/"
+cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/rex.sh" "$KIT_ROOT/drivers/rex-status.sh" \
+   "$KIT_ROOT/drivers/rex-claude-settings.json" "$SB22/drivers/"
+cp "$SB8/drivers/rex.env" "$SB22/drivers/"     # section 17's copy, pinned to the fake's API fingerprint
+cp -R "$KIT_ROOT/pi/worker" "$SB22/pi/"
+cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB22/t3/"
+for real in t3code cmux herdr mock; do
+    printf '#!/usr/bin/env bash\necho "SELFTEST TRIPWIRE: drivers/%s.sh (pi sandbox)" >&2\ntouch "%s/TRIPPED"\nexit 99\n' \
+        "$real" "$WORK" > "$SB22/drivers/$real.sh"
+done
+chmod +x "$SB22"/bin/*.sh "$SB22"/drivers/*.sh
+SB22="$(cd "$SB22" && pwd -P)"
+RSTUB22="$WORK/rexstub22" RHOME22="$WORK/rhome22" RSTATE22="$WORK/rex-state22"
+mkdir -p "$RSTUB22" "$RHOME22"
+: > "$RSTUB22/calls"
+RREPO22="$WORK/scratch-repo-22"
+make_scratch_repo "$RREPO22"
+git clone -q --bare "$RREPO22" "$WORK/repo22-origin.git"
+git -C "$RREPO22" remote add origin "$WORK/repo22-origin.git"
+git -C "$RREPO22" fetch -q origin
+git -C "$RREPO22" remote set-head origin --auto >/dev/null
+RSOCK22="unix://$WORK/fake-rex22.sock"
+T1_MODEL22="$(route_col "$SB22" T1 4)" T0_MODEL22="$(route_col "$SB22" T0 4)"
+[[ "$T1_MODEL22" == z-ai/glm-5.3 && "$T0_MODEL22" == qwen3-coder-next-mlx ]] || fail "22: route table T0/T1 models are '$T0_MODEL22' / '$T1_MODEL22'"
+# rrun22 CMD... — fake rex, temp HOME, private server address.
+rrun22() {
+    env HOME="$RHOME22" RSTUB_DIR="$RSTUB22" REX_PIN_FILE="$SB22/drivers/rex.env" FLEET_REX_BIN="$RBIN/rex" \
+        FLEET_REX_SERVER="$RSOCK22" FLEET_REX_CONFIRM_SECS=3 FLEET_REX_STATE_DIR="$RSTATE22" "$@"
+}
+# S2 for T1 / T0 as launch-worker.sh exports it (shared block S2), set by hand.
+S2_T1=(FLEET_ROUTE_HARNESS=pi FLEET_ROUTE_PROVIDER=openrouter FLEET_ROUTE_UPSTREAM=fireworks FLEET_ROUTE_KEY=fleet-openrouter-internal FLEET_DATA_CLASS=internal)
+S2_T0=(FLEET_ROUTE_HARNESS=pi FLEET_ROUTE_PROVIDER=lmstudio FLEET_ROUTE_UPSTREAM=- FLEET_ROUTE_KEY=- FLEET_DATA_CLASS=internal)
+# lw22 TIER SLUG [ENV=VAL...] — launch-worker.sh on rex.
+lw22() {
+    local t="$1" slug="$2"; shift 2
+    rrun22 env FLEET_BACKEND=rex "$@" "$SB22/bin/launch-worker.sh" --client selftest --task-slug "$slug" \
+        --tier "$t" --spec "$SPEC" --repo "$RREPO22"
+}
+# new_argv22 SLUG — the argv Rex was asked to run for SLUG's session (one per line).
+new_argv22() {
+    python3 -c '
+import json, sys
+for line in open(sys.argv[1]):
+    c = json.loads(line)
+    if "new" in c and c[c.index("new") + 1] == "selftest/" + sys.argv[2]:
+        for a in c[c.index("--") + 1:]:
+            print(a)
+' "$RSTUB22/calls" "$1"
+}
+preamble22() {   # preamble22 SLUG TIER WORKTREE — the opening prompt, as built at c060294
+    printf '%s' "You are the fleet worker for selftest/$1 (tier $2) on branch agent/selftest-$1, in the worktree $3. .agent/SPEC.md is your spec: read all of it now and follow it to the end. This terminal is the Rex session 'selftest/$1', named by the fleet: do not rename this Rex session, even if a hook or skill tells you to."
+}
+DROPS22=(-u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SSE_PORT -u CMUX_WORKSPACE_ID -u CMUX_SURFACE_ID
+         -u CMUX_SOCKET_PATH -u T3CODE_THREADS_TOKEN -u FLEET_DRIVER_CALLER -u FLEET_BACKEND -u FLEET_REX_TTY)
+# FOLLOWUP-1 B: the pi launch line also drops what makes bash trace or run code before line 1.
+DROPS22SH=(-u BASH_ENV -u ENV -u SHELLOPTS -u BASHOPTS -u PS4 -u BASH_XTRACEFD)
+no_branch22() {
+    if git -C "$RREPO22" show-ref --verify --quiet "refs/heads/agent/selftest-$1" || [[ -e "$RHOME22/code/.worktrees/selftest/$1" ]]; then
+        fail "22: a refused pi spawn cut branch/worktree for $1"
+    fi
+}
+
+# a. contract: pi on rex only
+for b in t3code cmux herdr mock; do
+    [[ "$( source "$SB22/drivers/_contract.sh"; fleet_backend_harnesses "$b" )" == "claude codex" ]] || fail "22: fleet_backend_harnesses $b changed"
+done
+[[ "$( source "$SB22/drivers/_contract.sh"; fleet_backend_harnesses rex )" == "claude codex pi" ]] || fail "22: fleet_backend_harnesses rex is not 'claude codex pi'"
+ok "fleet_backend_harnesses: rex -> claude codex pi; t3code, cmux, herdr, mock -> claude codex"
+
+# b. T1 (openrouter) and T0 (lmstudio) spawns through launch-worker.sh on rex
+for t in T1 T0; do
+    slug="p22-$t"
+    if [[ "$t" == T1 ]]; then s2=("${S2_T1[@]}") model="$T1_MODEL22" prov=openrouter up=fireworks key=fleet-openrouter-internal
+    else s2=("${S2_T0[@]}") model="$T0_MODEL22" prov=lmstudio up=- key=-; fi
+    out="$(lw22 "$t" "$slug" "${s2[@]}" 2>"$WORK/p22.err")" || fail "22: $t pi spawn on rex failed: $(cat "$WORK/p22.err")"
+    echo "$out" | sed 's/^/   | /' >&2
+    line22() { sed -n "s/^$1: //p" <<<"$out" | head -1; }
+    h="$(line22 handle)" wt="$(line22 worktree)"
+    [[ "$h" =~ ^rex:${UUIDP}/${UUIDP}/[0-9]+@unix://.*/fake-rex22\.sock$ ]] || fail "22: $t handle '$h'"
+    [[ "$wt" == "$RHOME22/code/.worktrees/selftest/$slug" && -d "$wt" ]] && cmp -s "$SPEC" "$wt/.agent/SPEC.md" \
+        && [[ "$(git -C "$wt" rev-parse --abbrev-ref HEAD)" == "agent/selftest-$slug" ]] || fail "22: $t worktree/spec/branch: $out"
+    for want in "control-plane: rex (explicit FLEET_BACKEND)" "backend: rex" "harness: pi" "provider: $prov" "route-model: $model"; do
+        grep -qxF "$want" <<<"$out" || fail "22: $t launch output lacks '$want': $out"
+    done
+    if [[ "$t" == T1 ]]; then want_route="upstream fireworks only, no fallbacks; key: keychain item fleet-openrouter-internal, read inside the worker"
+    else want_route="LM Studio on 127.0.0.1:1234, no key"; fi
+    [[ "$(line22 model)" == "pi/$prov/$model (rex: pi via bin/pi-worker.sh; harness pi, provider $prov, $want_route; data class internal; no permission modes in Pi; pinned)" ]] \
+        || fail "22: $t model line '$(line22 model)'"
+    line22 session | grep -q "^selftest/$slug (session:.* reporting status (Pi's own OSC 7501 reports); open it: Rex app" || fail "22: $t session line '$(line22 session)'"
+    rec="$RSTATE22/$(cut -d/ -f1 <<<"${h#rex:}")"
+    [[ -f "$rec" && "$(stat -f %Lp "$RSTATE22")" == 700 && "$(stat -f %Lp "$rec")" == 600 ]] && grep -qx "label=selftest/$slug" "$rec" \
+        && grep -qx "worktree=$wt" "$rec" && grep -qx "block=$(cut -d/ -f2 <<<"${h#rex:}")" "$rec" || fail "22: $t launch record: $(cat "$rec" 2>&1)"
+    { printf '%s\n' /usr/bin/env "${DROPS22[@]}" "${DROPS22SH[@]}" "$SB22/bin/pi-worker.sh" --client selftest --slug "$slug" --worktree "$wt" \
+        --provider "$prov" --model "$model" --upstream "$up" --key "$key" --; preamble22 "$slug" "$t" "$wt"; echo; } > "$WORK/p22.want"
+    new_argv22 "$slug" > "$WORK/p22.got"
+    cmp -s "$WORK/p22.want" "$WORK/p22.got" || fail "22: $t Rex command line:"$'\n'"$(diff "$WORK/p22.want" "$WORK/p22.got")"
+    [[ "$t" == T1 ]] && { P22_HANDLE="$h"; P22_WT="$wt"; }
+done
+[[ ! -e "$WORK/TRIPPED" && ! -e "$RHOME22/.local/state/fleet-rex" ]] || fail "22: a tripwire fired or a record went to the default state dir"
+ok "pi spawn (T1 openrouter, T0 lmstudio) via launch-worker.sh on rex: worktree + .agent/SPEC.md + branch, launch record 0700/0600, rex handle; Rex runs env (orchestrator drops) -> bin/pi-worker.sh with the route as arguments (no key) and the claude/codex preamble; model line names harness, provider, model; status from Pi's own OSC 7501"
+
+# c. claude and codex: the Rex command line exactly as at c060294
+for t in T2 X; do
+    slug="p22-cc-$t"
+    out="$(lw22 "$t" "$slug" 2>"$WORK/p22.err")" || fail "22: $t spawn on rex failed: $(cat "$WORK/p22.err")"
+    wt="$(sed -n 's/^worktree: //p' <<<"$out")"
+    WRAP22='FLEET_REX_TTY="$(tty 2>/dev/null)" || FLEET_REX_TTY=; export FLEET_REX_TTY; exec "$@"'
+    { printf '%s\n' /usr/bin/env "${DROPS22[@]}" "FLEET_REX_HOOK=$SB22/drivers/rex-status.sh" CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 \
+        /bin/sh -c "$WRAP22" fleet-rex-worker
+      if [[ "$t" == T2 ]]; then
+          printf '%s\n' claude --model "$(route_col "$SB22" T2 4)" --permission-mode auto --settings "$SB22/drivers/rex-claude-settings.json"
+          want_model="claudeAgent/$(route_col "$SB22" T2 4) (rex: claude, --permission-mode auto; pinned)"
+      else
+          printf '%s\n' codex --model "$(route_col "$SB22" X 4)" --sandbox workspace-write --ask-for-approval on-request
+          want_model="codex/$(route_col "$SB22" X 4) (rex: codex, --sandbox workspace-write --ask-for-approval on-request; pinned)"
+      fi
+      preamble22 "$slug" "$t" "$wt"; echo; } > "$WORK/p22.want"
+    new_argv22 "$slug" > "$WORK/p22.got"
+    cmp -s "$WORK/p22.want" "$WORK/p22.got" || fail "22: $t Rex command line changed from c060294:"$'\n'"$(diff "$WORK/p22.want" "$WORK/p22.got")"
+    grep -qxF "model: $want_model" <<<"$out" || fail "22: $t model line changed: $out"
+done
+grep -q '^session: .*no status reporting for codex' <<<"$out" || fail "22: codex session line changed: $out"
+ok "claude (T2) and codex (X) on rex: the command Rex runs and the model line are byte-identical to c060294; S2 not required"
+
+# d. refusals: --agent pi with any S2 variable missing, empty or inconsistent -> exit 2, nothing created
+# Straight to the driver (as launch-worker.sh calls it), with the S2 variables
+# cleared first and then set by hand: the launcher exports them itself once
+# LYS-770 lands, so a launcher run could not leave one out.
+p22_refused() {   # NAME TIER [ENV=VAL ...]
+    local name="$1" t="$2"; shift 2
+    local slug="p22-ref" calls_before recs_before rc=0 model="$T1_MODEL22"
+    [[ "$t" == T0 ]] && model="$T0_MODEL22"
+    calls_before="$(wc -l < "$RSTUB22/calls")"
+    recs_before="$(ls -A "$RSTATE22" 2>/dev/null | wc -l)"
+    rrun22 env -u FLEET_ROUTE_HARNESS -u FLEET_ROUTE_PROVIDER -u FLEET_ROUTE_UPSTREAM -u FLEET_ROUTE_KEY -u FLEET_DATA_CLASS \
+        FLEET_DRIVER_CALLER=launch-worker "$@" "$SB22/drivers/rex.sh" spawn --repo "$RREPO22" --branch "agent/selftest-$slug" \
+        --spec "$SPEC" --client selftest --slug "$slug" --tier "$t" --model "$model" --agent pi \
+        >"$WORK/p22r.out" 2>"$WORK/p22r.err" </dev/null || rc=$?
+    [[ $rc -eq 2 ]] || fail "22: refusal '$name' -> exit $rc (want 2): $(cat "$WORK/p22r.err")"
+    grep -q 'refused: .*Nothing was created' "$WORK/p22r.err" || fail "22: refusal '$name' message: $(cat "$WORK/p22r.err")"
+    if grep -q 'sk-NOT-A-NAME' "$WORK/p22r.out" "$WORK/p22r.err"; then fail "22: refusal '$name' echoed a key-like FLEET_ROUTE_KEY value"; fi
+    [[ "$(wc -l < "$RSTUB22/calls")" == "$calls_before" ]] || fail "22: refusal '$name' called rex"
+    [[ "$(ls -A "$RSTATE22" 2>/dev/null | wc -l)" == "$recs_before" && ! -s "$WORK/p22r.out" ]] || fail "22: refusal '$name' wrote a launch record or stdout"
+    no_branch22 "$slug"
+}
+for v in FLEET_ROUTE_HARNESS FLEET_ROUTE_PROVIDER FLEET_ROUTE_UPSTREAM FLEET_ROUTE_KEY FLEET_DATA_CLASS; do
+    env22=()
+    for kv in "${S2_T1[@]}"; do [[ "${kv%%=*}" == "$v" ]] || env22+=("$kv"); done
+    p22_refused "T1 without $v" T1 "${env22[@]}"
+    p22_refused "T1 with $v empty" T1 "${env22[@]}" "$v="
+done
+for v in FLEET_ROUTE_HARNESS FLEET_ROUTE_PROVIDER FLEET_ROUTE_UPSTREAM FLEET_ROUTE_KEY FLEET_DATA_CLASS; do
+    env22=()
+    for kv in "${S2_T0[@]}"; do [[ "${kv%%=*}" == "$v" ]] || env22+=("$kv"); done
+    p22_refused "T0 without $v" T0 "${env22[@]}"
+done
+p22_refused "harness claude" T1 "${S2_T1[@]}" FLEET_ROUTE_HARNESS=claude
+p22_refused "provider anthropic" T1 "${S2_T1[@]}" FLEET_ROUTE_PROVIDER=anthropic
+p22_refused "provider openai" T1 "${S2_T1[@]}" FLEET_ROUTE_PROVIDER=openai
+p22_refused "openrouter with upstream -" T1 "${S2_T1[@]}" FLEET_ROUTE_UPSTREAM=-
+p22_refused "openrouter with a metacharacter upstream" T1 "${S2_T1[@]}" 'FLEET_ROUTE_UPSTREAM=fire$(x)'
+p22_refused "openrouter with key -" T1 "${S2_T1[@]}" FLEET_ROUTE_KEY=-
+p22_refused "openrouter with a foreign keychain item" T1 "${S2_T1[@]}" FLEET_ROUTE_KEY=login
+p22_refused "openrouter with a key VALUE in FLEET_ROUTE_KEY" T1 "${S2_T1[@]}" FLEET_ROUTE_KEY=sk-NOT-A-NAME
+p22_refused "lmstudio with an upstream" T0 "${S2_T0[@]}" FLEET_ROUTE_UPSTREAM=fireworks
+p22_refused "lmstudio with a key item" T0 "${S2_T0[@]}" FLEET_ROUTE_KEY=fleet-openrouter-internal
+p22_refused "data class public" T1 "${S2_T1[@]}" FLEET_DATA_CLASS=public
+p22_refused "permission mode manual" T1 "${S2_T1[@]}" FLEET_REX_PERMISSION_MODE=manual
+ok "drivers/rex.sh spawn --agent pi refused (exit 2, nothing created, no rex call, no record, key-like value never echoed): each S2 variable missing (T1, T0) or empty, harness not pi, provider anthropic/openai, openrouter without upstream or fleet key item, lmstudio with upstream or key, unknown data class, a permission mode"
+
+# e. --agent pi on every other backend: the launcher's launchable check refuses before the driver
+SB22L="$WORK/kit22l" R22L="$WORK/rec22l"
+mkdir -p "$SB22L/bin" "$SB22L/drivers" "$SB22L/t3" "$SB22L/routing" "$R22L"
+cp "$KIT_ROOT/bin/launch-worker.sh" "$SB22L/bin/"
+cp "$KIT_ROOT/drivers/_contract.sh" "$SB22L/drivers/"
+cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB22L/t3/"
+cp "$KIT_ROOT/routing/routes.tsv" "$SB22L/routing/"
+policy_kit "$SB22L"
+for b in t3code cmux herdr rex mock; do
+    printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "%s/argv"\necho "handle: %s:rec"; echo "worktree: %s/wt"\n' "$R22L" "$b" "$R22L" > "$SB22L/drivers/$b.sh"
+done
+chmod +x "$SB22L"/bin/*.sh "$SB22L"/drivers/*.sh
+for t in T0 T1; do
+    for b in t3code cmux herdr mock; do
+        rm -f "$R22L/argv"
+        env FLEET_BACKEND="$b" "$SB22L/bin/launch-worker.sh" --client selftest --task-slug "l22-$b" --tier "$t" --spec "$SPEC" \
+            --repo "$RREPO22" --plan >"$R22L/plan" 2>/dev/null || fail "22: --plan $t on $b exited non-zero"
+        [[ "$(tail -1 "$R22L/plan")" == "launchable: no (backend $b has no pi harness yet, LYS-771)" ]] || fail "22: --plan $t on $b: $(cat "$R22L/plan")"
+        rc=0; env FLEET_BACKEND="$b" "${S2_T1[@]}" "$SB22L/bin/launch-worker.sh" --client selftest --task-slug "l22-$b" --tier "$t" \
+            --spec "$SPEC" --repo "$RREPO22" >"$R22L/out" 2>"$R22L/err" </dev/null || rc=$?
+        [[ $rc -eq 2 && ! -e "$R22L/argv" && ! -s "$R22L/out" ]] || fail "22: $t on $b: exit $rc, driver ran: $([[ -e "$R22L/argv" ]] && echo yes || echo no)"
+    done
+    env FLEET_BACKEND=rex "$SB22L/bin/launch-worker.sh" --client selftest --task-slug l22-rex --tier "$t" --spec "$SPEC" \
+        --repo "$RREPO22" --plan >"$R22L/plan" 2>/dev/null || fail "22: --plan $t on rex exited non-zero"
+    if grep -q '^launchable:' "$R22L/plan"; then fail "22: --plan $t on rex still says not launchable"; fi
+done
+no_branch22 l22-mock
+ok "T0/T1 on t3code, cmux, herdr, mock: --plan says 'launchable: no', a real launch exits 2 before the driver runs (sandbox route table, recorder drivers); on rex --plan has no launchable line"
+
+# f. fleet-ctl state / output / prompt / kill on the T1 Pi worker's handle
+ctl22() { rrun22 "$SB22/bin/fleet-ctl.sh" "$@"; }
+[[ "$(ctl22 state "$P22_HANDLE" 2>/dev/null)" == working ]] || fail "22: state of the pi worker is not working"
+P22_SID="$(cut -d/ -f1 <<<"${P22_HANDLE#rex:}")"
+python3 - "$RSTUB22/state.json" "$P22_SID" done <<'PY'
+import json, sys
+f, sid, st = sys.argv[1:]
+d = json.load(open(f)); d["sessions"][sid]["records"] = [{"state": st, "app": "pi", "msg": "selftest/p22-T1", "updated_at": "t"}]
+json.dump(d, open(f, "w"))
+PY
+[[ "$(ctl22 state "$P22_HANDLE" 2>/dev/null)" == done ]] || fail "22: Pi's root 'done' record does not read done"
+ctl22 output "$P22_HANDLE" 2>/dev/null | grep -q 'STUB-SCREEN line 3' || fail "22: output of the pi worker"
+ctl22 prompt "$P22_HANDLE" "selftest turn 22" 2>"$WORK/p22p.err" || fail "22: prompt to the pi worker: $(cat "$WORK/p22p.err")"
+grep -q 'selftest turn 22' "$RSTUB22/events" || fail "22: the prompt did not reach the pi worker's block"
+mv "$RSTATE22/$P22_SID" "$WORK/p22.rec"
+rc=0; ctl22 kill "$P22_HANDLE" 2>"$WORK/p22k.err" || rc=$?
+[[ $rc -eq 1 ]] && grep -q 'REFUSED: rex kill: no fleet launch record' "$WORK/p22k.err" || fail "22: kill without a launch record -> exit $rc: $(cat "$WORK/p22k.err")"
+rc=0; ctl22 prompt "$P22_HANDLE" "nope" 2>"$WORK/p22k.err" || rc=$?
+[[ $rc -eq 1 ]] && grep -q 'REFUSED: rex prompt: no fleet launch record' "$WORK/p22k.err" || fail "22: prompt without a launch record -> exit $rc"
+mv "$WORK/p22.rec" "$RSTATE22/$P22_SID"
+ctl22 kill "$P22_HANDLE" 2>/dev/null || fail "22: kill of the pi worker failed"
+[[ ! -e "$RSTATE22/$P22_SID" && "$(ctl22 state "$P22_HANDLE" 2>/dev/null)" == dead ]] || fail "22: after kill: record kept or state not dead"
+ok "fleet-ctl on a Pi worker's rex handle: state (working, Pi's done -> done, dead after kill), output, prompt; kill and prompt REFUSED without the launch record"
+
+# g. a Pi worker that exits during launch (LM Studio down, missing key …) is a failed launch
+echo exit > "$RSTUB22/launch.mode"
+rc=0; out="$(lw22 T0 p22-exit "${S2_T0[@]}" 2>"$WORK/p22x.err")" || rc=$?
+rm -f "$RSTUB22/launch.mode"
+[[ $rc -eq 1 ]] && grep -q '^handle: rex:' <<<"$out" && grep -q '^worktree: ' <<<"$out" || fail "22: exited pi -> exit $rc: $out"
+grep -q 'LAUNCH FAILED: the pi process in Rex session session:.* exited during launch' "$WORK/p22x.err" \
+    && grep -q 'last_exit {"exit_code":127' "$WORK/p22x.err" && grep -q 'EXIT-SCREEN-MARKER' "$WORK/p22x.err" \
+    && grep -q 'exists:  worktree' "$WORK/p22x.err" && grep -q 'bin/fleet-ctl.sh kill rex:' "$WORK/p22x.err" \
+    || fail "22: failed pi launch report: $(cat "$WORK/p22x.err")"
+ok "pi exiting during launch: exit 1 with handle + worktree on stdout, LAUNCH FAILED naming pi, last_exit, the screen tail, what exists, the kill line"
+
+# h. bin/pi-worker.sh under env -i: fake pi / security / curl / env, sandbox HOME
+PWS="$SB22/bin/pi-worker.sh"
+# The tool seam (FOLLOWUP-1 C): pi-worker.sh runs system tools from two
+# literal directories on ONE line. This sandbox copy gets that line rewritten
+# to PTOOLS22 (fake security + curl, the real sed/tr/find/readlink/python3/
+# mkdir/mv linked in). The committed file must carry the literal line exactly
+# once, and the copy must differ from it on that line only.
+PTOOLS22="$WORK/pitools22"
+mkdir -p "$PTOOLS22"
+for t in /usr/bin/sed /usr/bin/tr /usr/bin/find /usr/bin/readlink /usr/bin/python3 /bin/mkdir /bin/mv; do ln -s "$t" "$PTOOLS22/${t##*/}"; done
+[[ "$(grep -cx 'TOOL_USR=/usr/bin TOOL_BIN=/bin' "$KIT_ROOT/bin/pi-worker.sh")" == 1 ]] || fail "22: pi-worker.sh lacks the literal tool-directory line"
+if grep -nE '\$\{?(TOOL_USR|TOOL_BIN)[:}-]|(TOOL_USR|TOOL_BIN)=\$' "$KIT_ROOT/bin/pi-worker.sh" >&2; then fail "22: the tool directories can be set from outside (above)"; fi
+/usr/bin/sed -i.bak "s|^TOOL_USR=/usr/bin TOOL_BIN=/bin\$|TOOL_USR=$PTOOLS22 TOOL_BIN=$PTOOLS22|" "$PWS" && rm -f "$PWS.bak"
+[[ "$(diff "$KIT_ROOT/bin/pi-worker.sh" "$PWS" | grep -c '^[<>]')" == 2 ]] || fail "22: the sandbox pi-worker.sh differs from the kit's beyond the tool line"
+PH22="$WORK/pihome22" PB22="$WORK/pibin22" PR22="$WORK/pirec22" PSEC22="$WORK/pisec22" PX22="$WORK/piext22"
+mkdir -p "$PH22/.pi/agent" "$PB22" "$PR22" "$PSEC22" "$PX22/reviewStages" "$PX22/lysten-guardrails"
+printf '{"openrouter":{"type":"api_key","key":"GLOBAL-SENTINEL-22"}}\n' > "$PH22/.pi/agent/auth.json"
+printf '{"packages":["../../code/pi-cmux"]}\n' > "$PH22/.pi/agent/settings.json"
+PWT22="$WORK/piwt22"
+mkdir -p "$PWT22/.agent"
+cp "$SPEC" "$PWT22/.agent/SPEC.md"
+echo "# repo context 22" > "$PWT22/AGENTS.md"
+PWT22="$(cd "$PWT22" && pwd -P)"
+CANARY22="sk-or-CANARY-22-$$-a9f3"
+printf '%s\n' "$CANARY22" > "$PSEC22/fleet-openrouter-internal"
+CANARY_SHA22="$(printf '%s' "$CANARY22" | shasum | cut -c1-16)"
+cat > "$PB22/pi" <<'EOF'
+#!/bin/sh
+# fake pi: argv, cwd, environment (any OPENROUTER_API_KEY only as a hash), the
+# process table, then exit 0
+: > "$PIREC/argv"
+for a in "$@"; do printf '%s\n' "$a" >> "$PIREC/argv"; done
+pwd -P > "$PIREC/cwd"
+/usr/bin/env | /usr/bin/sed 's/^OPENROUTER_API_KEY=.*$/OPENROUTER_API_KEY=<redacted>/' | LC_ALL=C /usr/bin/sort > "$PIREC/env"
+if [ -n "${OPENROUTER_API_KEY+x}" ]; then printf '%s' "$OPENROUTER_API_KEY" | /usr/bin/shasum | /usr/bin/cut -c1-16 > "$PIREC/key-sha"; fi
+/bin/ps -axww -o args= > "$PIREC/ps" 2>/dev/null
+exit 0
+EOF
+cat > "$PTOOLS22/security" <<'EOF'
+#!/bin/sh
+# fake macOS security: the item's fixture file, if any
+echo "$*" >> "$PIREC/security-calls"
+[ "$1" = find-generic-password ] && [ "$2" = -s ] && [ -f "$PISEC/$3" ] && { cat "$PISEC/$3"; exit 0; }
+exit 44
+EOF
+cat > "$PTOOLS22/curl" <<'EOF'
+#!/bin/sh
+# fake curl for the LM Studio probe: FAKE_LMS = listed | other | down
+echo "$*" >> "$PIREC/curl-calls"
+case "${FAKE_LMS:-down}" in
+    listed) echo '{"data":[{"id":"text-embedding-x"},{"id":"qwen3-coder-next-mlx"}]}' ;;
+    other)  echo '{"data":[{"id":"some-other-model"}]}' ;;
+    *)      echo "curl: (7) Failed to connect to 127.0.0.1 port 1234" >&2; exit 7 ;;
+esac
+EOF
+cat > "$PB22/env" <<'EOF'
+#!/bin/sh
+printf '%s\n' "$@" >> "$PIREC/env-argv"
+exec /usr/bin/env "$@"
+EOF
+chmod +x "$PB22"/* "$PTOOLS22/security" "$PTOOLS22/curl"
+PIAD22="$PH22/.local/state/fleet-pi-worker/selftest/pw22"
+pi22_snap() { ( cd "$PH22/.pi" && find . -print | LC_ALL=C sort && find . -type f -exec shasum {} \; | LC_ALL=C sort ); }
+PISNAP22="$(pi22_snap)"
+pi22_same() { [[ "$(pi22_snap)" == "$PISNAP22" ]] || fail "22: $1: \$HOME/.pi in the sandbox HOME changed"; }
+pi22_reset() { rm -rf "$PR22" && mkdir -p "$PR22"; }
+# pw22 [VAR=value ...] -- ROUTE-ARGS... — pi-worker.sh under env -i
+pw22() {
+    local envs=()
+    while [[ $# -gt 0 && "$1" != -- ]]; do envs+=("$1"); shift; done
+    [[ "${1:-}" == -- ]] && shift
+    env -i HOME="$PH22" PATH="$PB22:/usr/bin:/bin" TMPDIR="$WORK" PIREC="$PR22" PISEC="$PSEC22" \
+        FLEET_PI_EXTENSIONS="$PX22" "${envs[@]+"${envs[@]}"}" "$PWS" "$@"
+}
+PW_T1=(--client selftest --slug pw22 --worktree "$PWT22" --provider openrouter --model "$T1_MODEL22" --upstream fireworks --key fleet-openrouter-internal)
+PW_T0=(--client selftest --slug pw22 --worktree "$PWT22" --provider lmstudio --model "$T0_MODEL22" --upstream - --key -)
+PW_PROMPT="$(preamble22 pw22 T1 "$PWT22")"
+argv22_after() { awk -v f="$1" 'p { print; exit } $0 == f { p = 1 }' "$PR22/argv"; }
+# no_canary22 WHERE — the key is in no file under $WORK (but its fixture) and no output file
+no_canary22() {
+    local hit
+    hit="$(grep -rlF -- "$CANARY22" "$WORK" 2>/dev/null | grep -v "^$PSEC22/" || true)"
+    [[ -z "$hit" ]] || fail "22: $1: the key is written in: $hit"
+}
+
+# h1. openrouter launch: key from the keychain in pi's environment only; pinned upstream
+pi22_reset
+rc=0; pw22 -- "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+[[ $rc -eq 0 && -s "$PR22/argv" ]] || fail "22: pi-worker openrouter launch -> exit $rc: $(cat "$WORK/pw22.err")"
+[[ "$(cat "$PR22/key-sha" 2>/dev/null)" == "$CANARY_SHA22" ]] || fail "22: pi did not get the keychain key in OPENROUTER_API_KEY"
+[[ "$(cat "$PR22/security-calls")" == "find-generic-password -s fleet-openrouter-internal -w" ]] || fail "22: keychain lookup: $(cat "$PR22/security-calls")"
+[[ ! -e "$PR22/curl-calls" ]] || fail "22: the openrouter route probed LM Studio"
+if grep -qF -- "$CANARY22" "$PR22/argv" "$PR22/ps" "$WORK/pw22.out" "$WORK/pw22.err" "$PR22/env-argv" 2>/dev/null; then
+    fail "22: the key appeared in pi's argv, a process argument (ps), env's argv or the output"
+fi
+[[ ! -e "$PR22/env-argv" ]] || fail "22: pi-worker ran env (a VAR=… argument list): $(cat "$PR22/env-argv")"
+no_canary22 "openrouter launch"
+printf '%s\n' --agent-dir "$PIAD22" --provider openrouter --model "$T1_MODEL22" --no-mcp --no-skills --no-prompt-templates \
+    --no-context-files --no-approve --name selftest/pw22 --append-system-prompt "$SB22/pi/worker/APPEND_SYSTEM.md" \
+    --append-system-prompt "$PWT22/AGENTS.md" -- "$PW_PROMPT" > "$WORK/pw22.want"
+cmp -s "$WORK/pw22.want" "$PR22/argv" || fail "22: pi argv:"$'\n'"$(diff "$WORK/pw22.want" "$PR22/argv")"
+[[ "$(cat "$PR22/cwd")" == "$PWT22" ]] || fail "22: pi cwd $(cat "$PR22/cwd")"
+grep -qx "PI_CODING_AGENT_DIR=$PIAD22" "$PR22/env" && grep -qx PI_PROGRAM_STATUS=1 "$PR22/env" && grep -qx PI_OFFLINE=1 "$PR22/env" \
+    || fail "22: pi env lacks PI_CODING_AGENT_DIR / PI_PROGRAM_STATUS / PI_OFFLINE"
+python3 - "$PIAD22/models.json" "$PIAD22/settings.json" "$PX22" <<'PY' || fail "22: materialised models.json / settings.json"
+import json, sys
+m = json.load(open(sys.argv[1])); s = json.load(open(sys.argv[2])); ext = sys.argv[3]
+assert list(m["providers"]) == ["openrouter"], m
+r = m["providers"]["openrouter"]["compat"]["openRouterRouting"]
+assert r == {"only": ["fireworks"], "allow_fallbacks": False}, r
+assert s["packages"] == [ext + "/reviewStages", ext + "/lysten-guardrails"], s["packages"]
+assert s["extensions"] == [] and s["skills"] == [], s
+PY
+if grep -qiE 'hindsight|cmux|subagents|mcpServers' "$PIAD22/settings.json" "$PIAD22/models.json" "$KIT_ROOT/pi/worker"/*.json; then
+    fail "22: the worker profile names hindsight / cmux / subagents / an MCP server"
+fi
+[[ ! -e "$PIAD22/mcp.json" && -z "$(find "$PIAD22" -name '.*.tmp.*')" ]] || fail "22: agent dir has an mcp.json or a temp file"
+[[ "$(stat -f %Lp "$PIAD22")" == 700 ]] || fail "22: agent dir is not 0700"
+pi22_same "openrouter launch"
+ok "pi-worker openrouter: keychain item fleet-openrouter-internal read in-process, key only in pi's environment (not in pi's argv, ps, env's argv, any file, any output); models.json pins only [fireworks] + allow_fallbacks false; pinned --provider/--model, --no-mcp/--no-skills/--no-context-files/--no-approve, worker prompt + the repo's AGENTS.md, the preamble; ~/.pi untouched"
+
+# h2. xtrace: bash -x and an inherited SHELLOPTS=xtrace never print the key
+for mode in bashx shellopts; do
+    pi22_reset
+    rc=0
+    if [[ "$mode" == bashx ]]; then
+        env -i HOME="$PH22" PATH="$PB22:/usr/bin:/bin" TMPDIR="$WORK" PIREC="$PR22" PISEC="$PSEC22" FLEET_PI_EXTENSIONS="$PX22" \
+            /bin/bash -x "$PWS" "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw22x.out" 2>"$WORK/pw22x.err" || rc=$?
+    else
+        pw22 SHELLOPTS=xtrace -- "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw22x.out" 2>"$WORK/pw22x.err" || rc=$?
+    fi
+    [[ $rc -eq 0 && "$(cat "$PR22/key-sha" 2>/dev/null)" == "$CANARY_SHA22" ]] || fail "22: $mode launch -> exit $rc: $(cat "$WORK/pw22x.err")"
+    grep -q 'set +x' "$WORK/pw22x.err" || fail "22: $mode: xtrace was not on at all (the check proves nothing)"
+    if grep -qF -- "$CANARY22" "$WORK/pw22x.out" "$WORK/pw22x.err"; then fail "22: $mode: the key was printed"; fi
+    no_canary22 "$mode"
+done
+ok "pi-worker under bash -x and SHELLOPTS=xtrace: tracing switched off before the key exists; the key is never printed"
+
+# h3. keychain item: unknown name refused, missing item -> exit 1 before pi, nothing created
+pi22_reset; rm -rf "$PH22/.local"
+rc=0; pw22 -- "${PW_T1[@]/fleet-openrouter-internal/login}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+[[ $rc -eq 2 && ! -e "$PR22/argv" && ! -e "$PR22/security-calls" && ! -e "$PH22/.local" ]] && grep -q "REFUSED: keychain item 'login' is not a fleet key item" "$WORK/pw22.err" \
+    || fail "22: unknown keychain item -> exit $rc: $(cat "$WORK/pw22.err")"
+rc=0; pw22 -- "${PW_T1[@]/fleet-openrouter-internal/fleet-openrouter-confidential}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+[[ $rc -eq 1 && ! -e "$PR22/argv" && ! -e "$PH22/.local" && "$(wc -l < "$WORK/pw22.err" | tr -d ' ')" == 1 ]] \
+    && grep -q 'keychain item fleet-openrouter-confidential is missing or empty' "$WORK/pw22.err" \
+    && grep -qx 'find-generic-password -s fleet-openrouter-confidential -w' "$PR22/security-calls" || fail "22: missing keychain item -> exit $rc: $(cat "$WORK/pw22.err")"
+pi22_same "keychain refusals"
+ok "pi-worker keychain: an item outside S3 is refused (exit 2) without calling security; a missing fleet item -> exit 1, one line, pi not run, nothing created"
+
+# h4. lmstudio: never the keychain, no provider key variable reaches pi, the server must list the model
+pi22_reset; rm -rf "$PH22/.local"
+rc=0; pw22 FAKE_LMS=listed OPENROUTER_API_KEY=sk-inherited-22 ANTHROPIC_API_KEY=a-22 OPENAI_API_KEY=o-22 GH_TOKEN=g-22 \
+    AWS_SECRET_ACCESS_KEY=w-22 HF_TOKEN=h-22 -- "${PW_T0[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+[[ $rc -eq 0 && -s "$PR22/argv" ]] || fail "22: lmstudio launch -> exit $rc: $(cat "$WORK/pw22.err")"
+[[ ! -e "$PR22/security-calls" ]] || fail "22: the lmstudio route called security: $(cat "$PR22/security-calls")"
+[[ ! -e "$PR22/key-sha" ]] || fail "22: OPENROUTER_API_KEY reached pi on the lmstudio route"
+if grep -E '^[A-Z0-9_]*(_API_KEY|_TOKEN|_SECRET_ACCESS_KEY|_ACCESS_KEY_ID)=|^(OPENROUTER|ANTHROPIC|OPENAI|AWS)_' "$PR22/env" >&2; then
+    fail "22: a provider key variable reached pi on the lmstudio route (above)"
+fi
+grep -q '127.0.0.1:1234/v1/models' "$PR22/curl-calls" || fail "22: LM Studio probe URL: $(cat "$PR22/curl-calls")"
+[[ "$(argv22_after --provider)" == lmstudio && "$(argv22_after --model)" == "$T0_MODEL22" ]] || fail "22: lmstudio pi argv: $(tr '\n' ' ' < "$PR22/argv")"
+python3 - "$PIAD22/models.json" "$T0_MODEL22" <<'PY' || fail "22: lmstudio models.json"
+import json, sys
+m = json.load(open(sys.argv[1]))
+assert list(m["providers"]) == ["lmstudio"], m
+p = m["providers"]["lmstudio"]
+assert p["baseUrl"] == "http://127.0.0.1:1234/v1" and p["api"] == "openai-completions" and p["models"] == [{"id": sys.argv[2]}], p
+assert not p["apiKey"].startswith(("$", "!")) and "sk-" not in p["apiKey"], p
+PY
+for lms in down other; do
+    pi22_reset; rm -rf "$PH22/.local"
+    rc=0; pw22 FAKE_LMS="$lms" -- "${PW_T0[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+    if [[ "$lms" == down ]]; then want='LM Studio is not answering at http://127.0.0.1:1234/v1 — start it with: lms server start'
+    else want="LM Studio at http://127.0.0.1:1234/v1 does not list model $T0_MODEL22"; fi
+    [[ $rc -eq 1 && ! -e "$PR22/argv" && ! -e "$PR22/security-calls" && ! -e "$PH22/.local" && "$(wc -l < "$WORK/pw22.err" | tr -d ' ')" == 1 ]] \
+        && grep -qF "$want" "$WORK/pw22.err" || fail "22: LM Studio $lms -> exit $rc: $(cat "$WORK/pw22.err")"
+done
+pi22_same "lmstudio"
+ok "pi-worker lmstudio: security never called, no provider key variable reaches pi (inherited OPENROUTER/ANTHROPIC/OPENAI/AWS/GH/HF dropped), models.json = 127.0.0.1:1234 + the pinned model; server down or model unlisted -> exit 1, one line (lms server start / load), pi not run, nothing created"
+
+# h5. environment scrub on the openrouter route: caller PI_* / CMUX_* / inherited key never reach pi
+pi22_reset
+rc=0; pw22 PI_CODING_AGENT_DIR="$PH22/.pi/agent" PI_CMUX_ROLE=worker PI_CODING_AGENT_SESSION_DIR="$PH22/.pi/agent/sessions" \
+    CMUX_WORKSPACE_ID=stale-ws CMUX_SURFACE_ID=stale-sf OPENROUTER_API_KEY=sk-inherited-NOT-THIS CLAUDECODE=1 FLEET_DRIVER_CALLER=launch-worker \
+    REX_SESSION=session:keep REX_BLOCK=block:keep -- "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+[[ $rc -eq 0 ]] || fail "22: scrub launch -> exit $rc: $(cat "$WORK/pw22.err")"
+grep -qx "PI_CODING_AGENT_DIR=$PIAD22" "$PR22/env" || fail "22: caller PI_CODING_AGENT_DIR reached pi: $(grep PI_CODING_AGENT_DIR "$PR22/env")"
+if grep -E '^(PI_CMUX_|PI_CODING_AGENT_SESSION_DIR=|CMUX_|CLAUDECODE=|FLEET_DRIVER_CALLER=)' "$PR22/env" >&2; then fail "22: a scrubbed variable reached pi (above)"; fi
+[[ "$(cat "$PR22/key-sha")" == "$CANARY_SHA22" ]] || fail "22: the inherited OPENROUTER_API_KEY reached pi instead of the keychain item's key"
+grep -qx 'REX_SESSION=session:keep' "$PR22/env" || fail "22: REX_SESSION did not pass through"
+pi22_same "scrub"
+ok "pi-worker scrub: caller PI_CODING_AGENT_DIR replaced by the worker's, PI_CMUX_ROLE / PI_CODING_AGENT_SESSION_DIR / CMUX_* / CLAUDECODE / FLEET_DRIVER_CALLER dropped, an inherited OPENROUTER_API_KEY replaced by the route's keychain key; REX_* kept"
+
+# h6. agent dir refusals (exit 2, one line, nothing created, pi not run)
+ln -s "$PH22/.pi" "$PH22/pilink22"
+pw22_refused() {   # NAME VAR=... (pre-launch state: no agent dir)
+    local name="$1"; shift
+    pi22_reset; rm -rf "$PH22/.local" "$WORK/pw22-new"
+    local rc=0; pw22 FAKE_LMS=listed "$@" -- "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw22r.out" 2>"$WORK/pw22r.err" || rc=$?
+    [[ $rc -eq 2 && "$(wc -l < "$WORK/pw22r.err" | tr -d ' ')" == 1 ]] && grep -q REFUSED "$WORK/pw22r.err" \
+        || fail "22: refusal '$name' -> exit $rc: $(cat "$WORK/pw22r.err")"
+    [[ ! -e "$PR22/argv" && ! -e "$PR22/security-calls" && ! -e "$PH22/.local" && ! -e "$WORK/pw22-new" ]] || fail "22: refusal '$name': pi/security ran or something was created"
+    pi22_same "$name"
+}
+pw22_refused "worker home inside ~/.pi" FLEET_PI_WORKER_HOME="$PH22/.pi/agent"
+pw22_refused "worker home inside ~/.PI (case)" FLEET_PI_WORKER_HOME="$PH22/.PI"
+pw22_refused "worker home = ~/.pi via a symlink" FLEET_PI_WORKER_HOME="$PH22/pilink22"
+pw22_refused "worker home inside the kit" FLEET_PI_WORKER_HOME="$SB22/state"
+pw22_refused "worker home inside the worktree" FLEET_PI_WORKER_HOME="$PWT22/.pi-state"
+pw22_refused "worker home inside the orchestrator's agent dir" FLEET_PI_WORKER_HOME="$PH22/.local/state/fleet-pi-orchestrator"
+pw22_refused "worker home relative" FLEET_PI_WORKER_HOME=pw22-new
+pw22_refused "worker home with .." FLEET_PI_WORKER_HOME="$WORK/pw22-new/../pihome22/.pi"
+mkdir -p "$WORK/pw22-dangling-target-parent"
+ln -s "$WORK/pw22-dangling-target-parent/nothing" "$WORK/pw22-dangle"
+pw22_refused "worker home through a dangling symlink" FLEET_PI_WORKER_HOME="$WORK/pw22-dangle/x"
+# symlink inside an existing agent dir
+pi22_reset; mkdir -p "$PIAD22/sessions"; ln -s "$PH22/.pi/agent" "$PIAD22/sessions/escape"
+rc=0; pw22 -- "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw22r.out" 2>"$WORK/pw22r.err" || rc=$?
+[[ $rc -eq 2 && ! -e "$PR22/argv" && ! -e "$PR22/security-calls" ]] && grep -q 'REFUSED: symlink inside the agent dir' "$WORK/pw22r.err" \
+    || fail "22: symlink inside the agent dir -> exit $rc: $(cat "$WORK/pw22r.err")"
+rm -f "$PIAD22/sessions/escape"
+pi22_same "agent dir refusals"
+grep -q 'GLOBAL-SENTINEL-22' "$PH22/.pi/agent/auth.json" || fail "22: the global auth.json sentinel changed"
+ok "pi-worker agent dir refusals (exit 2, one line, nothing created, no keychain read, pi not run): inside ~/.pi, its case variant, ~/.pi via a symlink, inside the kit, the worktree, the orchestrator's agent dir; relative, '..', a dangling symlink; a symlink inside an existing agent dir; sandbox ~/.pi byte-identical"
+
+# h7. --plan: no keychain, no server, nothing created, pi not run
+for route in T1 T0; do
+    pi22_reset; rm -rf "$PH22/.local"
+    if [[ "$route" == T1 ]]; then args=("${PW_T1[@]}"); else args=("${PW_T0[@]}"); fi
+    rc=0; pw22 FAKE_LMS=listed -- --plan "${args[@]}" -- "$PW_PROMPT" >"$WORK/pw22p.out" 2>"$WORK/pw22p.err" || rc=$?
+    [[ $rc -eq 0 ]] || fail "22: --plan $route -> exit $rc: $(cat "$WORK/pw22p.err")"
+    [[ ! -e "$PR22/argv" && ! -e "$PR22/security-calls" && ! -e "$PR22/curl-calls" && ! -e "$PH22/.local" ]] \
+        || fail "22: --plan $route ran pi / security / curl or created the agent dir"
+    grep -qx "agent-dir: $PIAD22 (created at launch; settings.json + models.json rewritten from $SB22/pi/worker each launch, sessions kept)" "$WORK/pw22p.out" \
+        || fail "22: --plan $route agent-dir line: $(cat "$WORK/pw22p.out")"
+done
+grep -q '^lmstudio: http://127.0.0.1:1234/v1' "$WORK/pw22p.out" && grep -q '^key: none' "$WORK/pw22p.out" || fail "22: --plan T0 output: $(cat "$WORK/pw22p.out")"
+pi22_same "--plan"
+ok "pi-worker --plan (openrouter and lmstudio): exit 0, no keychain read, no LM Studio probe, nothing created, pi not run"
+
+# h8. FOLLOWUP-1 A: the lmstudio route never goes through a proxy; openrouter keeps the caller's proxy
+PROXY22=(HTTP_PROXY=http://proxy.invalid:3128 http_proxy=http://proxy.invalid:3128 HTTPS_PROXY=http://proxy.invalid:3128
+         ALL_PROXY=socks5://proxy.invalid:1080 FTP_PROXY=http://proxy.invalid:21 NO_PROXY=example.com no_proxy=example.com)
+pi22_reset
+rc=0; pw22 FAKE_LMS=listed "${PROXY22[@]}" -- "${PW_T0[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+[[ $rc -eq 0 && -s "$PR22/argv" ]] || fail "22: lmstudio with proxies -> exit $rc: $(cat "$WORK/pw22.err")"
+[[ "$(grep -iE '^[a-z_]*_proxy=' "$PR22/env")" == "NO_PROXY=127.0.0.1,localhost"$'\n'"no_proxy=127.0.0.1,localhost" ]] \
+    || fail "22: lmstudio proxy variables reaching pi: $(grep -iE '^[a-z_]*_proxy=' "$PR22/env" | tr '\n' ' ')"
+pi22_reset
+rc=0; pw22 "${PROXY22[@]}" -- "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+[[ $rc -eq 0 ]] || fail "22: openrouter with proxies -> exit $rc: $(cat "$WORK/pw22.err")"
+for kv in "${PROXY22[@]}"; do grep -qxF "$kv" "$PR22/env" || fail "22: openrouter route changed proxy variable $kv"; done
+pw22 -- --plan "${PW_T0[@]}" -- "$PW_PROMPT" >"$WORK/pw22p0.out" 2>/dev/null || true
+pw22 -- --plan "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw22p1.out" 2>/dev/null || true
+grep -q '^proxy: every \*_PROXY / \*_proxy variable unset; NO_PROXY=no_proxy=127.0.0.1,localhost' "$WORK/pw22p0.out" \
+    && grep -q '^proxy: inherited proxy variables kept' "$WORK/pw22p1.out" || fail "22: --plan proxy lines: $(cat "$WORK/pw22p0.out" "$WORK/pw22p1.out")"
+ok "pi-worker proxies: lmstudio drops HTTP(S)/ALL/FTP_PROXY in both cases and a hostile NO_PROXY, sets NO_PROXY=no_proxy=127.0.0.1,localhost; openrouter keeps every proxy variable as inherited; --plan says which"
+
+# h9. FOLLOWUP-1 B: an inherited BASH_ENV that turns tracing back on never prints the key
+printf "trap 'set -x' DEBUG\n" > "$WORK/bashenv22"
+pi22_reset
+rc=0; pw22 BASH_ENV="$WORK/bashenv22" ENV="$WORK/bashenv22" PS4='+TRACE22 ' -- "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw22x.out" 2>"$WORK/pw22x.err" || rc=$?
+[[ $rc -eq 0 && "$(cat "$PR22/key-sha" 2>/dev/null)" == "$CANARY_SHA22" ]] || fail "22: BASH_ENV launch -> exit $rc: $(cat "$WORK/pw22x.err")"
+grep -q '^+TRACE22 ' "$WORK/pw22x.err" || fail "22: the BASH_ENV trap never switched tracing on (the check proves nothing)"
+if grep -qF -- "$CANARY22" "$WORK/pw22x.out" "$WORK/pw22x.err"; then fail "22: BASH_ENV trap: the key was printed"; fi
+if grep -E '^(BASH_ENV|ENV|PS4|BASH_XTRACEFD|SHELLOPTS|BASHOPTS)=' "$PR22/env" >&2; then fail "22: a shell start-up variable reached pi (above)"; fi
+no_canary22 "BASH_ENV"
+ok "pi-worker with BASH_ENV='trap set -x DEBUG' (+ ENV, PS4): traps cleared and tracing off before the key exists, key never printed; BASH_ENV/ENV/PS4/SHELLOPTS/BASHOPTS never reach pi; the driver's pi launch line drops all six (section 22 b)"
+
+# h10. FOLLOWUP-1 C: tools by absolute path; pi only from absolute PATH entries, never from the worktree
+PWT22C="$WORK/piwt22c"
+mkdir -p "$PWT22C/.agent" "$PWT22C/bin"
+cp "$SPEC" "$PWT22C/.agent/SPEC.md"
+PWT22C="$(cd "$PWT22C" && pwd -P)"
+for t in security curl pi sed tr find python3 mkdir mv readlink; do
+    for d in "$PWT22C" "$PWT22C/bin"; do
+        printf '#!/bin/sh\ntouch "$PIREC/WT-RAN-%s"\nexit 0\n' "$t" > "$d/$t"; chmod +x "$d/$t"
+    done
+done
+PW_T1C=("${PW_T1[@]/$PWT22/$PWT22C}") PW_T0C=("${PW_T0[@]/$PWT22/$PWT22C}")
+pwc22() { ( cd "$PWT22C" && pw22 "$@" ); }   # Rex starts the worker in its worktree
+wt_ran22() { ls "$PR22" | grep '^WT-RAN-' || true; }
+pi22_reset
+rc=0; pwc22 PATH=".:$PB22:/usr/bin:/bin" -- "${PW_T1C[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+[[ $rc -eq 2 && ! -e "$PR22/argv" && ! -e "$PR22/security-calls" && -z "$(wt_ran22)" ]] && grep -q "REFUSED: PATH entry '.'" "$WORK/pw22.err" \
+    || fail "22: PATH starting with . -> exit $rc, ran: $(wt_ran22) $(cat "$WORK/pw22.err")"
+pi22_reset
+rc=0; pwc22 PATH="$PWT22C/bin:$PB22:/usr/bin:/bin" -- "${PW_T1C[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+[[ $rc -eq 2 && ! -e "$PR22/argv" && -z "$(wt_ran22)" ]] && grep -q "REFUSED: pi resolves to $PWT22C/bin/pi, inside the worktree" "$WORK/pw22.err" \
+    || fail "22: pi inside the worktree -> exit $rc, ran: $(wt_ran22) $(cat "$WORK/pw22.err")"
+pi22_reset
+rc=0; pwc22 PATH="$PB22::/usr/bin:/bin" -- "${PW_T1C[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+[[ $rc -eq 0 && "$(cat "$PR22/key-sha" 2>/dev/null)" == "$CANARY_SHA22" && -z "$(wt_ran22)" ]] \
+    || fail "22: pi found before an empty entry -> exit $rc, ran: $(wt_ran22) $(cat "$WORK/pw22.err")"
+for args in T1 T0; do
+    pi22_reset
+    if [[ "$args" == T1 ]]; then a=("${PW_T1C[@]}"); else a=("${PW_T0C[@]}"); fi
+    rc=0; pwc22 FAKE_LMS=listed PATH="$PB22:.:bin:/usr/bin:/bin" -- "${a[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+    [[ $rc -eq 0 && -s "$PR22/argv" && -z "$(wt_ran22)" ]] || fail "22: $args with . and bin on PATH after pi -> exit $rc, worktree tools ran: $(wt_ran22) $(cat "$WORK/pw22.err")"
+    [[ "$args" == T0 ]] && { [[ -s "$PR22/curl-calls" ]] || fail "22: T0 probe did not use the tool-dir curl"; }
+    [[ "$args" == T1 ]] && { [[ -s "$PR22/security-calls" ]] || fail "22: T1 did not use the tool-dir security"; }
+done
+ok "pi-worker tools: security/curl/sed/tr/find/python3/mkdir/mv/readlink from the literal tool line only (a worktree full of them, '.' and 'bin' on PATH -> none ran); pi refused when '.' precedes it on PATH or it lies in the worktree; the seam is one literal line in the committed file"
+
+# h11. FOLLOWUP-1 D: a stored credential in the agent dir is refused, never shown or changed
+for f in auth.json mcp-auth.json; do
+    pi22_reset; rm -rf "$PIAD22"; mkdir -p "$PIAD22"
+    printf '{"openrouter":{"type":"api_key","key":"STORED-SECRET-22"}}\n' > "$PIAD22/$f"
+    cp "$PIAD22/$f" "$WORK/auth22.before"
+    rc=0; pw22 -- "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+    [[ $rc -eq 2 && ! -e "$PR22/argv" && ! -e "$PR22/security-calls" && "$(wc -l < "$WORK/pw22.err" | tr -d ' ')" == 1 ]] \
+        && grep -qF "$PIAD22/$f holds stored credentials" "$WORK/pw22.err" || fail "22: stored $f -> exit $rc: $(cat "$WORK/pw22.err")"
+    if grep -q STORED-SECRET-22 "$WORK/pw22.out" "$WORK/pw22.err"; then fail "22: the stored $f content was printed"; fi
+    cmp -s "$WORK/auth22.before" "$PIAD22/$f" || fail "22: $f was changed"
+done
+for content in '' $' { \n } \n'; do
+    pi22_reset; rm -rf "$PIAD22"; mkdir -p "$PIAD22"
+    printf '%s' "$content" > "$PIAD22/auth.json"; printf '%s' "$content" > "$PIAD22/mcp-auth.json"
+    rc=0; pw22 -- "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw22.out" 2>"$WORK/pw22.err" || rc=$?
+    [[ $rc -eq 0 && -s "$PR22/argv" ]] || fail "22: auth.json '$content' -> exit $rc: $(cat "$WORK/pw22.err")"
+    printf '%s' "$content" | cmp -s - "$PIAD22/auth.json" || fail "22: an empty/{} auth.json was rewritten"
+done
+rm -rf "$PIAD22"
+ok "pi-worker auth.json / mcp-auth.json with a credential -> exit 2, one line naming the file, content never printed, file byte-identical, no keychain read, pi not run; empty and {} (with whitespace) -> launch proceeds"
+
+# h12. FOLLOWUP-1 E: <client>/<slug> nest, so no two tasks share an agent dir; dot names refused
+ad22() { pw22 -- --plan --client "$1" --slug "$2" --worktree "$PWT22" --provider lmstudio --model "$T0_MODEL22" --upstream - --key - -- x 2>/dev/null \
+    | sed -n 's/^agent-dir: \([^ ]*\) .*/\1/p'; }
+A22="$(ad22 a--b c)" B22="$(ad22 a b--c)"
+[[ -n "$A22" && -n "$B22" && "$A22" != "$B22" && "$A22" == "$PH22/.local/state/fleet-pi-worker/a--b/c" && "$B22" == "$PH22/.local/state/fleet-pi-worker/a/b--c" ]] \
+    || fail "22: colliding pairs: '$A22' vs '$B22'"
+for bad in "client ." "client .." "client .hidden" "slug ." "slug .." "slug .x" "client a/b"; do
+    set -- $bad
+    if [[ "$1" == client ]]; then c="$2" sl=ok; else c=ok sl="$2"; fi
+    rc=0; pw22 -- --plan --client "$c" --slug "$sl" --worktree "$PWT22" --provider lmstudio --model m --upstream - --key - -- x >/dev/null 2>"$WORK/pw22.err" || rc=$?
+    [[ $rc -eq 2 ]] && grep -q 'no leading dot' "$WORK/pw22.err" || fail "22: --$1 '$2' -> exit $rc: $(cat "$WORK/pw22.err")"
+done
+set --
+pi22_same "FOLLOWUP-1"
+ok "pi-worker agent dir <client>/<slug>: a--b/c and a/b--c differ; '.', '..', a leading dot or a '/' in client or slug -> exit 2"
+
+echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker) verified" >&2

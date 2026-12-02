@@ -1,0 +1,22 @@
+{
+  "$schema": "https://pi.dev/schemas/settings.schema.json",
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 16384,
+    "keepRecentTokens": 20000
+  },
+  "retry": {
+    "enabled": true,
+    "maxRetries": 3,
+    "baseDelayMs": 2000,
+    "provider": {
+      "maxRetryDelayMs": 60000
+    }
+  },
+  "packages": [
+    "@FLEET_PI_EXTENSIONS@/reviewStages",
+    "@FLEET_PI_EXTENSIONS@/lysten-guardrails"
+  ],
+  "extensions": [],
+  "skills": []
+}

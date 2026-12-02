@@ -143,6 +143,18 @@ many T0–T2 subtasks — re-score each subtask individually.
    (`~/.local/state/fleet-rex/<session>`); `REFUSED` means the handle does
    not name a session this driver launched — never hand-build a handle.
    `kill` closes the worker's block, not blocks others added to its session.
+   Pi workers (T0, T1, T1C; LYS-771) launch only on the Rex backend, the
+   same way: Rex runs `bin/pi-worker.sh`, which pins the model, reads the
+   OpenRouter key from the route's keychain item inside the worker (T1/T1C,
+   upstream pinned, no fallbacks) or requires LM Studio to answer on
+   `127.0.0.1:1234` with the model loaded (T0; it never starts LM Studio).
+   T0 keeps model inference on this Mac, but a Pi worker's own shell
+   commands still have network access, so "restricted" is not enforced
+   against what the worker itself runs.
+   Pi reports its own OSC 7501 status, so `state` reads as for claude.
+   Pi has no permission prompts and nothing denies a push: verify the
+   branch was not pushed. A launch that fails with an LM Studio or
+   missing-keychain-item line is Zach's to fix; record it and stop.
 3. Verify — when a worker reports done (or its thread goes idle), run the
    repo's gates.sh in the worktree yourself. Trust the worker's claim of
    green gates only after reproducing it.
@@ -175,9 +187,9 @@ many T0–T2 subtasks — re-score each subtask individually.
 - Worker output: `.agent/SUMMARY.md` at the worktree root — what changed,
   gate results, assumptions encountered beyond the spec, and (client work)
   the drafted share-with-client message.
-- T0/T1 (pi) workers always run in cmux panes (pi is not a T3 harness)
-  with `PI_CMUX_ROLE=worker` and `PI_CMUX_AGENT_ID={client-slug}/{task-slug}`;
-  read their status from `$TMPDIR/pi-fleet`.
+- T0/T1/T1C (pi) workers launch only through `launch-worker.sh` on the
+  rex backend (`bin/pi-worker.sh` in their Rex session); no other backend
+  and no manual path launches pi.
 
 ## Cloud backend (not a local driver)
 

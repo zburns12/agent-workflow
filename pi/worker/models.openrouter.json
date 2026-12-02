@@ -1,0 +1,13 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "openrouter": {
+      "compat": {
+        "openRouterRouting": {
+          "only": ["@FLEET_PI_UPSTREAM@"],
+          "allow_fallbacks": false
+        }
+      }
+    }
+  }
+}

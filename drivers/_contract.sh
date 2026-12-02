@@ -19,6 +19,11 @@
 #       own default-branch rule). A is the agent CLI / provider instance,
 #       derived from the tier's harness in routing/routes.tsv (claude ->
 #       claudeAgent, codex -> codex, pi -> pi), M the route's pinned model.
+#       `--agent pi` (rex only, LYS-771) also needs the route in the
+#       environment from bin/launch-worker.sh: FLEET_ROUTE_HARNESS,
+#       FLEET_ROUTE_PROVIDER, FLEET_ROUTE_UPSTREAM, FLEET_ROUTE_KEY (a keychain
+#       item NAME, never a key) and FLEET_DATA_CLASS; drivers/rex.sh refuses a
+#       pi spawn (exit 2, nothing created) unless all five are consistent.
 #       F is the spec file the worker opens with. C/S/T are identity for
 #       titles, workspace names and failure reports.
 #       WORKTREE OWNERSHIP: spawn cuts (or causes the backend to cut) the
@@ -125,7 +130,7 @@ fleet_backend_harnesses() {
         t3code) echo "claude codex" ;;
         cmux)   echo "claude codex" ;;
         herdr)  echo "claude codex" ;;
-        rex)    echo "claude codex" ;;
+        rex)    echo "claude codex pi" ;;
         mock)   echo "claude codex" ;;
         *)      return 1 ;;
     esac

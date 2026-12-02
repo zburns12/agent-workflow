@@ -65,6 +65,21 @@ OpenRouter key comes from keychain item `fleet-openrouter-key`. Install,
 live checks and rollback (delete that directory):
 `patches/pi-rex-migration.md`.
 
+**Pi workers (LYS-771).** Tiers whose route harness is `pi` (T0 on LM
+Studio, T1/T1C on OpenRouter) launch through `bin/launch-worker.sh` on the
+rex backend only. The Rex session runs `bin/pi-worker.sh`, which
+materialises the committed worker profile `pi/worker/` (settings with
+`reviewStages` + `lysten-guardrails` referenced by path, a fleet-worker
+system prompt, and `models.json` for the route: OpenRouter pinned to the
+route's upstream with fallbacks off, or LM Studio at `127.0.0.1:1234`) into
+`${FLEET_PI_WORKER_HOME:-~/.local/state/fleet-pi-worker}/{client}/{slug}`,
+reads the OpenRouter key from the route's keychain item in its own process
+(never an argument), refuses when LM Studio does not answer or list the
+model (the LM Studio route also drops every proxy variable), refuses a
+stored credential in the agent dir, runs system tools by absolute path,
+scrubs the environment and execs `pi`. `--plan` shows what it would
+do without reading the keychain or contacting anything.
+
 Everything for Zach's agentic development system: per-repo agent standards
 (formerly phase 1), and the dispatch/intake fleet machinery (formerly
 phase 2). Kit directories were promoted to the repo root in the 2026-08
