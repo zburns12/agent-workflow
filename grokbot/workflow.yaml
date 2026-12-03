@@ -79,7 +79,7 @@ spec_writer:
   cloud_overrides:
     - Do not tell the worker to run bin/announce-done.sh. The run ending is the hand-off.
     - Do not tell the worker to commit .agent/SUMMARY.md. .agent/ is gitignored. The summary sections below go in the draft PR body and the final message.
-    - Definition of done is a PR on agent/{client}-{issue_id_lower}-{slug}, opened as a draft, then marked ready for review (gh pr ready) once every CI check is green, then stop. If CI is still red after the one fix retry, the PR stays a draft. The worker pushes that branch. It does not push main, merge, rebase a shared branch, force-push, or deploy.
+    - Definition of done is a PR on agent/{client}-{issue_id_lower}-{slug}, opened as a draft, then marked ready for review (gh pr ready) once every CI check is green, then stop, except on betterblend and abs: leave the PR as a draft after first CI settles and stop for the QA agent (grokbot/cloud-qa-prompt.md). If CI is still red after the one fix retry, the PR stays a draft. The worker pushes that branch. It does not push main, merge, rebase a shared branch, force-push, or deploy.
     - The PR title starts with the Linear issue id ("LYS-742: Announcement read roster") and the PR body has its own line "Fixes LYS-742". Put the issue id, the exact title, and the branch in the spec header.
     - Copy this client's pre_merge_note into the spec constraints when it has one.
   # A capture that cannot be specced (artifact clearly required and absent,
