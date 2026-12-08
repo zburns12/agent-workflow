@@ -165,12 +165,21 @@ if [[ -n "$ROUTING_LOG" && -f "$ROUTING_LOG" ]]; then
         REC_LINENO=$((REC_LINENO + 1))
         rec_ok=0
         IFS=$'\t' read -r -a REC_F <<<"$rec_line"
-        if [[ ${#REC_F[@]} -eq 14 && "${REC_F[1]}" == launched && "${REC_F[11]}" == allowed && "${REC_F[13]}" == /* ]] \
+        # `read -a` collapses adjacent tabs and drops edge ones, so the raw
+        # line must hold exactly 13 tabs, no empty field and no CR before
+        # either record kind can count as well-formed.
+        rec_tabs="${rec_line//[!$'\t']/}"
+        rec_raw=0
+        if [[ ${#rec_tabs} -eq 13 && "$rec_line" != $'\t'* && "$rec_line" != *$'\t' \
+            && "$rec_line" != *$'\t\t'* && "$rec_line" != *$'\r'* ]]; then
+            rec_raw=1
+        fi
+        if [[ $rec_raw == 1 && ${#REC_F[@]} -eq 14 && "${REC_F[1]}" == launched && "${REC_F[11]}" == allowed && "${REC_F[13]}" == /* ]] \
             && fleet_policy_rank "${REC_F[4]}" >/dev/null; then
             rec_ok=1
         fi
         if [[ $rec_ok == 0 ]]; then
-            if [[ ${#REC_F[@]} -eq 14 && "${REC_F[1]}" == audit \
+            if [[ $rec_raw == 1 && ${#REC_F[@]} -eq 14 && "${REC_F[1]}" == audit \
                 && "${REC_F[0]}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ \
                 && "${REC_F[3]}" == - && "${REC_F[6]}" == X && "${REC_F[7]}" == codex \
                 && "${REC_F[8]}" == openai && "${REC_F[9]}" == - && "${REC_F[13]}" == /* ]] \

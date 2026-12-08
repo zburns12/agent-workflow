@@ -4396,4 +4396,67 @@ awk -F'\t' '$2 == "audit" && NF != 14 { bad = 1 } END { exit bad }' "$WORK/cx24-
 [[ ! -e "$CXH24/.local" ]] || fail "24: codex-audit wrote under HOME (the real decision log path)"
 ok "codex-audit.sh audit lines: 14 fields, no diff text, diff file name, context text or secret; nothing under HOME"
 
+# h. FOLLOWUP-2: the reader checks the RAW line (read -a collapses tabs): an empty
+#    field, a leading or trailing tab or a CR makes an audit or launched line naming
+#    the worktree a refusal, never a skipped line or a record.
+for kind24 in audit launched; do
+    if [[ $kind24 == audit ]]; then
+        h0="2026-12-01T00:00:00Z" h1="audit${T24}fleet${T24}-${T24}internal${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}m${T24}allowed${T24}-${T24}$C24"
+    else
+        h0="2026-12-01T00:00:00Z" h1="launched${T24}fleet${T24}h24${T24}internal${T24}client floor${T24}T2${T24}claude${T24}anthropic${T24}-${T24}m${T24}allowed${T24}-${T24}$C24"
+    fi
+    for var24 in mid trail lead cr; do
+        case $var24 in
+            mid)   hline="$h0${T24}${T24}$h1" ;;
+            trail) hline="$h0${T24}$h1${T24}" ;;
+            lead)  hline="${T24}$h0${T24}$h1" ;;
+            cr)    hline="$h0${T24}$h1"$'\r' ;;
+        esac
+        LOG24="$L24D/h-$kind24-$var24.log"
+        printf '%s\n' "$hline" > "$LOG24"
+        deny24 "$kind24 line with $var24 tab/CR damage" "$LOG24" "$C24" \
+            "DENIED: codex-audit: line 1 of the decision log $LOG24 names $C24 but is not a well-formed 'launched' record. Nothing was sent to codex." \
+            "audit${T24}-${T24}-${T24}-${T24}-${T24}X${T24}codex${T24}openai${T24}-${T24}model-24${T24}denied${T24}line 1 of the decision log is not a well-formed record${T24}$C24"
+    done
+done
+ok "codex-audit.sh reader: an audit or launched line naming the worktree with an empty middle field, a trailing tab, a leading tab or a trailing CR -> exit 5 naming the line, codex never run (raw line: 13 tabs, no empty field, no CR)"
+
+# i. FOLLOWUP-2: an unterminated last record is never merged with the next line.
+for case24 in allowed denied; do
+    if [[ $case24 == allowed ]]; then
+        rec24="2026-12-01T00:00:00Z${T24}launched${T24}fleet${T24}i24${T24}internal${T24}client floor${T24}T2${T24}claude${T24}anthropic${T24}-${T24}m${T24}allowed${T24}-${T24}$C24"
+        want_rc24=0 want24l="audit${T24}fleet${T24}-${T24}internal${T24}launch record${T24}X${T24}codex${T24}openai${T24}-${T24}model-24${T24}allowed${T24}-${T24}$C24"
+    else
+        rec24="2026-12-01T00:00:00Z${T24}launched${T24}fleet${T24}i24${T24}restricted${T24}spec header${T24}T0${T24}pi${T24}lmstudio${T24}-${T24}m${T24}allowed${T24}-${T24}$C24"
+        want_rc24=5 want24l="audit${T24}fleet${T24}-${T24}restricted${T24}launch record${T24}X${T24}codex${T24}openai${T24}-${T24}model-24${T24}denied${T24}class restricted is higher than the max class client-confidential of provider openai key -${T24}$C24"
+    fi
+    LOG24="$L24D/i-$case24.log"
+    printf '%s' "$rec24" > "$LOG24"
+    for n24 in 2 3; do
+        cx24 "$LOG24" "$C24"
+        [[ $RC24 -eq $want_rc24 ]] || fail "24: unterminated $case24 record, run $((n24 - 1)): exit $RC24: $(cat "$CXR24.err")"
+        if [[ $case24 == allowed ]]; then [[ -s "$CXR24/prompt" ]] || fail "24: unterminated allowed record: codex was not run"; else not_run24 "unterminated denied record"; fi
+        [[ "$(sed -n 1p "$LOG24")" == "$rec24" && "$(lines24 "$LOG24")" == "$n24" ]] \
+            || fail "24: unterminated $case24 record, run $((n24 - 1)): the record was not kept on its own line: $(cat "$LOG24")"
+        want24 "$LOG24" "$n24" "$want24l"
+    done
+done
+# fleet_policy_log directly: newline-terminated and empty files are appended exactly as before;
+# an unterminated non-empty file whose last byte cannot be read -> 2, one error, nothing appended.
+fpl24() { ( source "$SB24/bin/fleet-policy.sh"; FLEET_ROUTING_LOG="$1" fleet_policy_log k v ); }
+printf 'a\n' > "$L24D/i-nl.log"; : > "$L24D/i-empty.log"
+fpl24 "$L24D/i-nl.log" && fpl24 "$L24D/i-empty.log" || fail "24: fleet_policy_log on a terminated / empty log failed"
+[[ "$(sed -n 1p "$L24D/i-nl.log")" == a && "$(lines24 "$L24D/i-nl.log")" == 2 && "$(lines24 "$L24D/i-empty.log")" == 1 ]] \
+    && cut -f2- "$L24D/i-empty.log" | grep -qx "k${T24}v" \
+    || fail "24: fleet_policy_log changed a terminated or empty log: $(cat "$L24D/i-nl.log" "$L24D/i-empty.log")"
+printf 'x' > "$L24D/i-wo.log"; chmod 200 "$L24D/i-wo.log"
+if [[ ! -r "$L24D/i-wo.log" ]]; then
+    rc=0; fpl24 "$L24D/i-wo.log" 2>"$WORK/fpl24.err" || rc=$?
+    chmod 600 "$L24D/i-wo.log"
+    [[ $rc -eq 2 && "$(cat "$L24D/i-wo.log")" == x && "$(wc -l < "$WORK/fpl24.err" | tr -d ' ')" == 1 ]] \
+        || fail "24: fleet_policy_log on an unreadable unterminated log: rc $rc, file '$(cat "$L24D/i-wo.log")', err: $(cat "$WORK/fpl24.err")"
+fi
+chmod 600 "$L24D/i-wo.log"
+ok "decision log: an unterminated last launched record stays intact on its own line, the audit line is standalone (allowed and denied, twice each); terminated and empty logs append as before; an unreadable last byte -> 2, nothing appended"
+
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, audit log) verified" >&2
