@@ -156,13 +156,18 @@ scripts so they cannot drift.
    it and STOP, as for t3. A `FLEET_REX_SERVER` naming another host
    (`forge`, `NUC`) is refused: remote Rex workers are phase 2 of LYS-725.
    Warnings to act on: `REX API DRIFT` (a method the driver calls was
-   removed or its inputs changed) → `bin/t3-bump.sh check` and tell Zach;
+   removed or its inputs changed) → `bin/t3-bump.sh check` and
+   `bin/t3-bump.sh rex-verify` (the live contract probe: one throwaway
+   `fleet-verify/…` session, one `ok:`/`FAIL:` line per driver operation,
+   removed afterwards) and tell Zach both results; `rex-refresh` runs that
+   probe first and changes nothing unless it passes;
    `REX SERVER HAS NO program_status` → restart the Rex server, because
    until then state reads only working/dead. A new Rex version alone prints
    nothing (the beta updates daily; the version is not pinned, LYS-727). A
    `note: … older than the CLI` line means restart Rex from the app
    (Settings > Server) between dispatches when it suits — status still
-   works. The fingerprint does not catch a method that behaves differently.
+   works. The fingerprint does not catch a method that behaves differently;
+   `rex-verify` does, for every operation the driver performs.
    A Pi worker (T0, T1, T1C — harness `pi`; rex is the ONLY backend that
    launches one, every other backend refuses with `launchable: no`)
    launches the same way: same worktree, spec copy, session, launch record

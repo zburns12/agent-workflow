@@ -48,15 +48,41 @@
 #       runs bin/fleet-selftest.sh, restores the old pin on red (or
 #       interrupt), and prints the manual steps. Never installs, updates,
 #       commits or restarts anything.
+#   t3-bump.sh rex-verify
+#       Live contract probe (LYS-788) against the Rex server the driver would
+#       use: the local one, or FLEET_REX_SERVER when it names a unix://
+#       address (a remote one is refused with one line; so is a server that
+#       does not answer — every call passes --autostart=false, so it never
+#       starts one). It creates ONE throwaway session labelled
+#       fleet-verify/<random> (never focused; cwd a fresh temp directory; no
+#       agent CLI, model, task data, worktree or branch) running a trivial
+#       /bin/sh script inside the driver's own launch wrapper. The script
+#       emits the OSC 7501 reports the fleet relies on — working on stdout as
+#       Pi does, blocked and done through drivers/rex-status.sh as claude's
+#       hooks do — and answers input. The probe then runs every operation the
+#       driver performs, through bin/fleet-ctl.sh -> drivers/rex.sh wherever
+#       that needs no worktree or agent (state, output, prompt, kill, with a
+#       launch record in a private temp FLEET_REX_STATE_DIR), and prints one
+#       `ok:` or `FAIL:` line per operation, naming the method and expected
+#       against seen. Afterwards (success, failure, INT or TERM) the session,
+#       the launch record and the temp directory are removed. Exit 0 only
+#       when every operation behaved as the driver expects; 1 on any FAIL; 3
+#       when it cannot probe (no rex CLI, remote FLEET_REX_SERVER, server not
+#       answering). An API fingerprint other than drivers/rex.env's is a
+#       `note:` here, not a FAIL: the probe is what makes a refresh safe.
+#       FLEET_REX_VERIFY_WAIT (seconds, default 15) bounds each wait.
 #   t3-bump.sh rex-refresh
 #       Re-takes the Rex compatibility record after a real API change (REX API
-#       DRIFT, once drivers/rex.sh is ported): reads the API fingerprint,
+#       DRIFT, once drivers/rex.sh is ported). Runs `rex-verify` FIRST and
+#       touches nothing unless every operation passes (no flag skips it).
+#       Then reads the API fingerprint,
 #       version and API revision from the reachable local Rex server, rewrites
 #       REX_API_SHA256, REX_VERIFIED_VERSION and REX_VERIFIED_API_REVISION in
 #       drivers/rex.env, runs bin/fleet-selftest.sh, restores the old file on
 #       red (or interrupt). No version argument: whatever build is running is
-#       recorded. Refuses (file unchanged) when the server or its API list
-#       cannot be read. Never installs, updates, commits or restarts anything.
+#       recorded. Refuses (file unchanged) when the probe fails or the server
+#       or its API list cannot be read. Never installs, updates, commits or
+#       restarts anything.
 #
 # Env (tests / unusual setups):
 #   T3_BUMP_LOCAL_URL  local server base URL (default http://127.0.0.1:$T3_PORT)
@@ -107,7 +133,7 @@ source "$REX_ENV_FILE"
 unset REX_SERVER REX_SESSION REX_BLOCK REX_CLIENT
 SELFTEST="${T3_BUMP_SELFTEST:-$KIT_ROOT/bin/fleet-selftest.sh}"
 
-usage() { echo "usage: t3-bump.sh check | t3-bump.sh to <version> | t3-bump.sh herdr-to <version> | t3-bump.sh rex-refresh" >&2; exit 2; }
+usage() { echo "usage: t3-bump.sh check | t3-bump.sh to <version> | t3-bump.sh herdr-to <version> | t3-bump.sh rex-verify | t3-bump.sh rex-refresh" >&2; exit 2; }
 
 # version_from_json — read serverVersion from a JSON document on stdin.
 version_from_json() {
@@ -453,6 +479,410 @@ EOF
 }
 
 
+# ── rex-verify (LYS-788) ──
+# The script the probe session runs, as /bin/sh -c SCRIPT fleet-verify-probe
+# NONCE. It stands in for the agent: no CLI, no model, no task data. Steps:
+# 300 numbered lines (so the first scroll off any screen), its cwd and pid
+# (via a child's PPID), bracketed paste on, a root `working` report on stdout
+# (the way Pi reports), PROBE-READY; then it answers, in order: one pasted
+# turn (multi-line, must arrive bracketed as ONE turn) -> PROBE-ACK and a
+# `blocked` report through the driver's own hook (drivers/rex-status.sh
+# permission, the claude path); a bare Enter -> PROBE-KEY and `done` through
+# the hook (stop); `probe-exit NONCE` typed by terminal.write -> PROBE-BYE,
+# exit 42. Anything unexpected prints PROBE-UNEXPECTED and exits non-zero.
+REX_VERIFY_SCRIPT='stty -echo 2>/dev/null
+ESC=$(printf "\033")
+n=1
+while [ "$n" -le 300 ]; do printf "PROBE-LINE-%04d\n" "$n"; n=$((n + 1)); done
+printf "PROBE-CWD:%s\n" "$(pwd -P)"
+/bin/sh -c "printf \"PROBE-PID:%s\\n\" \"\$PPID\""
+printf "\033[?2004h"
+printf "\033]7501;state=working:app=fleet-verify\033\\\\"
+printf "PROBE-READY\n"
+IFS= read -r line || exit 3
+turn=$line; lines=1
+while :; do
+    case "$line" in *"${ESC}[201~"*) break ;; esac
+    [ "$lines" -lt 20 ] || break
+    IFS= read -r line || exit 3
+    turn="$turn
+$line"; lines=$((lines + 1))
+done
+case "$turn" in "${ESC}[200~"*"${ESC}[201~"*) br=yes ;; *) br=no ;; esac
+case "$turn" in *"probe-turn-1 $1"*"probe-turn-2 $1"*) m=yes ;; *) m=no ;; esac
+printf "PROBE-ACK:bracketed=%s:lines=%s:match=%s\n" "$br" "$lines" "$m"
+if [ -n "${FLEET_REX_HOOK:-}" ]; then
+    printf "{\"tool_name\":\"fleet-verify\"}" | "$FLEET_REX_HOOK" permission
+else
+    printf "PROBE-NOHOOK\n"
+fi
+printf "PROBE-BLOCKED\n"
+IFS= read -r key || exit 3
+if [ -n "$key" ]; then printf "PROBE-UNEXPECTED: input while blocked\n"; exit 4; fi
+printf "PROBE-KEY:empty=yes\n"
+printf "{\"last_assistant_message\":\"fleet-verify probe done\"}" | "${FLEET_REX_HOOK:-true}" stop
+printf "PROBE-DONE\n"
+IFS= read -r bye || exit 3
+case "$bye" in "probe-exit $1") printf "PROBE-BYE\n"; exit 42 ;; esac
+printf "PROBE-UNEXPECTED: %s\n" "$bye"
+exit 5'
+
+# The operations, in the order they run. Each prints exactly one ok:/FAIL:
+# line; when an operation cannot run because an earlier one failed, its FAIL
+# line says so.
+REX_VERIFY_OPS=(server.version api.list session.create process.running format.screen format.scrollback
+    status.working prompt status.blocked prompt.refused send-key status.done write process.exit
+    format.after-exit kill session.destroy state.after-kill)
+
+PV_SID="" PV_BID="" PV_LABEL="" PV_TMP="" PV_DONE="" PV_FAILS=0 PV_CLEANED=0 PV_LEFT=""
+PV_RC=0 PV_OUT="" PV_ERR=""
+pv_ok()   { PV_DONE="$PV_DONE $1 "; echo "ok:   $1 — $2"; }
+pv_fail() { PV_DONE="$PV_DONE $1 "; PV_FAILS=$((PV_FAILS + 1)); echo "FAIL: $1 — $2"; }
+# pv_skip_rest WHY — a FAIL line for every operation not reported yet.
+pv_skip_rest() {
+    local op
+    for op in "${REX_VERIFY_OPS[@]}"; do
+        [[ "$PV_DONE" == *" $op "* ]] || pv_fail "$op" "not run: $1"
+    done
+}
+# pv_rx ARGS... — rex --autostart=false [-S server] ARGS; PV_RC/PV_OUT/PV_ERR.
+pv_rx() {
+    local errf
+    errf="$(mktemp "$PV_TMP/rx.XXXXXX")"
+    PV_RC=0
+    if [[ -n "$REX_ADDR" ]]; then
+        PV_OUT="$("$REX_B" --autostart=false -S "$REX_ADDR" "$@" 2>"$errf")" || PV_RC=$?
+    else
+        PV_OUT="$("$REX_B" --autostart=false "$@" 2>"$errf")" || PV_RC=$?
+    fi
+    PV_ERR="$(tr '\n' ' ' < "$errf")"
+    rm -f "$errf"
+}
+# pv_ctl OP ARGS... — bin/fleet-ctl.sh (-> drivers/rex.sh) with the probe's
+# own launch-record directory and the CLI the probe resolved; PV_RC/PV_OUT/PV_ERR.
+pv_ctl() {
+    local errf
+    errf="$(mktemp "$PV_TMP/ctl.XXXXXX")"
+    PV_RC=0
+    PV_OUT="$(env FLEET_REX_BIN="$REX_B" FLEET_REX_STATE_DIR="$PV_TMP/state" FLEET_REX_OUTPUT_LINES=0 \
+        "$KIT_ROOT/bin/fleet-ctl.sh" "$@" 2>"$errf")" || PV_RC=$?
+    PV_ERR="$(tr '\n' ' ' < "$errf")"
+    rm -f "$errf"
+}
+pv_handle() { echo "rex:${PV_SID}/${PV_BID}/${PV_PID}${REX_ADDR:+@$REX_ADDR}"; }
+# pv_wait_screen TEXT — poll the driver's `output` until TEXT appears.
+pv_wait_screen() {
+    local i
+    for ((i = 0; i < PV_TRIES; i++)); do
+        pv_ctl output "$(pv_handle)"
+        [[ $PV_RC -eq 0 ]] && grep -qF -- "$1" <<<"$PV_OUT" && return 0
+        sleep 0.25
+    done
+    return 1
+}
+# pv_wait_state WORD — poll the driver's `state` until it says WORD; PV_SEEN = last word.
+PV_SEEN=""
+pv_wait_state() {
+    local i
+    for ((i = 0; i < PV_TRIES; i++)); do
+        pv_ctl state "$(pv_handle)"
+        PV_SEEN="${PV_OUT:-<nothing, exit $PV_RC: $PV_ERR>}"
+        [[ $PV_RC -eq 0 && "$PV_OUT" == "$1" ]] && return 0
+        sleep 0.25
+    done
+    return 1
+}
+# pv_records — the block's raw OSC 7501 records as "state[:id]" words.
+pv_records() {
+    pv_rx block call -s "session:$PV_SID" -b "block:$PV_BID" program_status
+    [[ $PV_RC -eq 0 ]] || { echo "<program_status exit $PV_RC: $PV_ERR>"; return 0; }
+    python3 -c 'import json,sys
+try: recs = json.load(sys.stdin).get("records")
+except Exception: recs = None
+if not isinstance(recs, list): print("<unreadable>"); sys.exit(0)
+print(" ".join(str(r.get("state")) + (":" + str(r["id"]) if r.get("id") else "") for r in recs if isinstance(r, dict)) or "<no records>")' <<<"$PV_OUT"
+}
+# pv_listed — does `rex ls --json` list the probe session? yes | no | ? (unreadable)
+pv_listed() {
+    pv_rx ls --json
+    [[ $PV_RC -eq 0 ]] || { echo "?"; return 0; }
+    python3 -c 'import json,sys
+try: ss = json.load(sys.stdin).get("sessions") or []
+except Exception: print("?"); sys.exit(0)
+print("yes" if any(s.get("session_id") == sys.argv[1] for s in ss if isinstance(s, dict)) else "no")' "session:$PV_SID" <<<"$PV_OUT"
+}
+# pv_cleanup — remove the probe session (by id; by its unique label when
+# `rex new` gave no usable id), the launch record and the temp directory.
+# Idempotent; run on every exit path, INT and TERM included.
+pv_cleanup() {
+    [[ $PV_CLEANED -eq 1 ]] && return 0
+    PV_CLEANED=1
+    if [[ -n "$PV_TMP" && -d "$PV_TMP" ]]; then
+        if [[ -z "$PV_SID" && -n "$PV_LABEL" ]]; then
+            pv_rx ls --json
+            [[ $PV_RC -eq 0 ]] && PV_SID="$(python3 -c 'import json,sys
+for s in json.load(sys.stdin).get("sessions") or []:
+    if s.get("label") == sys.argv[1]: print(str(s.get("session_id") or "").replace("session:", "")); break' "$PV_LABEL" <<<"$PV_OUT" 2>/dev/null)" || true
+        fi
+        if [[ -n "$PV_SID" && "$(pv_listed)" != no ]]; then
+            pv_rx kill "session:$PV_SID"
+            if [[ $PV_RC -ne 0 && $PV_RC -ne 3 ]]; then
+                echo "warn: could not remove the probe session session:$PV_SID ('$PV_LABEL', exit $PV_RC: $PV_ERR) — remove it in the Rex app" >&2
+                PV_LEFT="session:$PV_SID ('$PV_LABEL') could NOT be removed — remove it in the Rex app"
+            fi
+        fi
+        rm -rf -- "${PV_TMP:?}"
+    fi
+    return 0
+}
+
+# pv_end — clean up, then the one summary line; returns 0 only with no FAIL.
+pv_end() {
+    pv_cleanup
+    trap - EXIT INT TERM
+    if [[ $PV_FAILS -eq 0 ]]; then
+        echo "PASS: rex-verify — all ${#REX_VERIFY_OPS[@]} operations behaved as drivers/rex.sh expects (rex ${REX_SV}, API revision ${REX_SA}); ${PV_LEFT:-probe session removed}"
+        return 0
+    fi
+    echo "FAIL: rex-verify — $PV_FAILS of ${#REX_VERIFY_OPS[@]} operations failed (rex ${REX_SV}, API revision ${REX_SA}); ${PV_LEFT:-probe session removed}"
+    return 1
+}
+
+# rex_verify — the live contract probe (header: `rex-verify`). Returns 0 when
+# every operation passed, 1 on any FAIL, 3 when it cannot probe.
+rex_verify() {
+    PV_SID="" PV_BID="" PV_PID="" PV_LABEL="" PV_TMP="" PV_DONE="" PV_FAILS=0 PV_CLEANED=0 PV_LEFT=""
+    local wait="${FLEET_REX_VERIFY_WAIT:-15}"
+    [[ "$wait" =~ ^[0-9]{1,4}$ ]] && (( 10#$wait > 0 )) \
+        || { echo "error: rex-verify: FLEET_REX_VERIFY_WAIT must be a whole number of seconds (1-9999), got '$wait'" >&2; return 3; }
+    PV_TRIES=$(( 10#$wait * 4 ))
+    rex_read
+    [[ -n "$REX_B" ]] || { echo "error: rex-verify: no rex CLI found (rex_resolve_bin) — nothing probed" >&2; return 3; }
+    [[ $REX_ADDR_OK -eq 1 ]] || { echo "error: rex-verify: FLEET_REX_SERVER='${FLEET_REX_SERVER:-}' is not a local unix:// server — remote Rex hosts are not supported yet (LYS-725 phase 2); nothing probed" >&2; return 3; }
+    [[ -n "$REX_SV" ]] || { echo "error: rex-verify: the Rex server (${REX_ADDR:-local Rex server}) is not running or not answering — open Rex; this script never starts it. Nothing probed." >&2; return 3; }
+    PV_TMP="$(mktemp -d "${TMPDIR:-/tmp}/rex-verify.XXXXXX")"
+    PV_TMP="$(cd "$PV_TMP" && pwd -P)"
+    trap 'pv_cleanup' EXIT
+    trap 'pv_cleanup; exit 130' INT
+    trap 'pv_cleanup; exit 143' TERM
+    ( umask 077 && mkdir "$PV_TMP/state" "$PV_TMP/cwd" )
+    local where="${REX_ADDR:-local Rex server}" nonce label_ok cwd_seen pid_seen recs f ack
+    echo "rex-verify: rex ${REX_SV} (API revision ${REX_SA:-unknown}) at $where"
+
+    # server.version — the driver's preflight reads rex_version and api_revision.
+    if [[ -n "$REX_SV" && "$REX_SA" =~ ^[0-9]+$ ]]; then
+        pv_ok server.version "rex_version ${REX_SV}, api_revision ${REX_SA}"
+    else
+        pv_fail server.version "expected rex_version and a numeric api_revision, saw rex_version '${REX_SV}', api_revision '${REX_SA}'"
+    fi
+    # api list — every REX_API_METHODS method present (the driver warns on a
+    # changed fingerprint and keeps going, so the fingerprint is a note).
+    pv_rx api list --json
+    local missing=""
+    if [[ $PV_RC -eq 0 ]]; then
+        missing="$(python3 -c 'import json,sys
+d = json.load(sys.stdin); have = set()
+for m in d.get("methods") or []: have.add((m.get("invoke") or {}).get("method") or m.get("name"))
+for bt in d.get("block_types") or []:
+    for m in bt.get("methods") or []: have.add((m.get("invoke") or {}).get("method") or m.get("name"))
+print(" ".join(x for x in sys.argv[1].split() if x not in have))' "$REX_API_METHODS" <<<"$PV_OUT" 2>/dev/null)" || missing="<unreadable api list>"
+        if [[ -z "$missing" ]]; then
+            pv_ok api.list "all $(wc -w <<<"$REX_API_METHODS" | tr -d ' ') methods of REX_API_METHODS present, program_status included"
+        else
+            pv_fail api.list "expected every method of REX_API_METHODS, missing: $missing"
+        fi
+        if [[ -n "$REX_FP" && "$REX_FP" != "$REX_API_SHA256" ]]; then
+            echo "note: API fingerprint ${REX_FP:0:12}… differs from drivers/rex.env ${REX_API_SHA256:0:12}… — expected before a rex-refresh; the operations below are the check"
+        fi
+    else
+        pv_fail api.list "expected \`rex api list --json\` to answer, saw exit $PV_RC: $PV_ERR"
+    fi
+
+    # session.create — `rex new LABEL -c CWD --keep-open --json -- ARGV`, as
+    # spawn runs it (duplicated: spawn needs a worktree and an agent). The
+    # launch wrapper is the driver's, byte for byte, so FLEET_REX_TTY and
+    # FLEET_REX_HOOK reach the script exactly as they reach claude's hooks.
+    nonce="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
+    PV_LABEL="fleet-verify/$nonce"
+    local hook="$KIT_ROOT/drivers/rex-status.sh"
+    pv_rx new "$PV_LABEL" -c "$PV_TMP/cwd" --keep-open --json -- \
+        /usr/bin/env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SSE_PORT \
+        -u CMUX_WORKSPACE_ID -u CMUX_SURFACE_ID -u CMUX_SOCKET_PATH -u T3CODE_THREADS_TOKEN \
+        -u FLEET_DRIVER_CALLER -u FLEET_BACKEND -u FLEET_REX_TTY \
+        "FLEET_REX_HOOK=$hook" CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 \
+        /bin/sh -c 'FLEET_REX_TTY="$(tty 2>/dev/null)" || FLEET_REX_TTY=; export FLEET_REX_TTY; exec "$@"' \
+        fleet-rex-worker /bin/sh -c "$REX_VERIFY_SCRIPT" fleet-verify-probe "$nonce"
+    if [[ $PV_RC -ne 0 ]]; then
+        pv_fail session.create "expected \`rex new\` to create '$PV_LABEL', saw exit $PV_RC: ${PV_ERR:-$PV_OUT}"
+        pv_skip_rest "session.create failed"; pv_end; return 1
+    fi
+    f="$(python3 -c 'import json,sys
+d = json.load(sys.stdin); w = d.get("initial_windows") or [{}]
+print(str(d.get("session_id") or "").replace("session:", ""), str(((w[0] or {}).get("block_ids") or [""])[0]).replace("block:", ""))' <<<"$PV_OUT" 2>/dev/null)" || f=""
+    PV_SID="${f%% *}" PV_BID="${f#* }"
+    local uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    if [[ ! "$PV_SID" =~ $uuid || ! "$PV_BID" =~ $uuid ]]; then
+        PV_SID=""
+        pv_fail session.create "expected session_id and initial_windows[0].block_ids[0] (full ids), saw: ${PV_OUT:0:300}"
+        pv_skip_rest "session.create gave no usable ids"; pv_end; return 1
+    fi
+    # The launch record spawn would write (duplicated: write_record is
+    # spawn-only), in the probe's own 0700 directory, so the driver's kill and
+    # prompt provenance checks run for real.
+    ( umask 077 && printf 'block=%s\nserver=%s\nlabel=%s\nworktree=%s\ncreated=%s\n' \
+        "$PV_BID" "${REX_ADDR:-local}" "$PV_LABEL" "$PV_TMP/cwd" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$PV_TMP/state/$PV_SID" )
+    # pid: spawn's confirmation loop reads it from `process` (duplicated).
+    local i
+    PV_PID=""
+    for ((i = 0; i < PV_TRIES; i++)); do
+        pv_rx block call -s "session:$PV_SID" -b "block:$PV_BID" process
+        if [[ $PV_RC -eq 0 ]]; then
+            f="$(python3 -c 'import json,sys
+d = json.load(sys.stdin); c = d.get("child") or {}
+print("exited" if d.get("last_exit") else (c.get("pid") if isinstance(c.get("pid"), int) else ""))' <<<"$PV_OUT" 2>/dev/null)" || f=""
+            [[ "$f" == exited ]] && f=0      # exited before a pid was seen: process.running fails below
+            [[ -n "$f" ]] && { PV_PID="$f"; break; }
+        fi
+        sleep 0.25
+    done
+    PV_PID="${PV_PID:-0}"
+    label_ok=no
+    pv_rx ls --json
+    [[ $PV_RC -eq 0 ]] && label_ok="$(python3 -c 'import json,sys
+ss = json.load(sys.stdin).get("sessions") or []
+print(next((s.get("label") for s in ss if isinstance(s, dict) and s.get("session_id") == sys.argv[1]), "<not listed>"))' "session:$PV_SID" <<<"$PV_OUT" 2>/dev/null)" || label_ok="<unreadable>"
+    if ! pv_wait_screen "PROBE-READY"; then
+        pv_fail session.create "session:$PV_SID created, but the probe script never printed PROBE-READY within ${wait}s (process: ${PV_PID}); screen tail: $(tail -3 <<<"$PV_OUT" | tr '\n' '|')"
+        pv_skip_rest "the probe program did not start"; pv_end; return 1
+    fi
+    cwd_seen="$(sed -n 's/^PROBE-CWD://p' <<<"$PV_OUT" | head -1)"
+    pid_seen="$(sed -n 's/^PROBE-PID://p' <<<"$PV_OUT" | head -1)"
+    if [[ "$label_ok" == "$PV_LABEL" && "$cwd_seen" == "$PV_TMP/cwd" ]]; then
+        pv_ok session.create "session:$PV_SID block:$PV_BID, label '$PV_LABEL' in \`rex ls\`, program cwd $cwd_seen"
+    else
+        pv_fail session.create "expected label '$PV_LABEL' in \`rex ls --json\` and program cwd '$PV_TMP/cwd', saw label '$label_ok', cwd '${cwd_seen:-<none>}'"
+    fi
+    # process: running (last_exit null) with the program's own pid — the
+    # driver's pid second factor assumes the exec'd argv keeps the pid.
+    if [[ "$PV_PID" =~ ^[0-9]+$ && "$PV_PID" != 0 && "$PV_PID" == "$pid_seen" ]]; then
+        pv_ok process.running "com.superlogical.terminal.process: running, last_exit null, child.pid $PV_PID = the program's own pid"
+    else
+        pv_fail process.running "expected com.superlogical.terminal.process to report the running program (last_exit null, child.pid = the program's pid ${pid_seen:-?}), saw child.pid '${PV_PID}'"
+    fi
+    # output: the driver's `output` (rex capture --trim --unwrap).
+    if grep -q "^# rex:${PV_SID}/${PV_BID}/" <<<"$PV_OUT" && grep -qx 'PROBE-READY' <<<"$PV_OUT"; then
+        pv_ok format.screen "drivers/rex.sh output shows the screen (header + PROBE-READY)"
+    else
+        pv_fail format.screen "expected drivers/rex.sh output to print its header and the line PROBE-READY, saw: $(head -1 <<<"$PV_OUT") …"
+    fi
+    if grep -qx 'PROBE-LINE-0001' <<<"$PV_OUT" && grep -qx 'PROBE-LINE-0300' <<<"$PV_OUT"; then
+        pv_ok format.scrollback "drivers/rex.sh output includes scrollback (PROBE-LINE-0001 .. 0300)"
+    else
+        pv_fail format.scrollback "expected drivers/rex.sh output (FLEET_REX_OUTPUT_LINES=0) to include PROBE-LINE-0001 and PROBE-LINE-0300 (scrolled off screen), saw $(grep -c '^PROBE-LINE-' <<<"$PV_OUT") PROBE-LINE lines"
+    fi
+    # working: the driver says `working` for no record too, so the raw root
+    # record is read as well (duplicated: the driver prints only the word).
+    recs=""
+    if pv_wait_state working && recs="$(pv_records)" && [[ " $recs " == *" working "* ]]; then
+        pv_ok status.working "program_status root record 'working' (OSC 7501 on stdout, the Pi path) -> drivers/rex.sh state: working"
+    else
+        [[ -n "$recs" ]] || recs="$(pv_records)"
+        pv_fail status.working "expected a root 'working' record and state 'working', saw records '$recs', state '$PV_SEEN'"
+    fi
+    # prompt: a two-line turn through the driver (bracketed-paste check on
+    # terminal.modes, block.event paste, send-key Enter).
+    pv_ctl prompt "$(pv_handle)" "probe-turn-1 $nonce"$'\n'"probe-turn-2 $nonce"
+    if [[ $PV_RC -ne 0 ]]; then
+        pv_fail prompt "expected drivers/rex.sh prompt (terminal.modes bracketed_paste, block.event paste, send-key enter) to exit 0, saw exit $PV_RC: $PV_ERR"
+        pv_skip_rest "prompt failed"; pv_end; return 1
+    fi
+    if pv_wait_screen "PROBE-ACK:"; then
+        ack="$(grep '^PROBE-ACK:' <<<"$PV_OUT" | head -1)"
+        if [[ "$ack" == "PROBE-ACK:bracketed=yes:lines=2:match=yes" ]]; then
+            pv_ok prompt "terminal.modes said bracketed_paste on; the two-line turn arrived as ONE bracketed paste, submitted by Enter"
+        else
+            pv_fail prompt "expected the program to read one bracketed two-line turn (PROBE-ACK:bracketed=yes:lines=2:match=yes), saw $ack"
+        fi
+    else
+        pv_fail prompt "drivers/rex.sh prompt exited 0, but the program never acknowledged the turn within ${wait}s"
+        pv_skip_rest "the turn did not arrive"; pv_end; return 1
+    fi
+    # blocked: reported through drivers/rex-status.sh (claude's hook path).
+    if pv_wait_state blocked; then
+        pv_ok status.blocked "program_status 'blocked' (kind permission, via drivers/rex-status.sh on FLEET_REX_TTY) -> state: blocked"
+    else
+        pv_fail status.blocked "expected state 'blocked' after the hook's permission report, saw state '$PV_SEEN', records '$(pv_records)'$(grep -q PROBE-NOHOOK <<<"$PV_OUT" && echo ' (FLEET_REX_HOOK did not reach the program)')"
+    fi
+    # prompt while blocked: the driver must refuse and send nothing.
+    pv_ctl prompt "$(pv_handle)" "probe-refused $nonce"
+    if [[ $PV_RC -eq 1 && "$PV_ERR" == *"reports blocked"* ]]; then
+        pv_ok prompt.refused "drivers/rex.sh prompt refused while blocked (exit 1, nothing sent)"
+    else
+        pv_fail prompt.refused "expected drivers/rex.sh prompt to refuse while blocked (exit 1, 'reports blocked'), saw exit $PV_RC: ${PV_ERR:-<no message>}"
+    fi
+    # send-key: Enter, the driver's own send-key form (duplicated: the driver
+    # sends a key only at the end of prompt, which refuses while blocked).
+    pv_rx send-key -s "session:$PV_SID" -b "block:$PV_BID" enter
+    if [[ $PV_RC -eq 0 ]] && pv_wait_screen "PROBE-KEY:empty=yes"; then
+        pv_ok send-key "rex send-key enter reached the program as a bare Enter"
+    else
+        pv_fail send-key "expected \`rex send-key enter\` to deliver a bare Enter (PROBE-KEY:empty=yes), saw exit $PV_RC ${PV_ERR}; screen: $(grep '^PROBE-' <<<"$PV_OUT" | tail -2 | tr '\n' '|')"
+    fi
+    # done: reported through the hook's stop mode.
+    if pv_wait_state done; then
+        pv_ok status.done "program_status root 'done' (drivers/rex-status.sh stop) -> state: done"
+    else
+        pv_fail status.done "expected state 'done' after the hook's stop report, saw state '$PV_SEEN', records '$(pv_records)'"
+    fi
+    # write: com.superlogical.terminal.write types the exit line.
+    pv_rx block call -s "session:$PV_SID" -b "block:$PV_BID" write "{\"data\":\"probe-exit $nonce\\r\"}"
+    if [[ $PV_RC -eq 0 ]] && pv_wait_screen "PROBE-BYE"; then
+        pv_ok write "com.superlogical.terminal.write typed a line the program read"
+    else
+        pv_fail write "expected com.superlogical.terminal.write to type 'probe-exit …' + CR (PROBE-BYE), saw exit $PV_RC ${PV_ERR}; screen: $(grep '^PROBE-' <<<"$PV_OUT" | tail -2 | tr '\n' '|')"
+    fi
+    # exit: last_exit set on the kept-open block, state dead.
+    local exitj=""
+    for ((i = 0; i < PV_TRIES; i++)); do
+        pv_rx block call -s "session:$PV_SID" -b "block:$PV_BID" process
+        [[ $PV_RC -eq 0 ]] && exitj="$(python3 -c 'import json,sys
+e = json.load(sys.stdin).get("last_exit"); print(json.dumps(e, separators=(",", ":")) if e else "")' <<<"$PV_OUT" 2>/dev/null)" || exitj=""
+        [[ -n "$exitj" ]] && break
+        sleep 0.25
+    done
+    if [[ -n "$exitj" ]] && pv_wait_state dead; then
+        pv_ok process.exit "com.superlogical.terminal.process last_exit $exitj on the kept-open block -> state: dead"
+    else
+        pv_fail process.exit "expected last_exit set after the program exited (42) and state 'dead', saw last_exit '${exitj:-null}', state '$PV_SEEN'"
+    fi
+    pv_ctl output "$(pv_handle)"
+    if [[ $PV_RC -eq 0 ]] && grep -q '^# program exited: ' <<<"$PV_OUT" && grep -qx 'PROBE-BYE' <<<"$PV_OUT"; then
+        pv_ok format.after-exit "drivers/rex.sh output still reads the kept-open block and says the program exited"
+    else
+        pv_fail format.after-exit "expected drivers/rex.sh output to read the exited block ('# program exited:' + PROBE-BYE), saw exit $PV_RC ${PV_ERR}"
+    fi
+    # kill: the driver closes the worker's block, then removes the emptied session.
+    pv_ctl kill "$(pv_handle)"
+    if [[ $PV_RC -eq 0 && ! -e "$PV_TMP/state/$PV_SID" ]]; then
+        pv_ok kill "drivers/rex.sh kill closed block:$PV_BID (launch record + pid proof) and removed the launch record"
+    else
+        pv_fail kill "expected drivers/rex.sh kill to exit 0 and remove the launch record, saw exit $PV_RC (${PV_ERR:-no message}), record $([[ -e "$PV_TMP/state/$PV_SID" ]] && echo present || echo removed)"
+    fi
+    f="$(pv_listed)"
+    if [[ "$f" == no ]]; then
+        pv_ok session.destroy "session:$PV_SID is gone from \`rex ls\` (emptied session removed)"
+    else
+        pv_fail session.destroy "expected session:$PV_SID removed after kill, saw it listed: $f"
+    fi
+    pv_ctl state "$(pv_handle)"
+    if [[ $PV_RC -eq 0 && "$PV_OUT" == dead ]]; then
+        pv_ok state.after-kill "drivers/rex.sh state: dead for the removed session"
+    else
+        pv_fail state.after-kill "expected state 'dead' after kill, saw '${PV_OUT}' (exit $PV_RC ${PV_ERR})"
+    fi
+    pv_end
+}
+
 set_rex_record() {   # set_rex_record VERSION API SHA — rewrite drivers/rex.env.
     local tmp
     tmp="$(mktemp "${REX_ENV_FILE}.XXXXXX")"
@@ -472,7 +902,17 @@ set_rex_record() {   # set_rex_record VERSION API SHA — rewrite drivers/rex.en
 # runs is what gets recorded.
 cmd_rex_refresh() {
     local restored=0
-    local old_v="$REX_VERIFIED_VERSION" old_a="$REX_VERIFIED_API_REVISION" old_s="$REX_API_SHA256"
+    local old_v="$REX_VERIFIED_VERSION" old_a="$REX_VERIFIED_API_REVISION" old_s="$REX_API_SHA256" vrc=0
+    # The live probe first (LYS-788): the record changes only after every
+    # operation the driver performs behaved as it expects. There is no flag
+    # to skip it — a refresh without a live check is how the record went
+    # seven builds stale in meaning.
+    echo "probe: bin/t3-bump.sh rex-verify" >&2
+    rex_verify >&2 || vrc=$?
+    if [[ $vrc -ne 0 ]]; then
+        echo "error: rex-verify did not pass (exit $vrc; lines above) — drivers/rex.env unchanged. Fix drivers/rex.sh (or the Rex server) until bin/t3-bump.sh rex-verify passes, then refresh again." >&2
+        exit 1
+    fi
     rex_read
     [[ -n "$REX_B" ]] || { echo "error: no rex CLI found (rex_resolve_bin) — drivers/rex.env unchanged" >&2; exit 1; }
     [[ $REX_ADDR_OK -eq 1 ]] \
@@ -504,12 +944,11 @@ cmd_rex_refresh() {
     trap - INT TERM
     cat <<EOF
 GREEN: drivers/rex.env now records API sha ${REX_FP:0:12}…, last verified with rex ${REX_SV} (API revision ${REX_SA}) — uncommitted.
-The self-test exercises drivers/rex.sh against a STUB rex only, and the fingerprint only catches a
-removed method or changed inputs, not changed behaviour. Before relying on it:
-  1. Re-verify the state mapping table in drivers/rex.sh (program_status / process output, OSC 7501 states).
-  2. One live spawn -> state -> prompt -> kill against a PRIVATE server
-     (rex server run --listen unix://<tmp>/rex.sock ...; FLEET_REX_SERVER=unix://<tmp>/rex.sock).
-  3. Commit on a feature branch (e.g. fix(fleet): refresh the rex API record) and open a PR — never on main.
+The live probe (rex-verify) passed against ${REX_ADDR:-the local Rex server}: session create, process facts,
+working / blocked / done reports, screen + scrollback, prompt, key, write, exit, kill and session removal.
+It does not launch claude, codex or pi themselves (see the rex-verify header). Remaining:
+  1. If drivers/rex.sh changed, update the "State mapping (rex …)" header there to the build recorded above.
+  2. Commit on a feature branch (e.g. fix(fleet): refresh the rex API record) and open a PR — never on main.
 EOF
 }
 
@@ -563,6 +1002,7 @@ case "${1:-}" in
     check)    [[ $# -eq 1 ]] || usage; cmd_check ;;
     to)       [[ $# -eq 2 ]] || usage; cmd_to "$2" ;;
     herdr-to) [[ $# -eq 2 ]] || usage; cmd_herdr_to "$2" ;;
+    rex-verify)  [[ $# -eq 1 ]] || usage; rc=0; rex_verify || rc=$?; exit "$rc" ;;
     rex-refresh) [[ $# -eq 1 ]] || usage; cmd_rex_refresh ;;
     *)        usage ;;
 esac
