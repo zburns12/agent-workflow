@@ -71,6 +71,12 @@
 #       answering). An API fingerprint other than drivers/rex.env's is a
 #       `note:` here, not a FAIL: the probe is what makes a refresh safe.
 #       FLEET_REX_VERIFY_WAIT (seconds, default 15) bounds each wait.
+#       The label is never one `rex ls` already shows (up to 3 nonces, then
+#       exit 3, nothing created); cleanup's fallback by label (when `rex new`
+#       returned no id) only touches a session that was not listed before
+#       `rex new`, and the temp directory is deleted only when it is exactly
+#       the rex-verify.XXXXXX directory this run made (FOLLOWUP-1).
+#       FLEET_REX_VERIFY_NONCES (tests only): the candidate nonces, in order.
 #   t3-bump.sh rex-refresh
 #       Re-takes the Rex compatibility record after a real API change (REX API
 #       DRIFT, once drivers/rex.sh is ported). Runs `rex-verify` FIRST and
@@ -534,7 +540,8 @@ REX_VERIFY_OPS=(server.version api.list session.create process.running format.sc
     status.working prompt status.blocked prompt.refused send-key status.done write process.exit
     format.after-exit kill session.destroy state.after-kill)
 
-PV_SID="" PV_BID="" PV_LABEL="" PV_TMP="" PV_DONE="" PV_FAILS=0 PV_CLEANED=0 PV_LEFT=""
+PV_SID="" PV_BID="" PV_LABEL="" PV_TMP="" PV_TMP_MADE="" PV_DONE="" PV_FAILS=0 PV_CLEANED=0 PV_LEFT=""
+PV_PRE_OK=0 PV_PRE_IDS="" PV_NEW_TRIED=0
 PV_RC=0 PV_OUT="" PV_ERR=""
 pv_ok()   { PV_DONE="$PV_DONE $1 "; echo "ok:   $1 — $2"; }
 pv_fail() { PV_DONE="$PV_DONE $1 "; PV_FAILS=$((PV_FAILS + 1)); echo "FAIL: $1 — $2"; }
@@ -547,9 +554,14 @@ pv_skip_rest() {
 }
 # pv_rx ARGS... — rex --autostart=false [-S server] ARGS; PV_RC/PV_OUT/PV_ERR.
 pv_rx() {
-    local errf
-    errf="$(mktemp "$PV_TMP/rx.XXXXXX")"
+    local errf=""
     PV_RC=0
+    # FOLLOWUP-1: never run with an unchecked stderr path (a failed mktemp
+    # would leave it empty, or put it at /rx.* when PV_TMP is empty).
+    [[ -n "$PV_TMP" && -d "$PV_TMP" ]] && errf="$(mktemp "$PV_TMP/rx.XXXXXX" 2>/dev/null)" || errf=""
+    if [[ -z "$errf" || ! -f "$errf" ]]; then
+        PV_RC=125 PV_OUT="" PV_ERR="rex-verify: cannot create a temp file in '${PV_TMP}'"; return 0
+    fi
     if [[ -n "$REX_ADDR" ]]; then
         PV_OUT="$("$REX_B" --autostart=false -S "$REX_ADDR" "$@" 2>"$errf")" || PV_RC=$?
     else
@@ -561,9 +573,12 @@ pv_rx() {
 # pv_ctl OP ARGS... — bin/fleet-ctl.sh (-> drivers/rex.sh) with the probe's
 # own launch-record directory and the CLI the probe resolved; PV_RC/PV_OUT/PV_ERR.
 pv_ctl() {
-    local errf
-    errf="$(mktemp "$PV_TMP/ctl.XXXXXX")"
+    local errf=""
     PV_RC=0
+    [[ -n "$PV_TMP" && -d "$PV_TMP" ]] && errf="$(mktemp "$PV_TMP/ctl.XXXXXX" 2>/dev/null)" || errf=""
+    if [[ -z "$errf" || ! -f "$errf" ]]; then
+        PV_RC=125 PV_OUT="" PV_ERR="rex-verify: cannot create a temp file in '${PV_TMP}'"; return 0
+    fi
     PV_OUT="$(env FLEET_REX_BIN="$REX_B" FLEET_REX_STATE_DIR="$PV_TMP/state" FLEET_REX_OUTPUT_LINES=0 \
         "$KIT_ROOT/bin/fleet-ctl.sh" "$@" 2>"$errf")" || PV_RC=$?
     PV_ERR="$(tr '\n' ' ' < "$errf")"
@@ -611,28 +626,83 @@ try: ss = json.load(sys.stdin).get("sessions") or []
 except Exception: print("?"); sys.exit(0)
 print("yes" if any(s.get("session_id") == sys.argv[1] for s in ss if isinstance(s, dict)) else "no")' "session:$PV_SID" <<<"$PV_OUT"
 }
-# pv_cleanup — remove the probe session (by id; by its unique label when
-# `rex new` gave no usable id), the launch record and the temp directory.
+# pv_rm_tmp — delete the temp directory THIS run created, and nothing else
+# (FOLLOWUP-1): PV_TMP_MADE is the exact path `mktemp -d` returned, set once.
+# It must be non-empty, absolute, still a real directory, named
+# rex-verify.XXXXXX, and its real path must not be /, $HOME, or the current
+# directory or one of its ancestors. Any doubt: delete nothing, one warning.
+pv_rm_tmp() {
+    local d="$PV_TMP_MADE" base real="" cwd="" home="" why=""
+    [[ -n "$d" ]] || return 0
+    base="${d##*/}"
+    if [[ "$d" != /* ]]; then
+        why="not an absolute path"
+    elif [[ -L "$d" || ! -d "$d" ]]; then
+        why="not a directory (any more)"
+    elif [[ ! "$base" =~ ^rex-verify\.[A-Za-z0-9]{6}$ ]]; then
+        why="its name does not match the rex-verify.XXXXXX template"
+    else
+        real="$(cd -- "$d" 2>/dev/null && pwd -P)" || real=""
+        cwd="$(pwd -P 2>/dev/null)" || cwd=""
+        if [[ -n "${HOME:-}" && -d "$HOME" ]]; then home="$(cd -- "$HOME" 2>/dev/null && pwd -P)" || home=""; fi
+        if [[ -z "$real" ]]; then
+            why="its real path cannot be resolved"
+        elif [[ "$real" == / || "$d" == / ]]; then
+            why="it is /"
+        elif [[ "$real" == "$home" || "$d" == "${HOME:-}" ]]; then
+            why="it is \$HOME"
+        elif [[ -z "$cwd" ]]; then
+            why="the current directory cannot be read"
+        elif [[ "$cwd" == "$real" || "$cwd" == "$real"/* ]]; then
+            why="it is the current directory or an ancestor of it"
+        fi
+    fi
+    if [[ -n "$why" ]]; then
+        echo "warn: rex-verify: not deleting '$d': $why — remove it by hand if it is the probe's temp directory" >&2
+        return 0
+    fi
+    rm -rf -- "$d"
+}
+# pv_cleanup — remove the probe session (by id; when `rex new` gave no usable
+# id, by its label, but only a session that was NOT in the listing taken
+# before `rex new`), the launch record and the temp directory.
 # Idempotent; run on every exit path, INT and TERM included.
 pv_cleanup() {
     [[ $PV_CLEANED -eq 1 ]] && return 0
     PV_CLEANED=1
-    if [[ -n "$PV_TMP" && -d "$PV_TMP" ]]; then
-        if [[ -z "$PV_SID" && -n "$PV_LABEL" ]]; then
+    local uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' found=""
+    if [[ -z "$PV_SID" && $PV_NEW_TRIED -eq 1 && -n "$PV_LABEL" ]]; then
+        if [[ $PV_PRE_OK -ne 1 ]]; then
+            PV_LEFT="the session list could not be read before \`rex new\`, so a session labelled '$PV_LABEL' cannot be told apart from one that was already there — check the Rex app and remove the probe's session there if it exists"
+            echo "warn: rex-verify: $PV_LEFT" >&2
+        else
             pv_rx ls --json
-            [[ $PV_RC -eq 0 ]] && PV_SID="$(python3 -c 'import json,sys
-for s in json.load(sys.stdin).get("sessions") or []:
-    if s.get("label") == sys.argv[1]: print(str(s.get("session_id") or "").replace("session:", "")); break' "$PV_LABEL" <<<"$PV_OUT" 2>/dev/null)" || true
-        fi
-        if [[ -n "$PV_SID" && "$(pv_listed)" != no ]]; then
-            pv_rx kill "session:$PV_SID"
-            if [[ $PV_RC -ne 0 && $PV_RC -ne 3 ]]; then
-                echo "warn: could not remove the probe session session:$PV_SID ('$PV_LABEL', exit $PV_RC: $PV_ERR) — remove it in the Rex app" >&2
-                PV_LEFT="session:$PV_SID ('$PV_LABEL') could NOT be removed — remove it in the Rex app"
+            if [[ $PV_RC -eq 0 ]]; then
+                found="$(python3 -c 'import json,sys
+pre = set(sys.argv[2].split())
+ids = [str(s.get("session_id") or "").replace("session:", "") for s in json.load(sys.stdin).get("sessions") or []
+       if isinstance(s, dict) and s.get("label") == sys.argv[1]]
+new = [i for i in ids if i and i not in pre]
+print(new[0] if len(new) == 1 else ("MANY" if new else ""))' "$PV_LABEL" "$PV_PRE_IDS" <<<"$PV_OUT" 2>/dev/null)" || found="UNREADABLE"
+            else
+                found="UNREADABLE"
+            fi
+            if [[ "$found" =~ $uuid ]]; then
+                PV_SID="$found"
+            elif [[ -n "$found" ]]; then
+                PV_LEFT="could not tell which session labelled '$PV_LABEL' is the probe's ($found) — check the Rex app and remove the probe's session there"
+                echo "warn: rex-verify: $PV_LEFT" >&2
             fi
         fi
-        rm -rf -- "${PV_TMP:?}"
     fi
+    if [[ "$PV_SID" =~ $uuid && "$(pv_listed)" != no ]]; then
+        pv_rx kill "session:$PV_SID"
+        if [[ $PV_RC -ne 0 && $PV_RC -ne 3 ]]; then
+            echo "warn: could not remove the probe session session:$PV_SID ('$PV_LABEL', exit $PV_RC: $PV_ERR) — remove it in the Rex app" >&2
+            PV_LEFT="session:$PV_SID ('$PV_LABEL') could NOT be removed — remove it in the Rex app"
+        fi
+    fi
+    pv_rm_tmp
     return 0
 }
 
@@ -651,7 +721,8 @@ pv_end() {
 # rex_verify — the live contract probe (header: `rex-verify`). Returns 0 when
 # every operation passed, 1 on any FAIL, 3 when it cannot probe.
 rex_verify() {
-    PV_SID="" PV_BID="" PV_PID="" PV_LABEL="" PV_TMP="" PV_DONE="" PV_FAILS=0 PV_CLEANED=0 PV_LEFT=""
+    PV_SID="" PV_BID="" PV_PID="" PV_LABEL="" PV_TMP="" PV_TMP_MADE="" PV_DONE="" PV_FAILS=0 PV_CLEANED=0 PV_LEFT=""
+    PV_PRE_OK=0 PV_PRE_IDS="" PV_NEW_TRIED=0
     local wait="${FLEET_REX_VERIFY_WAIT:-15}"
     [[ "$wait" =~ ^[0-9]{1,4}$ ]] && (( 10#$wait > 0 )) \
         || { echo "error: rex-verify: FLEET_REX_VERIFY_WAIT must be a whole number of seconds (1-9999), got '$wait'" >&2; return 3; }
@@ -660,13 +731,56 @@ rex_verify() {
     [[ -n "$REX_B" ]] || { echo "error: rex-verify: no rex CLI found (rex_resolve_bin) — nothing probed" >&2; return 3; }
     [[ $REX_ADDR_OK -eq 1 ]] || { echo "error: rex-verify: FLEET_REX_SERVER='${FLEET_REX_SERVER:-}' is not a local unix:// server — remote Rex hosts are not supported yet (LYS-725 phase 2); nothing probed" >&2; return 3; }
     [[ -n "$REX_SV" ]] || { echo "error: rex-verify: the Rex server (${REX_ADDR:-local Rex server}) is not running or not answering — open Rex; this script never starts it. Nothing probed." >&2; return 3; }
-    PV_TMP="$(mktemp -d "${TMPDIR:-/tmp}/rex-verify.XXXXXX")"
-    PV_TMP="$(cd "$PV_TMP" && pwd -P)"
+    local where="${REX_ADDR:-local Rex server}" nonce="" label_ok cwd_seen pid_seen recs f ack made="" pre="" c
+    local -a srv=(--autostart=false) cands=()
+    [[ -n "$REX_ADDR" ]] && srv+=(-S "$REX_ADDR")
+    # The label (FOLLOWUP-1): list the sessions BEFORE anything exists, and
+    # never take a label that is already there (as spawn refuses its own). The
+    # ids listed here are never touched by the label fallback in pv_cleanup.
+    # FLEET_REX_VERIFY_NONCES (tests only) gives the candidate nonces in order.
+    if pre="$("$REX_B" "${srv[@]}" ls --json 2>/dev/null)" \
+        && pre="$(python3 -c 'import json,sys
+ss = json.load(sys.stdin).get("sessions")
+if not isinstance(ss, list): sys.exit(1)
+for s in ss:
+    if isinstance(s, dict): print(str(s.get("session_id") or "").replace("session:", ""), s.get("label") or "")' <<<"$pre" 2>/dev/null)"; then
+        PV_PRE_OK=1
+        PV_PRE_IDS="$(cut -d' ' -f1 <<<"$pre" | tr '\n' ' ')"
+    fi
+    if [[ -n "${FLEET_REX_VERIFY_NONCES:-}" ]]; then
+        read -r -a cands <<<"$FLEET_REX_VERIFY_NONCES"
+    else
+        for c in 1 2 3; do cands+=("$(python3 -c 'import secrets; print(secrets.token_hex(4))' 2>/dev/null)"); done
+    fi
+    for c in ${cands[@]+"${cands[@]:0:3}"}; do
+        [[ "$c" =~ ^[0-9a-f]{8}$ ]] || continue
+        if [[ $PV_PRE_OK -eq 1 ]] && grep -qxF -- "fleet-verify/$c" <<<"$(cut -s -d' ' -f2- <<<"$pre")"; then
+            continue
+        fi
+        nonce="$c"; break
+    done
+    if [[ -z "$nonce" ]]; then
+        echo "error: rex-verify: no free fleet-verify/<nonce> label after ${#cands[@]} tries (taken on $where, or no nonce could be made) — nothing created" >&2
+        return 3
+    fi
+    PV_LABEL="fleet-verify/$nonce"
+    # The temp directory (FOLLOWUP-1): every step checked; on failure one
+    # line, exit 3, no trap, and only a directory this run made is removed.
+    made="$(mktemp -d "${TMPDIR:-/tmp}/rex-verify.XXXXXX" 2>/dev/null)" || made=""
+    if [[ -z "$made" || ! -d "$made" ]]; then
+        echo "error: rex-verify: cannot create a temp directory under '${TMPDIR:-/tmp}' (mktemp -d failed) — nothing probed" >&2
+        return 3
+    fi
+    PV_TMP_MADE="$made"
+    PV_TMP="$(cd -- "$made" 2>/dev/null && pwd -P)" || PV_TMP=""
+    if [[ -z "$PV_TMP" || ! -d "$PV_TMP" ]] || ! ( umask 077 && mkdir -- "$PV_TMP/state" "$PV_TMP/cwd" ) 2>/dev/null; then
+        echo "error: rex-verify: cannot set up the temp directory '$made' — nothing probed" >&2
+        PV_TMP=""; pv_rm_tmp
+        return 3
+    fi
     trap 'pv_cleanup' EXIT
     trap 'pv_cleanup; exit 130' INT
     trap 'pv_cleanup; exit 143' TERM
-    ( umask 077 && mkdir "$PV_TMP/state" "$PV_TMP/cwd" )
-    local where="${REX_ADDR:-local Rex server}" nonce label_ok cwd_seen pid_seen recs f ack
     echo "rex-verify: rex ${REX_SV} (API revision ${REX_SA:-unknown}) at $where"
 
     # server.version — the driver's preflight reads rex_version and api_revision.
@@ -702,9 +816,8 @@ print(" ".join(x for x in sys.argv[1].split() if x not in have))' "$REX_API_METH
     # spawn runs it (duplicated: spawn needs a worktree and an agent). The
     # launch wrapper is the driver's, byte for byte, so FLEET_REX_TTY and
     # FLEET_REX_HOOK reach the script exactly as they reach claude's hooks.
-    nonce="$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
-    PV_LABEL="fleet-verify/$nonce"
     local hook="$KIT_ROOT/drivers/rex-status.sh"
+    PV_NEW_TRIED=1
     pv_rx new "$PV_LABEL" -c "$PV_TMP/cwd" --keep-open --json -- \
         /usr/bin/env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SSE_PORT \
         -u CMUX_WORKSPACE_ID -u CMUX_SURFACE_ID -u CMUX_SOCKET_PATH -u T3CODE_THREADS_TOKEN \
@@ -729,8 +842,11 @@ print(str(d.get("session_id") or "").replace("session:", ""), str(((w[0] or {}).
     # The launch record spawn would write (duplicated: write_record is
     # spawn-only), in the probe's own 0700 directory, so the driver's kill and
     # prompt provenance checks run for real.
-    ( umask 077 && printf 'block=%s\nserver=%s\nlabel=%s\nworktree=%s\ncreated=%s\n' \
-        "$PV_BID" "${REX_ADDR:-local}" "$PV_LABEL" "$PV_TMP/cwd" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$PV_TMP/state/$PV_SID" )
+    if ! ( umask 077 && printf 'block=%s\nserver=%s\nlabel=%s\nworktree=%s\ncreated=%s\n' \
+        "$PV_BID" "${REX_ADDR:-local}" "$PV_LABEL" "$PV_TMP/cwd" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$PV_TMP/state/$PV_SID" ) 2>/dev/null; then
+        pv_fail session.create "session:$PV_SID created, but its launch record $PV_TMP/state/$PV_SID could not be written"
+        pv_skip_rest "no launch record"; pv_end; return 1
+    fi
     # pid: spawn's confirmation loop reads it from `process` (duplicated).
     local i
     PV_PID=""
