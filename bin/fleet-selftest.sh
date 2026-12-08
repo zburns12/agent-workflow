@@ -4179,4 +4179,219 @@ set --
 pi22_same "FOLLOWUP-1"
 ok "pi-worker agent dir <client>/<slug>: a--b/c and a/b--c differ; '.', '..', a leading dot or a '/' in client or slug -> exit 2"
 
-echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker) verified" >&2
+echo "== 24. codex-audit.sh logs every audit decision (LYS-790: fake codex, scratch FLEET_ROUTING_LOG, env -i, temp HOME)" >&2
+# Its own sandbox kit (codex-audit.sh, fleet-policy.sh, the real tables), a
+# fake codex that records each call and, on `exec`, a copy of the decision log
+# as it stood when the prompt arrived. Every log is a scratch file under $WORK.
+SB24="$WORK/kit24" CXB24="$WORK/cx24bin" CXR24="$WORK/cx24rec" CXH24="$WORK/cx24home" L24D="$WORK/log24"
+mkdir -p "$SB24/bin" "$SB24/routing" "$CXB24" "$CXH24" "$L24D"
+cp "$KIT_ROOT/bin/codex-audit.sh" "$KIT_ROOT/bin/fleet-policy.sh" "$SB24/bin/"
+cp "$KIT_ROOT/routing/classes.tsv" "$KIT_ROOT/routing/providers.tsv" "$SB24/routing/"
+printf '{}\n' > "$SB24/codex-audit.schema.json"
+cat > "$CXB24/codex" <<'EOF'
+#!/bin/sh
+echo "$1" >> "$CXREC/calls"
+[ "$1" = doctor ] && exit 0
+if [ "$1" = exec ]; then
+    cat "$CXLOG" > "$CXREC/log-at-exec" 2>/dev/null || : > "$CXREC/log-at-exec"
+    cat > "$CXREC/prompt"
+    out=""
+    while [ $# -gt 0 ]; do [ "$1" = --output-last-message ] && out="$2"; shift; done
+    printf '{"findings":[],"verdict":"fake-clean"}\n' > "$out"
+    exit 0
+fi
+exit 3
+EOF
+chmod +x "$SB24"/bin/*.sh "$CXB24/codex"
+# cx24 LOG WORKTREE [ARGS...] — codex-audit.sh from kit24 with LOG as the decision log;
+# stdout / stderr in $CXR24.out / .err, exit code in RC24.
+cx24() {
+    local log="$1" wt="$2"; shift 2
+    rm -rf "$CXR24" "$WORK/cx24out"; mkdir -p "$CXR24"
+    RC24=0
+    env -i HOME="$CXH24" PATH="$CXB24:/usr/bin:/bin" TMPDIR="$WORK" CXREC="$CXR24" CXLOG="$log" \
+        FLEET_POLICY_MAX_AGE_DAYS=999999 FLEET_ROUTING_LOG="$log" CODEX_AUDIT_MODEL=model-24 \
+        "$SB24/bin/codex-audit.sh" "$wt" main --out "$WORK/cx24out" "$@" >"$CXR24.out" 2>"$CXR24.err" || RC24=$?
+}
+not_run24() {   # not_run24 WHAT — the fake codex was never asked to exec
+    [[ ! -e "$CXR24/prompt" ]] && ! grep -qv '^doctor$' "$CXR24/calls" 2>/dev/null \
+        || fail "24: $1: the fake codex was run: $(cat "$CXR24/calls" 2>/dev/null)"
+}
+# want24 LOG N LINE — line N of LOG, minus its time field, is exactly LINE
+# (tabs as given), and the time field is a UTC timestamp.
+want24() {
+    local got
+    got="$(sed -n "$2p" "$1")"
+    [[ "$(cut -f1 <<<"$got")" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ && "$(cut -f2- <<<"$got")" == "$3" ]] \
+        || fail "24: line $2 of $1 is '$got', want '<time>	$3'"
+}
+lines24() { if [[ -e "$1" ]]; then wc -l < "$1" | tr -d ' '; else echo 0; fi; }
+cxrepo24() {   # cxrepo24 DIR — a repo one commit ahead of main whose diff carries a marker
+    make_scratch_repo "$1"
+    git -C "$1" checkout -q -b feature
+    echo "DIFF-MARKER-24 sk-not-a-secret-24" > "$1/diffname24.txt"
+    git -C "$1" add diffname24.txt && git -C "$1" -c user.email=selftest@local -c user.name=selftest commit -qm change24
+}
+T24=$'\t'
+A24="$WORK/cx24-a" B24="$WORK/cx24-b" C24="$WORK/cx24-c"
+cxrepo24 "$A24"; cxrepo24 "$B24"; cxrepo24 "$C24"
+printf 'CONTEXT-MARKER-24\n' > "$WORK/cx24-context.txt"
+
+# a. allowed by --data-class: one `audit … allowed` line, written before the prompt reached codex.
+LOG24="$L24D/a.log"
+cx24 "$LOG24" "$A24" --data-class internal --context "$WORK/cx24-context.txt"
+[[ $RC24 -eq 0 && "$(cat "$CXR24.out")" == '{"findings":[],"verdict":"fake-clean"}' && -s "$CXR24/prompt" ]] \
+    || fail "24: allowed by --data-class: exit $RC24: $(cat "$CXR24.out" "$CXR24.err")"
+[[ "$(lines24 "$LOG24")" == 1 ]] || fail "24: allowed by --data-class: $(lines24 "$LOG24") log lines, want 1"
+want24 "$LOG24" 1 "audit${T24}-${T24}-${T24}internal${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}model-24${T24}allowed${T24}-${T24}$A24"
+[[ "$(lines24 "$CXR24/log-at-exec")" == 1 ]] && cmp -s "$LOG24" "$CXR24/log-at-exec" \
+    || fail "24: the allowed line was not in the log before codex exec ran: $(cat "$CXR24/log-at-exec")"
+[[ "$(cat "$CXR24.err")" == "note: no launch record for $A24 in $LOG24; class internal is taken from --data-class and is not verified."* ]] \
+    || fail "24: allowed by --data-class: stderr changed: $(cat "$CXR24.err")"
+# a second audit on the same worktree: still allowed, one more line, same output
+cx24 "$LOG24" "$A24" --data-class internal
+[[ $RC24 -eq 0 && -s "$CXR24/prompt" && "$(lines24 "$LOG24")" == 2 ]] \
+    || fail "24: second allowed audit after an audit line: exit $RC24, $(lines24 "$LOG24") lines: $(cat "$CXR24.err")"
+want24 "$LOG24" 2 "audit${T24}-${T24}-${T24}internal${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}model-24${T24}allowed${T24}-${T24}$A24"
+ok "codex-audit.sh allowed (--data-class): exactly one 14-field audit…allowed line per run, in the log before codex exec; a second run after it is still allowed"
+
+# b. allowed by the launch record: client and class from it, source `launch record`; the
+#    audit line never replaces the record (a second run reads the record again).
+LOG24="$L24D/b.log"
+printf '%s\n' "2026-12-01T00:00:00Z${T24}launched${T24}betterblend${T24}b24${T24}client-confidential${T24}client floor${T24}T2${T24}claude${T24}anthropic${T24}-${T24}m${T24}allowed${T24}-${T24}$B24" > "$LOG24"
+for n24 in 2 3; do
+    cx24 "$LOG24" "$B24"
+    [[ $RC24 -eq 0 && -s "$CXR24/prompt" && "$(grep -cv '^codex-audit: ' "$CXR24.err")" == 0 ]] \
+        || fail "24: allowed by the launch record (run $((n24 - 1))): exit $RC24: $(cat "$CXR24.err")"
+    [[ "$(lines24 "$LOG24")" == "$n24" ]] || fail "24: allowed by the launch record: $(lines24 "$LOG24") lines, want $n24"
+    want24 "$LOG24" "$n24" "audit${T24}betterblend${T24}-${T24}client-confidential${T24}launch record${T24}X${T24}codex${T24}openai${T24}-${T24}model-24${T24}allowed${T24}-${T24}$B24"
+done
+ok "codex-audit.sh allowed (launch record): the audit line names the record's client and class, source 'launch record'; a second run still reads the launched record"
+
+# c. the allowed line cannot be appended: the audit stops non-zero and codex never runs.
+LOG24="$L24D/c-readonly.log"
+: > "$LOG24"; chmod 400 "$LOG24"
+if [[ -w "$LOG24" ]]; then
+    echo "   skipped: running as root, a read-only log is still writable" >&2
+else
+    cx24 "$LOG24" "$A24" --data-class internal
+    [[ $RC24 -ne 0 && $RC24 -ne 5 && ! -s "$CXR24.out" ]] && grep -q 'could not be written to the decision log' "$CXR24.err" \
+        || fail "24: allowed but the line cannot be appended: exit $RC24: $(cat "$CXR24.out" "$CXR24.err")"
+    not_run24 "allowed with an unwritable log"
+    [[ ! -s "$LOG24" ]] || fail "24: the read-only log was written"
+fi
+chmod 600 "$LOG24"
+ok "codex-audit.sh: an allowed decision whose line cannot be appended -> non-zero exit (not 5), nothing sent to codex"
+
+# d. every exit-5 refusal: existing stderr line unchanged, one audit…denied line with its
+#    reason, codex never run; a second run behaves the same and adds one more line.
+# deny24 WHAT LOG WT WANT-STDERR-LINE WANT-LOG-LINE [ARGS...]
+deny24() {
+    local what="$1" log="$2" wt="$3" err="$4" line="$5" n0 run; shift 5
+    for run in 1 2; do
+        n0="$(lines24 "$log")"
+        cx24 "$log" "$wt" "$@"
+        [[ $RC24 -eq 5 && ! -s "$CXR24.out" && "$(cat "$CXR24.err")" == "$err" ]] \
+            || fail "24: $what (run $run): exit $RC24, stderr: $(cat "$CXR24.err")"
+        not_run24 "$what (run $run)"
+        [[ "$(lines24 "$log")" == $((n0 + 1)) ]] || fail "24: $what (run $run): $(lines24 "$log") log lines, want $((n0 + 1))"
+        want24 "$log" $((n0 + 1)) "$line"
+    done
+}
+LOG24="$L24D/d.log"
+: > "$LOG24"   # a refusal appends to an existing log; it never creates one (24e)
+deny24 "no class" "$LOG24" "$C24" \
+    "DENIED: codex-audit: no data class for $C24 — no 'launched' record for it in $LOG24; pass --data-class <internal|client-confidential|restricted>. Nothing was sent to codex." \
+    "audit${T24}-${T24}-${T24}-${T24}-${T24}X${T24}codex${T24}openai${T24}-${T24}model-24${T24}denied${T24}no data class${T24}$C24"
+deny24 "--data-class restricted" "$LOG24" "$C24" \
+    "DENIED: codex-audit for $C24: class restricted, provider openai: class restricted is higher than the max class client-confidential of provider openai key -. Nothing was sent to codex; Zach's own review of the diff is the independent review." \
+    "audit${T24}-${T24}-${T24}restricted${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}model-24${T24}denied${T24}class restricted is higher than the max class client-confidential of provider openai key -${T24}$C24" \
+    --data-class restricted
+deny24 "--data-class unknown" "$LOG24" "$C24" \
+    "DENIED: codex-audit for $C24: class -, provider openai: unknown data class. Nothing was sent to codex; Zach's own review of the diff is the independent review." \
+    "audit${T24}-${T24}-${T24}-${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}model-24${T24}denied${T24}unknown data class${T24}$C24" \
+    --data-class top-secret
+printf '%s\n' "2026-12-01T00:00:00Z${T24}launched${T24}fleet${T24}r24${T24}restricted${T24}spec header${T24}T0${T24}pi${T24}lmstudio${T24}-${T24}m${T24}allowed${T24}-${T24}$C24" >> "$LOG24"
+deny24 "restricted launch record" "$LOG24" "$C24" \
+    "DENIED: codex-audit for $C24: class restricted, provider openai: class restricted is higher than the max class client-confidential of provider openai key -. Nothing was sent to codex; Zach's own review of the diff is the independent review." \
+    "audit${T24}fleet${T24}-${T24}restricted${T24}launch record${T24}X${T24}codex${T24}openai${T24}-${T24}model-24${T24}denied${T24}class restricted is higher than the max class client-confidential of provider openai key -${T24}$C24"
+deny24 "--data-class below the record" "$LOG24" "$C24" \
+    "DENIED: codex-audit for $C24: class internal, provider openai: --data-class internal is lower than the class restricted recorded at launch. Nothing was sent to codex; Zach's own review of the diff is the independent review." \
+    "audit${T24}fleet${T24}-${T24}internal${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}model-24${T24}denied${T24}--data-class internal is lower than the class restricted recorded at launch${T24}$C24" \
+    --data-class internal
+LOG24="$L24D/d-bad.log"
+printf '%s\n' "2026-12-01T00:00:00Z${T24}launched${T24}fleet${T24}b24${T24}secret${T24}client floor${T24}T2${T24}claude${T24}anthropic${T24}-${T24}m${T24}allowed${T24}-${T24}$C24" > "$LOG24"
+deny24 "malformed record" "$LOG24" "$C24" \
+    "DENIED: codex-audit: line 1 of the decision log $LOG24 names $C24 but is not a well-formed 'launched' record. Nothing was sent to codex." \
+    "audit${T24}-${T24}-${T24}internal${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}model-24${T24}denied${T24}line 1 of the decision log is not a well-formed record${T24}$C24" \
+    --data-class internal
+ok "codex-audit.sh refusals (no class, --data-class restricted / unknown / below the record, restricted record, malformed record): exit 5, stderr unchanged, one audit…denied line with the reason, codex never run; a second run is identical"
+
+# e. the log itself is the problem: exit 5, the existing line, plus one line saying the
+#    decision could not be logged; codex never run; nothing written.
+mkdir -p "$L24D/dir.log"
+printf 'x\n' > "$L24D/target.log"; ln -s "$L24D/target.log" "$L24D/link.log"
+for log24 in "$L24D/dir.log" "$L24D/link.log" /dev/null; do
+    cx24 "$log24" "$C24" --data-class internal
+    [[ $RC24 -eq 5 && ! -s "$CXR24.out" && "$(wc -l < "$CXR24.err" | tr -d ' ')" == 2 \
+        && "$(sed -n 1p "$CXR24.err")" == "DENIED: codex-audit: the decision log $log24 exists but is not a readable regular file. Nothing was sent to codex." ]] \
+        && sed -n 2p "$CXR24.err" | grep -q 'could not be written to the decision log' \
+        || fail "24: log $log24: exit $RC24: $(cat "$CXR24.out" "$CXR24.err")"
+    not_run24 "log $log24"
+done
+[[ "$(cat "$L24D/target.log")" == x && -z "$(ls -A "$L24D/dir.log")" ]] || fail "24: a refused log target was written"
+LOG24="$L24D/e-readonly.log"
+: > "$LOG24"; chmod 400 "$LOG24"
+if [[ ! -w "$LOG24" ]]; then
+    cx24 "$LOG24" "$C24"
+    [[ $RC24 -eq 5 && "$(wc -l < "$CXR24.err" | tr -d ' ')" == 2 ]] && sed -n 1p "$CXR24.err" | grep -q "^DENIED: codex-audit: no data class for $C24" \
+        && sed -n 2p "$CXR24.err" | grep -q 'could not be written to the decision log' \
+        || fail "24: refusal with an unwritable log: exit $RC24: $(cat "$CXR24.err")"
+    not_run24 "refusal with an unwritable log"
+fi
+chmod 600 "$LOG24"
+# no log yet: the refusal is exactly as before (one line, exit 5) and creates nothing
+cx24 "$L24D/e-absent/decisions.log" "$C24"
+[[ $RC24 -eq 5 && "$(wc -l < "$CXR24.err" | tr -d ' ')" == 1 && ! -e "$L24D/e-absent" ]] \
+    || fail "24: refusal with no log: exit $RC24, created: $(ls -A "$L24D/e-absent" 2>&1): $(cat "$CXR24.err")"
+not_run24 "refusal with no log"
+ok "codex-audit.sh: a directory, symlink or device log, or an unwritable log on a refusal -> exit 5, the existing DENIED: line plus one 'could not be written' line, codex never run; no log at all -> the one DENIED: line, nothing created"
+
+# f. forged or malformed `audit` lines naming the worktree refuse; a well-formed one with a
+#    class never stands in for a `launched` record.
+LOG24="$L24D/f.log"
+audit24="audit${T24}fleet${T24}-${T24}internal${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}m${T24}allowed${T24}-${T24}$C24"
+printf '%s\n' "2026-12-01T00:00:00Z${T24}$audit24" > "$LOG24"
+deny24 "well-formed audit line, no launched record" "$LOG24" "$C24" \
+    "DENIED: codex-audit: no data class for $C24 — no 'launched' record for it in $LOG24; pass --data-class <internal|client-confidential|restricted>. Nothing was sent to codex." \
+    "audit${T24}-${T24}-${T24}-${T24}-${T24}X${T24}codex${T24}openai${T24}-${T24}model-24${T24}denied${T24}no data class${T24}$C24"
+for bad24 in \
+    "2026-12-01T00:00:00Z${T24}audit${T24}fleet${T24}-${T24}internal${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}m${T24}allowed${T24}$C24" \
+    "2026-12-01T00:00:00Z${T24}audit${T24}fleet${T24}-${T24}internal${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}m${T24}allowed${T24}-${T24}$C24${T24}extra" \
+    "2026-12-01T00:00:00Z${T24}audit${T24}fleet${T24}-${T24}internal${T24}--data-class${T24}T2${T24}claude${T24}anthropic${T24}-${T24}m${T24}allowed${T24}-${T24}$C24" \
+    "2026-12-01T00:00:00Z${T24}audit${T24}fleet${T24}-${T24}secret${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}m${T24}allowed${T24}-${T24}$C24" \
+    "2026-12-01T00:00:00Z${T24}audit${T24}fleet${T24}-${T24}-${T24}-${T24}X${T24}codex${T24}openai${T24}-${T24}m${T24}allowed${T24}-${T24}$C24" \
+    "2026-12-01T00:00:00Z${T24}audit${T24}fleet${T24}-${T24}internal${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}m${T24}maybe${T24}-${T24}$C24" \
+    "2026-12-01T00:00:00Z${T24}audit${T24}fleet${T24}-${T24}internal${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}m${T24}denied${T24}-${T24}$C24" \
+    "2026-12-01T00:00:00Z${T24}audit${T24}fleet${T24}-${T24}internal${T24}spec header${T24}X${T24}codex${T24}openai${T24}-${T24}m${T24}allowed${T24}-${T24}$C24" \
+    "2026-12-01T00:00:00Z${T24}audit${T24}fleet${T24}s24${T24}internal${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}m${T24}allowed${T24}-${T24}$C24" \
+    "yesterday${T24}audit${T24}fleet${T24}-${T24}internal${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}m${T24}allowed${T24}-${T24}$C24" \
+    "2026-12-01T00:00:00Z${T24}audit${T24}fleet${T24}-${T24}internal${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}m${T24}allowed${T24}-${T24}rel$C24"; do
+    printf '%s\n%s\n' "2026-12-01T00:00:00Z${T24}launched${T24}fleet${T24}f24${T24}internal${T24}client floor${T24}T2${T24}claude${T24}anthropic${T24}-${T24}m${T24}allowed${T24}-${T24}$C24" "$bad24" > "$LOG24"
+    deny24 "malformed audit line '$bad24'" "$LOG24" "$C24" \
+        "DENIED: codex-audit: line 2 of the decision log $LOG24 names $C24 but is not a well-formed 'launched' record. Nothing was sent to codex." \
+        "audit${T24}-${T24}-${T24}internal${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}model-24${T24}denied${T24}line 2 of the decision log is not a well-formed record${T24}$C24" \
+        --data-class internal
+done
+ok "codex-audit.sh reader: a well-formed audit line never supplies the class; 11 forged or malformed audit lines naming the worktree (13 / 15 fields, wrong tier/harness/provider, unknown or missing class on allowed, bad decision, denied without reason, unknown source, a slug, bad time, relative path) -> exit 5 naming the line, one denied line"
+
+# g. no diff text, diff file name, context text or secret-looking value in any log line.
+cat "$L24D"/*.log > "$WORK/cx24-all.log" 2>/dev/null || true
+[[ "$(grep -c "${T24}model-24${T24}" "$WORK/cx24-all.log")" -ge 18 ]] || fail "24: fewer than 18 audit lines written by codex-audit.sh to scan"
+! grep -qE 'DIFF-MARKER-24|diffname24|CONTEXT-MARKER-24|sk-not-a-secret|change24' "$WORK/cx24-all.log" \
+    || fail "24: diff, file name or context text in the decision log: $(grep -E 'DIFF-MARKER-24|diffname24|CONTEXT-MARKER-24|sk-not-a-secret|change24' "$WORK/cx24-all.log")"
+awk -F'\t' '$2 == "audit" && NF != 14 { bad = 1 } END { exit bad }' "$WORK/cx24-all.log" || fail "24: an audit line without exactly 14 fields"
+[[ ! -e "$CXH24/.local" ]] || fail "24: codex-audit wrote under HOME (the real decision log path)"
+ok "codex-audit.sh audit lines: 14 fields, no diff text, diff file name, context text or secret; nothing under HOME"
+
+echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, audit log) verified" >&2
