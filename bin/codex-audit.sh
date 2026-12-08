@@ -42,9 +42,12 @@
 # class, class source, tier X, harness codex, provider openai, model,
 # allowed|denied, reason, worktree; never diff text, spec text or a secret).
 # An allowed line is written before codex sees the prompt; if it cannot be
-# written the audit stops (exit 1) and nothing is sent. A refusal that cannot
-# be logged still exits 5 and adds one `note:` line saying so; a refusal never
-# creates a log that does not exist yet (nothing to log against). The reader skips
+# written the audit stops (exit 1) and nothing is sent. An `allowed` line
+# records the policy decision, not that the audit completed. A refusal creates
+# the log if it is absent (dir 700, file 600, as for the launcher). A refusal
+# that cannot be logged still exits 5 and adds one `note:` line saying so,
+# except when the log is not a readable regular file: then the append is tried
+# quietly and stderr stays the single DENIED: line. The reader skips
 # well-formed `audit` lines; they never supply a class.
 # Residual: a caller who points FLEET_ROUTING_LOG elsewhere on purpose reaches the
 # --data-class-only path; it is never silent (a `note:` line names the log used).
@@ -134,10 +137,7 @@ audit_log() {   # audit_log CLASS DECISION REASON — 0, or 2 if not appended
 }
 # audit_deny REASON — log a refusal; a refusal that cannot be logged is still
 # a refusal, with one line saying so. The caller prints DENIED: and exits 5.
-# A refusal never creates the log: with no log there is no launch record
-# either, and a refused audit leaves no new state behind (fleet-selftest 21).
 audit_deny() {
-    [[ -n "$ROUTING_LOG" ]] && [[ -e "$ROUTING_LOG" || -L "$ROUTING_LOG" ]] || return 0
     audit_log "${FP_CLASS_LOG:-$DATA_CLASS}" denied "$1" 2>/dev/null \
         || echo "note: this refusal could not be written to the decision log ${ROUTING_LOG:-(no log path)}." >&2
 }
@@ -147,7 +147,8 @@ audit_deny() {
 if [[ -n "$ROUTING_LOG" ]] && [[ -e "$ROUTING_LOG" || -L "$ROUTING_LOG" ]] \
     && ! [[ -f "$ROUTING_LOG" && ! -L "$ROUTING_LOG" && -r "$ROUTING_LOG" ]]; then
     echo "DENIED: codex-audit: the decision log $ROUTING_LOG exists but is not a readable regular file. Nothing was sent to codex." >&2
-    audit_deny "the decision log is not a readable regular file"
+    # the log is the problem: try the append quietly, stderr stays one line
+    audit_log "$DATA_CLASS" denied "the decision log is not a readable regular file" 2>/dev/null || true
     exit 5
 fi
 if [[ -n "$ROUTING_LOG" && -f "$ROUTING_LOG" ]]; then

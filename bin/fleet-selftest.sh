@@ -3521,7 +3521,7 @@ for CX21_ENV in "FLEET_ROUTING_LOG=$LOG21" ""; do
         || fail "21: codex-audit with no record (${CX21_ENV:-default log}): exit $rc: $(cat "$R21/out" "$R21/err")"
     never_sent21 "with no record"
 done
-[[ ! -e "$CXH/.local" ]] || fail "21: codex-audit created something under HOME"
+[[ "$(cd "$CXH" && find . -mindepth 1 | sort | tr '\n' ' ')" == "./.local ./.local/state ./.local/state/fleet-routing ./.local/state/fleet-routing/decisions.log " && "$(wc -l < "$CXH/.local/state/fleet-routing/decisions.log" | tr -d ' ')" == 1 ]] && awk -F'\t' -v wt="$WORK/cx21-norec" 'NF == 14 && $1 ~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/ && $2 == "audit" && $4 == "-" && $7 == "X" && $8 == "codex" && $9 == "openai" && $10 == "-" && $12 == "denied" && $13 != "-" && $14 == wt { n++ } END { exit n != 1 }' "$CXH/.local/state/fleet-routing/decisions.log" || fail "21: codex-audit created something under HOME other than the decision log with one audit…denied line: $(cd "$CXH" && find . -mindepth 1) $(cat "$CXH/.local/state/fleet-routing/decisions.log" 2>/dev/null)"
 CX21_ENV="FLEET_ROUTING_LOG=$LOG21"
 # --data-class restricted -> 5, DENIED:, never sent
 rc=0; cx21 "$WORK/cx21-norec" --data-class restricted >"$R21/out" 2>"$R21/err" || rc=$?
@@ -4299,7 +4299,6 @@ deny24() {
     done
 }
 LOG24="$L24D/d.log"
-: > "$LOG24"   # a refusal appends to an existing log; it never creates one (24e)
 deny24 "no class" "$LOG24" "$C24" \
     "DENIED: codex-audit: no data class for $C24 — no 'launched' record for it in $LOG24; pass --data-class <internal|client-confidential|restricted>. Nothing was sent to codex." \
     "audit${T24}-${T24}-${T24}-${T24}-${T24}X${T24}codex${T24}openai${T24}-${T24}model-24${T24}denied${T24}no data class${T24}$C24"
@@ -4333,9 +4332,8 @@ mkdir -p "$L24D/dir.log"
 printf 'x\n' > "$L24D/target.log"; ln -s "$L24D/target.log" "$L24D/link.log"
 for log24 in "$L24D/dir.log" "$L24D/link.log" /dev/null; do
     cx24 "$log24" "$C24" --data-class internal
-    [[ $RC24 -eq 5 && ! -s "$CXR24.out" && "$(wc -l < "$CXR24.err" | tr -d ' ')" == 2 \
+    [[ $RC24 -eq 5 && ! -s "$CXR24.out" && "$(wc -l < "$CXR24.err" | tr -d ' ')" == 1 \
         && "$(sed -n 1p "$CXR24.err")" == "DENIED: codex-audit: the decision log $log24 exists but is not a readable regular file. Nothing was sent to codex." ]] \
-        && sed -n 2p "$CXR24.err" | grep -q 'could not be written to the decision log' \
         || fail "24: log $log24: exit $RC24: $(cat "$CXR24.out" "$CXR24.err")"
     not_run24 "log $log24"
 done
@@ -4350,12 +4348,16 @@ if [[ ! -w "$LOG24" ]]; then
     not_run24 "refusal with an unwritable log"
 fi
 chmod 600 "$LOG24"
-# no log yet: the refusal is exactly as before (one line, exit 5) and creates nothing
+# no log yet: the refusal (one DENIED: line, exit 5) creates the log with one denied line
 cx24 "$L24D/e-absent/decisions.log" "$C24"
-[[ $RC24 -eq 5 && "$(wc -l < "$CXR24.err" | tr -d ' ')" == 1 && ! -e "$L24D/e-absent" ]] \
-    || fail "24: refusal with no log: exit $RC24, created: $(ls -A "$L24D/e-absent" 2>&1): $(cat "$CXR24.err")"
+[[ $RC24 -eq 5 && "$(wc -l < "$CXR24.err" | tr -d ' ')" == 1 && "$(lines24 "$L24D/e-absent/decisions.log")" == 1 ]] \
+    || fail "24: refusal with no log: exit $RC24, $(lines24 "$L24D/e-absent/decisions.log") lines: $(cat "$CXR24.err")"
+want24 "$L24D/e-absent/decisions.log" 1 "audit${T24}-${T24}-${T24}-${T24}-${T24}X${T24}codex${T24}openai${T24}-${T24}model-24${T24}denied${T24}no data class${T24}$C24"
+[[ "$(stat -f %Lp "$L24D/e-absent/decisions.log" 2>/dev/null || stat -c %a "$L24D/e-absent/decisions.log")" == 600 \
+    && "$(stat -f %Lp "$L24D/e-absent" 2>/dev/null || stat -c %a "$L24D/e-absent")" == 700 ]] \
+    || fail "24: the log a refusal created is not dir 700 / file 600"
 not_run24 "refusal with no log"
-ok "codex-audit.sh: a directory, symlink or device log, or an unwritable log on a refusal -> exit 5, the existing DENIED: line plus one 'could not be written' line, codex never run; no log at all -> the one DENIED: line, nothing created"
+ok "codex-audit.sh: a directory, symlink or device log -> exit 5, only the existing DENIED: line; an unwritable regular log -> plus one 'could not be written' line; codex never run; no log at all -> the one DENIED: line and the log created (700/600) with one denied line"
 
 # f. forged or malformed `audit` lines naming the worktree refuse; a well-formed one with a
 #    class never stands in for a `launched` record.
