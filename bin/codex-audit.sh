@@ -154,13 +154,14 @@ if [[ -n "$ROUTING_LOG" ]] && [[ -e "$ROUTING_LOG" || -L "$ROUTING_LOG" ]] \
     exit 5
 fi
 # A NUL byte hides the rest of its line from `read`, so the raw-line checks
-# below could not see it. Counted on the file's bytes; a count that cannot be
-# taken refuses the same way.
+# below could not see it. Counted on the file's bytes, not through `read`; a
+# count that cannot be taken refuses the same way.
 if [[ -n "$ROUTING_LOG" && -f "$ROUTING_LOG" ]]; then
-    rec_bytes="$(LC_ALL=C wc -c < "$ROUTING_LOG" 2>/dev/null)" || rec_bytes=""
-    rec_nonul="$(set -o pipefail; LC_ALL=C tr -d '\000' < "$ROUTING_LOG" 2>/dev/null | LC_ALL=C wc -c)" || rec_nonul=""
-    rec_bytes="${rec_bytes//[[:space:]]/}" rec_nonul="${rec_nonul//[[:space:]]/}"
-    if ! [[ "$rec_bytes" =~ ^[0-9]+$ && "$rec_nonul" =~ ^[0-9]+$ && "$rec_bytes" == "$rec_nonul" ]]; then
+    # NUL bytes counted in ONE read of the file: an append by a concurrent
+    # launcher between two reads can neither fake nor hide a difference.
+    rec_nuls="$(set -o pipefail; LC_ALL=C tr -cd '\000' < "$ROUTING_LOG" 2>/dev/null | LC_ALL=C wc -c)" || rec_nuls=""
+    rec_nuls="${rec_nuls//[[:space:]]/}"
+    if ! [[ "$rec_nuls" =~ ^[0-9]+$ && "$rec_nuls" == 0 ]]; then
         echo "DENIED: codex-audit: the decision log $ROUTING_LOG contains a NUL byte (or could not be checked for one). Nothing was sent to codex." >&2
         # the log is the problem: try the append quietly, stderr stays one line
         audit_log "$DATA_CLASS" denied "the decision log contains a NUL byte" 2>/dev/null || true

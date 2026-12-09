@@ -4495,4 +4495,29 @@ cx24 "$L24D/j-audit-tail-clean.log" "$C24"
 not_run24 "audit-tail log without its NUL"
 ok "codex-audit.sh: a NUL byte after a valid audit line, inside a launched line, or on a line for another worktree -> the whole log refused, exit 5, one DENIED: line, a quiet denied line, codex never run; without the NUL: allowed, allowed, and the 15-field line refused as before"
 
+# k. FOLLOWUP-4: the NUL check reads the log ONCE. A wrapper `wc` first on PATH runs the
+#    real wc, then appends one valid record for another worktree to the log, as a launcher
+#    racing the audit would. A two-read count sees different sizes and refuses a clean log;
+#    the single read is unaffected and the audit is allowed.
+WCB24="$WORK/cx24wc"
+mkdir -p "$WCB24"
+cat > "$WCB24/wc" <<EOF
+#!/bin/sh
+/usr/bin/wc "\$@"; rc=\$?
+printf '%s\n' "2026-12-01T00:00:00Z${T24}launched${T24}fleet${T24}w24${T24}internal${T24}client floor${T24}T2${T24}claude${T24}anthropic${T24}-${T24}m${T24}allowed${T24}-${T24}$WORK/cx24-other" >> "\$CXLOG"
+echo call >> "\$CXREC/wc-calls"
+exit \$rc
+EOF
+chmod +x "$WCB24/wc"
+LOG24="$L24D/k.log"
+printf '%s\n' "2026-12-01T00:00:00Z${T24}launched${T24}fleet${T24}k24${T24}internal${T24}client floor${T24}T2${T24}claude${T24}anthropic${T24}-${T24}m${T24}allowed${T24}-${T24}$C24" > "$LOG24"
+rm -rf "$CXR24" "$WORK/cx24out"; mkdir -p "$CXR24"; RC24=0
+env -i HOME="$CXH24" PATH="$WCB24:$CXB24:/usr/bin:/bin" TMPDIR="$WORK" CXREC="$CXR24" CXLOG="$LOG24" \
+    FLEET_POLICY_MAX_AGE_DAYS=999999 FLEET_ROUTING_LOG="$LOG24" CODEX_AUDIT_MODEL=model-24 \
+    "$SB24/bin/codex-audit.sh" "$C24" main --out "$WORK/cx24out" >"$CXR24.out" 2>"$CXR24.err" || RC24=$?
+[[ -s "$CXR24/wc-calls" ]] || fail "24: the wrapper wc was never called, so this check proves nothing"
+[[ $RC24 -eq 0 && -s "$CXR24/prompt" ]] && ! grep -q 'NUL byte' "$CXR24.err" \
+    || fail "24: NUL check with a log appended to between reads: exit $RC24, want allowed: $(cat "$CXR24.err")"
+ok "codex-audit.sh NUL check: one read of the log; an append after each wc call (a racing launcher) does not refuse a clean log"
+
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, audit log) verified" >&2
