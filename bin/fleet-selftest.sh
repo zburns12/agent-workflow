@@ -4171,7 +4171,7 @@ echo "== 23. bin/t3-bump.sh rex-verify, the live contract probe, and rex-refresh
 # a real server: the orchestrator's live run, and the private-server run in
 # LYS-788's SUMMARY). Injection files in its dir: down, break (no-blocked |
 # no-ack), cli-version, server-version, server-api, api-extra, ls-fail-count,
-# new-fails, new-fails-created.
+# new-fails, new-fails-created, lock-tmp, kill-fails.
 SB23="$WORK/kit23"
 mkdir -p "$SB23/bin" "$SB23/drivers" "$SB23/t3"
 cp "$KIT_ROOT/bin/t3-bump.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$SB23/bin/"
@@ -4238,6 +4238,8 @@ if argv[:1] == ["new"]:
     st["sessions"][sid] = {"label": argv[1], "block": bid, "pid": st["pid"], "nonce": nonce, "screen": screen, "phase": "turn",
                            "records": [{"state": "working", "app": "fleet-verify", "updated_at": "t"}], "exit": None, "paste": "", "closed": False}
     save()
+    if has("lock-tmp"):     # the probe's temp directory stops taking files
+        os.chmod(os.path.dirname(opt("-c")), 0o500)
     if has("new-fails-created"):     # created, but the reply was lost
         sys.stderr.write("Error: stub: connection reset after session.create\n"); sys.exit(1)
     print(json.dumps({"session_id": "session:" + sid, "initial_windows": [{"window_id": "window:w", "block_ids": ["block:" + bid], "revision": 1}]})); sys.exit(0)
@@ -4317,6 +4319,8 @@ if argv[:1] == ["kill"]:
     sid = argv[1].replace("session:", "")
     if sid not in st["sessions"]:
         sys.stderr.write('Error: session target "%s" not found\n' % argv[1]); sys.exit(3)
+    if has("kill-fails"):
+        sys.stderr.write("Error: stub: session.destroy failed\n"); sys.exit(1)
     del st["sessions"][sid]; save(); sys.exit(0)
 sys.stderr.write("stub rex23: unsupported %s\n" % argv); sys.exit(2)
 REXPY23
@@ -4342,7 +4346,7 @@ clean23() {
     [[ -z "$(ls -A "$RTMP23")" ]] || fail "23: $1 left temp files: $(ls -A "$RTMP23")"
     [[ ! -e "$RHOME23/.local/state/fleet-rex" ]] || fail "23: $1 wrote a launch record to the default state dir"
 }
-reset23() { rm -f "$RSTUB23"/{state.json,calls,down,break,cli-version,server-version,server-api,api-extra,ls-fail-count,new-fails,new-fails-created}; : > "$RSTUB23/calls"; }
+reset23() { rm -f "$RSTUB23"/{state.json,calls,down,break,cli-version,server-version,server-api,api-extra,ls-fail-count,new-fails,new-fails-created,lock-tmp,kill-fails}; : > "$RSTUB23/calls"; }
 
 # a. a passing probe: one ok: line per operation, PASS, exit 0, nothing left.
 reset23
@@ -4506,20 +4510,46 @@ reset23; preseed23 fleet-verify/aaaaaaaa
 rc=0; out="$(rv23 FLEET_REX_VERIFY_NONCES="aaaaaaaa aaaaaaaa aaaaaaaa" -- rex-verify 2>&1)" || rc=$?
 [[ $rc -eq 3 && "$(wc -l <<<"$out" | tr -d ' ')" == 1 && -z "$(new_label23)" && "$(foreign_left23)" == "$FOREIGN23" && -z "$(ls -A "$RTMP23")" ]] \
     && grep -q 'no free fleet-verify/<nonce> label' <<<"$out" || fail "23: all labels taken -> exit $rc: $out"
-# h3. the pre-creation listing is unreadable, a session with the label exists, `rex new` fails ->
-#     the label fallback kills nothing and tells the person
-reset23; preseed23 fleet-verify/aaaaaaaa; echo 1 > "$RSTUB23/ls-fail-count"; touch "$RSTUB23/new-fails"
-rc=0; rv23 FLEET_REX_VERIFY_NONCES="aaaaaaaa" -- rex-verify >"$WORK/rv23.out" 2>&1 || rc=$?
-[[ $rc -eq 1 && "$(foreign_left23)" == "$FOREIGN23" ]] && grep -q '^FAIL: session.create' "$WORK/rv23.out" \
-    && grep -q "^warn: rex-verify: the session list could not be read before .rex new., so a session labelled 'fleet-verify/aaaaaaaa' cannot be told apart.*Rex app" "$WORK/rv23.out" \
-    && ! grep -q '"kill"' "$RSTUB23/calls" && [[ -z "$(ls -A "$RTMP23")" ]] \
-    || fail "23: unreadable listing + new fails -> exit $rc, sessions '$(foreign_left23)': $(cat "$WORK/rv23.out")"
+# h3. FOLLOWUP-2 #2: the pre-creation listing is unreadable -> exit 3 before `rex new`
+#     (a lost new reply could otherwise leave a session cleanup cannot tell apart)
+reset23; preseed23 fleet-verify/aaaaaaaa; echo 1 > "$RSTUB23/ls-fail-count"
+rc=0; out="$(rv23 FLEET_REX_VERIFY_NONCES="aaaaaaaa" -- rex-verify 2>&1)" || rc=$?
+[[ $rc -eq 3 && "$(wc -l <<<"$out" | tr -d ' ')" == 1 && -z "$(new_label23)" && "$(foreign_left23)" == "$FOREIGN23" && -z "$(ls -A "$RTMP23")" ]] \
+    && grep -q 'cannot read the session list' <<<"$out" && ! grep -q '"kill"' "$RSTUB23/calls" \
+    || fail "23: unreadable pre-creation listing -> exit $rc (expected 3, one line, no new/kill, no temp files): $out"
 # h4. `rex new` created the session but its reply was lost -> the one NEW session with the label is removed
 reset23; preseed23 fleet-verify/aaaaaaaa; touch "$RSTUB23/new-fails-created"
 rc=0; rv23 FLEET_REX_VERIFY_NONCES="aaaaaaaa cccccccc" -- rex-verify >"$WORK/rv23.out" 2>&1 || rc=$?
 [[ $rc -eq 1 && "$(new_label23)" == fleet-verify/cccccccc && "$(foreign_left23)" == "$FOREIGN23" ]] && grep -q '"kill"' "$RSTUB23/calls" \
     && [[ -z "$(ls -A "$RTMP23")" ]] || fail "23: lost new reply -> exit $rc, sessions '$(foreign_left23)': $(cat "$WORK/rv23.out")"
 reset23
-ok "rex-verify labels: a label already listed is skipped (next nonce; all taken -> exit 3, nothing created); with the listing unreadable and rex new failed, a same-label session is never killed (warning instead); a lost rex new reply still removes the probe's own new session, never the pre-existing one"
+ok "rex-verify labels: a label already listed is skipped (next nonce; all taken -> exit 3, nothing created); an unreadable listing -> exit 3 before rex new (no new/kill, no temp files); a lost rex new reply still removes the probe's own new session, never the pre-existing one"
+
+# i. FOLLOWUP-2 #1: cleanup kills the session even when no temp file can be
+#    made, and a session or temp dir left behind is named and never PASS.
+reset23; touch "$RSTUB23/lock-tmp"
+rc=0; rv23 -- rex-verify >"$WORK/rv23.out" 2>&1 || rc=$?
+LEFT23="$(ls -A "$RTMP23")"
+[[ -n "$LEFT23" ]] && chmod -R u+w "$RTMP23/$LEFT23" && rm -r -- "${RTMP23:?}/$LEFT23"
+[[ $rc -eq 1 && "$(foreign_left23)" == "" ]] && grep -q '"kill"' "$RSTUB23/calls" \
+    && tail -1 "$WORK/rv23.out" | grep -q "^FAIL: rex-verify — .*the temp directory '.*rex-verify\.......' remains" \
+    || fail "23: temp files impossible after creation -> exit $rc, sessions left '$(foreign_left23)': $(tail -4 "$WORK/rv23.out")"
+reset23; touch "$RSTUB23/kill-fails"
+rc=0; rv23 -- rex-verify >"$WORK/rv23.out" 2>&1 || rc=$?
+SID23="$(foreign_left23)"
+[[ $rc -eq 1 && -n "$SID23" ]] && tail -1 "$WORK/rv23.out" | grep -q "^FAIL: rex-verify — .*session:$SID23 ('fleet-verify/[0-9a-f]*') may remain: rex kill failed" \
+    && ! grep -q '^PASS' "$WORK/rv23.out" && [[ -z "$(ls -A "$RTMP23")" ]] \
+    || fail "23: rex kill failing -> exit $rc: $(tail -3 "$WORK/rv23.out")"
+reset23
+ok "rex-verify cleanup: the kill and its listing need no temp file (a temp dir that stops taking files still gets the session killed; the left temp dir is named, FAIL); a failed rex kill names the session that may remain, never PASS"
+
+# j. FOLLOWUP-2 #3: a relative TMPDIR is refused before anything exists.
+for tdir in . rel/tmp; do
+    reset23
+    rc=0; out="$(cd "$SCR23" && env "${ENV23[@]}" TMPDIR="$tdir" "$SB23/bin/t3-bump.sh" rex-verify 2>&1)" || rc=$?
+    [[ $rc -eq 3 && "$(wc -l <<<"$out" | tr -d ' ')" == 1 && "$(ls -A "$SCR23")" == SENTINEL ]] && grep -q 'is not an absolute path' <<<"$out" \
+        && ! grep -qE '"(new|kill|ls)"' "$RSTUB23/calls" || fail "23: TMPDIR=$tdir -> exit $rc (expected 3, one line, nothing created): $out; cwd: $(ls -A "$SCR23")"
+done
+ok "rex-verify refuses a relative TMPDIR (., rel/tmp) with one line, exit 3, nothing created"
 
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe) verified" >&2

@@ -75,7 +75,11 @@
 #       exit 3, nothing created); cleanup's fallback by label (when `rex new`
 #       returned no id) only touches a session that was not listed before
 #       `rex new`, and the temp directory is deleted only when it is exactly
-#       the rex-verify.XXXXXX directory this run made (FOLLOWUP-1).
+#       the rex-verify.XXXXXX directory this run made (FOLLOWUP-1). An
+#       unreadable session list or a relative TMPDIR -> exit 3 before anything
+#       is created; anything cleanup could not remove (the session, the temp
+#       directory) is named in the summary and the run never PASSes
+#       (FOLLOWUP-2).
 #       FLEET_REX_VERIFY_NONCES (tests only): the candidate nonces, in order.
 #   t3-bump.sh rex-refresh
 #       Re-takes the Rex compatibility record after a real API change (REX API
@@ -617,9 +621,33 @@ except Exception: recs = None
 if not isinstance(recs, list): print("<unreadable>"); sys.exit(0)
 print(" ".join(str(r.get("state")) + (":" + str(r["id"]) if r.get("id") else "") for r in recs if isinstance(r, dict)) or "<no records>")' <<<"$PV_OUT"
 }
+# pv_rx_ls — `rex ls --json` with stderr discarded: no temp file, so it works
+# when none can be made (FOLLOWUP-2). Sets PV_RC / PV_OUT.
+pv_rx_ls() {
+    PV_RC=0
+    if [[ -n "$REX_ADDR" ]]; then
+        PV_OUT="$("$REX_B" --autostart=false -S "$REX_ADDR" ls --json 2>/dev/null)" || PV_RC=$?
+    else
+        PV_OUT="$("$REX_B" --autostart=false ls --json 2>/dev/null)" || PV_RC=$?
+    fi
+}
+# pv_rx_kill SID — `rex kill session:SID`, stderr captured into PV_ERR through
+# the command substitution (stdout discarded), never through a file.
+pv_rx_kill() {
+    PV_RC=0
+    if [[ -n "$REX_ADDR" ]]; then
+        PV_ERR="$("$REX_B" --autostart=false -S "$REX_ADDR" kill "session:$1" 2>&1 >/dev/null)" || PV_RC=$?
+    else
+        PV_ERR="$("$REX_B" --autostart=false kill "session:$1" 2>&1 >/dev/null)" || PV_RC=$?
+    fi
+    PV_ERR="$(tr '\n' ' ' <<<"$PV_ERR")"
+}
+# pv_left WHAT — record something cleanup could not remove; the summary names
+# it and the run cannot PASS.
+pv_left() { PV_LEFT="${PV_LEFT:+$PV_LEFT; }$1"; }
 # pv_listed — does `rex ls --json` list the probe session? yes | no | ? (unreadable)
 pv_listed() {
-    pv_rx ls --json
+    pv_rx_ls
     [[ $PV_RC -eq 0 ]] || { echo "?"; return 0; }
     python3 -c 'import json,sys
 try: ss = json.load(sys.stdin).get("sessions") or []
@@ -659,9 +687,14 @@ pv_rm_tmp() {
     fi
     if [[ -n "$why" ]]; then
         echo "warn: rex-verify: not deleting '$d': $why — remove it by hand if it is the probe's temp directory" >&2
+        pv_left "the temp directory '$d' remains ($why) — remove it by hand"
         return 0
     fi
-    rm -rf -- "$d"
+    rm -rf -- "$d" 2>/dev/null
+    if [[ -e "$d" || -L "$d" ]]; then
+        echo "warn: rex-verify: could not delete the temp directory '$d' — remove it by hand" >&2
+        pv_left "the temp directory '$d' remains (rm -rf failed) — remove it by hand"
+    fi
 }
 # pv_cleanup — remove the probe session (by id; when `rex new` gave no usable
 # id, by its label, but only a session that was NOT in the listing taken
@@ -669,14 +702,13 @@ pv_rm_tmp() {
 # Idempotent; run on every exit path, INT and TERM included.
 pv_cleanup() {
     [[ $PV_CLEANED -eq 1 ]] && return 0
-    PV_CLEANED=1
     local uuid='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' found=""
     if [[ -z "$PV_SID" && $PV_NEW_TRIED -eq 1 && -n "$PV_LABEL" ]]; then
         if [[ $PV_PRE_OK -ne 1 ]]; then
-            PV_LEFT="the session list could not be read before \`rex new\`, so a session labelled '$PV_LABEL' cannot be told apart from one that was already there — check the Rex app and remove the probe's session there if it exists"
-            echo "warn: rex-verify: $PV_LEFT" >&2
+            pv_left "the session list could not be read before \`rex new\`, so a session labelled '$PV_LABEL' may remain and cannot be told apart from one that was already there — check the Rex app and remove the probe's session there if it exists"
+            echo "warn: rex-verify: ${PV_LEFT##*; }" >&2
         else
-            pv_rx ls --json
+            pv_rx_ls
             if [[ $PV_RC -eq 0 ]]; then
                 found="$(python3 -c 'import json,sys
 pre = set(sys.argv[2].split())
@@ -690,19 +722,22 @@ print(new[0] if len(new) == 1 else ("MANY" if new else ""))' "$PV_LABEL" "$PV_PR
             if [[ "$found" =~ $uuid ]]; then
                 PV_SID="$found"
             elif [[ -n "$found" ]]; then
-                PV_LEFT="could not tell which session labelled '$PV_LABEL' is the probe's ($found) — check the Rex app and remove the probe's session there"
-                echo "warn: rex-verify: $PV_LEFT" >&2
+                pv_left "a session labelled '$PV_LABEL' may remain: could not tell which is the probe's ($found) — check the Rex app and remove the probe's session there"
+                echo "warn: rex-verify: ${PV_LEFT##*; }" >&2
             fi
         fi
     fi
+    # The kill and the listing it needs create no file (FOLLOWUP-2): a full
+    # temp filesystem must not keep the session alive.
     if [[ "$PV_SID" =~ $uuid && "$(pv_listed)" != no ]]; then
-        pv_rx kill "session:$PV_SID"
+        pv_rx_kill "$PV_SID"
         if [[ $PV_RC -ne 0 && $PV_RC -ne 3 ]]; then
             echo "warn: could not remove the probe session session:$PV_SID ('$PV_LABEL', exit $PV_RC: $PV_ERR) — remove it in the Rex app" >&2
-            PV_LEFT="session:$PV_SID ('$PV_LABEL') could NOT be removed — remove it in the Rex app"
+            pv_left "session:$PV_SID ('$PV_LABEL') may remain: rex kill failed (exit $PV_RC) — remove it in the Rex app"
         fi
     fi
     pv_rm_tmp
+    PV_CLEANED=1     # only once every step above was attempted
     return 0
 }
 
@@ -710,9 +745,13 @@ print(new[0] if len(new) == 1 else ("MANY" if new else ""))' "$PV_LABEL" "$PV_PR
 pv_end() {
     pv_cleanup
     trap - EXIT INT TERM
-    if [[ $PV_FAILS -eq 0 ]]; then
-        echo "PASS: rex-verify — all ${#REX_VERIFY_OPS[@]} operations behaved as drivers/rex.sh expects (rex ${REX_SV}, API revision ${REX_SA}); ${PV_LEFT:-probe session removed}"
+    if [[ $PV_FAILS -eq 0 && -z "$PV_LEFT" ]]; then
+        echo "PASS: rex-verify — all ${#REX_VERIFY_OPS[@]} operations behaved as drivers/rex.sh expects (rex ${REX_SV}, API revision ${REX_SA}); probe session removed"
         return 0
+    fi
+    if [[ $PV_FAILS -eq 0 ]]; then
+        echo "FAIL: rex-verify — all ${#REX_VERIFY_OPS[@]} operations passed (rex ${REX_SV}, API revision ${REX_SA}), but cleanup is incomplete: $PV_LEFT"
+        return 1
     fi
     echo "FAIL: rex-verify — $PV_FAILS of ${#REX_VERIFY_OPS[@]} operations failed (rex ${REX_SV}, API revision ${REX_SA}); ${PV_LEFT:-probe session removed}"
     return 1
@@ -731,6 +770,12 @@ rex_verify() {
     [[ -n "$REX_B" ]] || { echo "error: rex-verify: no rex CLI found (rex_resolve_bin) — nothing probed" >&2; return 3; }
     [[ $REX_ADDR_OK -eq 1 ]] || { echo "error: rex-verify: FLEET_REX_SERVER='${FLEET_REX_SERVER:-}' is not a local unix:// server — remote Rex hosts are not supported yet (LYS-725 phase 2); nothing probed" >&2; return 3; }
     [[ -n "$REX_SV" ]] || { echo "error: rex-verify: the Rex server (${REX_ADDR:-local Rex server}) is not running or not answering — open Rex; this script never starts it. Nothing probed." >&2; return 3; }
+    # FOLLOWUP-2: a relative TMPDIR would give mktemp a relative path that
+    # pv_rm_tmp (rightly) refuses to delete. Refuse it before anything exists.
+    if [[ "${TMPDIR:-/tmp}" != /* ]]; then
+        echo "error: rex-verify: TMPDIR='${TMPDIR}' is not an absolute path — set an absolute TMPDIR (or unset it); nothing probed" >&2
+        return 3
+    fi
     local where="${REX_ADDR:-local Rex server}" nonce="" label_ok cwd_seen pid_seen recs f ack made="" pre="" c
     local -a srv=(--autostart=false) cands=()
     [[ -n "$REX_ADDR" ]] && srv+=(-S "$REX_ADDR")
@@ -746,6 +791,11 @@ for s in ss:
     if isinstance(s, dict): print(str(s.get("session_id") or "").replace("session:", ""), s.get("label") or "")' <<<"$pre" 2>/dev/null)"; then
         PV_PRE_OK=1
         PV_PRE_IDS="$(cut -d' ' -f1 <<<"$pre" | tr '\n' ' ')"
+    else
+        # FOLLOWUP-2: without this listing a lost `rex new` reply could leave
+        # the session behind (cleanup cannot tell it apart), so stop here.
+        echo "error: rex-verify: cannot read the session list (\`rex ls --json\`) on $where before creating the probe session — nothing created" >&2
+        return 3
     fi
     if [[ -n "${FLEET_REX_VERIFY_NONCES:-}" ]]; then
         read -r -a cands <<<"$FLEET_REX_VERIFY_NONCES"
