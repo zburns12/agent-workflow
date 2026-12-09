@@ -46,7 +46,13 @@ for _f in $(builtin compgen -A function); do builtin unset -f "$_f"; done; unset
 # PASSWD / PASSPHRASE / CREDENTIAL / COOKIE / PRIVATE, or a provider prefix
 # such as GH_ GITHUB_ LINEAR_ AWS_ OPENAI_ NPM_ …, or SSH_AUTH_SOCK,
 # SSH_ASKPASS, GIT_ASKPASS, NETRC, PGPASSWORD, DATABASE_URL; full list at
-# cred_shape below), so no human credential reaches the orchestrator.
+# cred_shape below), so no human credential reaches the orchestrator. Also
+# removed, whatever its name: a variable whose VALUE holds a URL with a
+# password (scheme://user:password@…, FOLLOWUP-4) — e.g. REDIS_URL, or a
+# proxy variable such as HTTPS_PROXY=http://user:pass@proxy:8080 that embeds
+# credentials. Such a proxy is removed too, and named on the "removed" line
+# (value never shown) so the person knows why Pi has no proxy. The value is
+# only tested in this shell, never printed, logged or passed as an argument.
 # Keep-list (shape matches that stay): none — KEEP_NAMES below is empty; the
 # one match seen in a normal Rex shell, OSC7577_TOKEN (Rex program resume),
 # is removed on purpose. Adding a credential = adding a row.
@@ -339,16 +345,25 @@ cred_shape() {
         *KEY*|*TOKEN*|*SECRET*|*PASSWORD*|*PASSWD*|*PASSPHRASE*|*CREDENTIAL*|*COOKIE*|*PRIVATE*) rc=0 ;;
         GH_*|GITHUB_*|LINEAR_*|AWS_*|AZURE_*|GOOGLE_*|GCP_*|CLOUDFLARE_*|ANTHROPIC_*|OPENAI_*|OPENROUTER_*|HF_*) rc=0 ;;
         NPM_*|PYPI_*|TWINE_*|DOCKER_*|SUPABASE_*|VERCEL_*|RAILWAY_*|STRIPE_*|SENTRY_*|AI_GATEWAY_*) rc=0 ;;
-        SSH_AUTH_SOCK|SSH_ASKPASS|GIT_ASKPASS|NETRC|PGPASSWORD|DATABASE_URL) rc=0 ;;
+        SSH_AUTH_SOCK|SSH_ASKPASS|GIT_ASKPASS|NETRC|DATABASE_URL|*_DSN) rc=0 ;;   # PGPASSWORD: *PASSWORD* above
     esac
     shopt -u nocasematch
     return $rc
 }
 # classify NAME — sets CLASS to pass | ignored | scrub | unexport | removed.
+URL_PASSWORD_RE='://[^/@[:space:]]*:[^/@[:space:]]+@'
 classify() {
-    local k
+    local k val
     CLASS=pass
     if enabled_var "$1"; then CLASS=ignored; return 0; fi
+    # By value: URL userinfo with a password (tested only; BASH_REMATCH is
+    # overwritten right after so no copy of the match stays in this shell).
+    val="${!1-}"
+    if [[ "$val" =~ $URL_PASSWORD_RE ]]; then
+        val=""; [[ "$1" =~ ^ ]]
+        CLASS=removed; return 0
+    fi
+    val=""
     for k in "${KEEP_NAMES[@]+"${KEEP_NAMES[@]}"}"; do [[ "$1" == "$k" ]] && return 0; done
     case "$1" in
         PI_CMUX_*|CMUX_*|PI_CODING_AGENT_SESSION_DIR) CLASS=scrub; return 0 ;;
@@ -506,7 +521,7 @@ for j in "${!CRED_VARS[@]}"; do
         KEYS=()
         die "no ${CRED_NAMES[$j]} key: keychain item ${CRED_ITEMS[$j]} is missing or empty (an inherited ${CRED_VARS[$j]} is never used). Store it once with: security add-generic-password -U -a \"\$USER\" -s ${CRED_ITEMS[$j]} -w   (paste the key at the prompt). Pi was not started; nothing was created."
     fi
-    KEYS[$j]="$KEY"
+    KEYS[j]="$KEY"
     KEY=""
 done
 
@@ -520,7 +535,7 @@ for v in "${SCRUB[@]+"${SCRUB[@]}"}" "${IGNORED[@]+"${IGNORED[@]}"}" "${REMOVED[
 # function that still exists here is the launcher's. Any other is unset.
 for f in "${FUNCS[@]+"${FUNCS[@]}"}"; do
     if declare -F "$f" >/dev/null; then
-        export -n -f "$f" 2>/dev/null || true
+        export -n -f "${f:?}" 2>/dev/null || true
     else
         unset -f "$f" 2>/dev/null || true
     fi
@@ -560,7 +575,7 @@ fi
 for j in "${!CRED_VARS[@]}"; do
     [[ "${CRED_ON[$j]}" == 1 ]] || continue
     export "${CRED_VARS[$j]}=${KEYS[$j]}"
-    KEYS[$j]=""
+    KEYS[j]=""
 done
 export PI_CODING_AGENT_DIR="$AGENT_DIR"
 exec "$PI_BIN" "${PI_ARGV[@]}"
