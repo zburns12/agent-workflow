@@ -6699,4 +6699,32 @@ rc=0; co29 -- r29n > "$R29/co.out" 2>&1 || rc=$?
 { [[ $rc -eq 0 ]] && [[ "$(recv29 r29n phase)" == closed ]] && ! kept29 r29n; } || fail "29j: clean close-out after the fixes: $(cat "$R29/co.out")"
 ok "29j: close-out refuses while the recorded worker reads working, blocked or done (kill it first; --discard too), a detached HEAD with a commit, a commit reachable only from the HEAD reflog, and tracked or untracked changes outside .agent/ (paths listed); nothing removed, ledger unmoved; clean, it closes out"
 
+# k. FOLLOWUP-2: a failed git command in the worktree check refuses (fail
+# closed, both modes); ignored entries are listed before removal, never
+# refused (each fails on 270575e).
+wt29 r29p
+HP29="$(tip29 r29p)"; g29 "$REPO29" merge -q --no-ff -m "Merge #7" agent/selftest-r29p; push29
+pr29 r29p MERGED false "$HP29" "$(git -C "$REPO29" rev-parse main)" zburns-test
+rec29 r29p in-review not-required internal
+IDX29="$(git -C "$WR29/selftest/r29p" rev-parse --path-format=absolute --git-dir)/index"
+cp "$IDX29" "$R29/index29p"; echo garbage > "$IDX29"
+for flag in "" --discard; do
+    rc=0; co29 -- r29p ${flag:+"$flag"} > "$R29/co.out" 2>&1 || rc=$?
+    refused29 "damaged index ${flag:-normal}" r29p $rc "$R29/co.out" "the worktree check could not run: git status failed (exit 128"
+done
+[[ "$(recv29 r29p phase)" == in-review ]] || fail "29k: the ledger moved on a failed worktree check"
+cp "$R29/index29p" "$IDX29"
+printf '.env\nnode_modules/\n' >> "$REPO29/.git/info/exclude"
+mkdir -p "$WR29/selftest/r29p/node_modules/pkg"; echo x > "$WR29/selftest/r29p/node_modules/pkg/a.js"; echo SECRET=1 > "$WR29/selftest/r29p/.env"
+rc=0; co29 -- r29p > "$R29/co.out" 2>&1 || rc=$?
+{ [[ $rc -eq 0 ]] && ! kept29 r29p; } || fail "29k: ignored files refused or blocked the close-out: $(cat "$R29/co.out")"
+LI29="$(grep -n '^ignored files will be removed: 2 entries: .env node_modules/$' "$R29/co.out" | cut -d: -f1)" LR29="$(grep -n '^removed worktree:' "$R29/co.out" | cut -d: -f1)"
+[[ -n "$LI29" && -n "$LR29" && $LI29 -lt $LR29 ]] || fail "29k: the ignored-files line is missing or after the removal: $(cat "$R29/co.out")"
+wt29 r29q; rec29 r29q verifying not-required internal
+echo SECRET=2 > "$WR29/selftest/r29q/.env"
+rc=0; co29 -- r29q --discard > "$R29/co.out" 2>&1 || rc=$?
+LI29="$(grep -n '^discard: ignored files will be removed: 1 entries: .env$' "$R29/co.out" | cut -d: -f1)" LR29="$(grep -n '^removed worktree:' "$R29/co.out" | cut -d: -f1)"
+{ [[ $rc -eq 0 && -n "$LI29" && -n "$LR29" && $LI29 -lt $LR29 ]] && ! kept29 r29q; } || fail "29k: --discard did not list the ignored .env first: $(cat "$R29/co.out")"
+ok "29k: a damaged worktree index (git status exit 128) refuses close-out and --discard with one line naming the command, ledger unmoved; ignored entries (.env, node_modules/ collapsed) never refuse and are named in one line before removal, in both modes"
+
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection, task ledger, push restrictions, reconcile + host-verified close-out) verified" >&2

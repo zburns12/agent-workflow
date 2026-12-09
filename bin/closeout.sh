@@ -228,7 +228,7 @@ ARCHIVE_DIR="$HOME/code/agent-workflow/archive/${CLIENT}/${SLUG}"
 
 TMPD="$(mktemp -d "${TMPDIR:-/tmp}/closeout.XXXXXX")" || usage "cannot create a temp dir"
 [[ -n "$TMPD" && -d "$TMPD" ]] || usage "cannot create a temp dir"
-trap 'rm -f "${TMPD:?}/show.err" "${TMPD:?}/repo.json" "${TMPD:?}/prs.json"; rmdir "${TMPD:?}" 2>/dev/null || true' EXIT
+trap 'rm -f "${TMPD:?}/show.err" "${TMPD:?}/repo.json" "${TMPD:?}/prs.json" "${TMPD:?}/gq.out" "${TMPD:?}/gq.err" "${TMPD:?}/gq.in"; rmdir "${TMPD:?}" 2>/dev/null || true' EXIT
 
 # ── ledger record (read only here; written only through fleet-task.sh) ──
 REC_PHASE="" REC_DELIVERY="" REC_CREATED="" REC_PR="" REC_BRANCH="" REC_OWNER="" REC_HANDLE="" REC_WORKTREE="" REC_EVIDENCE=()
@@ -295,14 +295,15 @@ if [[ $DISCARD -eq 1 && $LEDGER == open && ( "$REC_DELIVERY" == approved || "$RE
 fi
 
 # ── worktree, from git itself (T3 or cmux path) ──
-WT_PATH="$(git -C "$REPO_ROOT" worktree list --porcelain \
-    | awk -v b="branch ${BRANCH_REF}" '/^worktree /{wt=substr($0,10)} $0==b{print wt; exit}')"
+WTLIST="$(git -C "$REPO_ROOT" worktree list --porcelain)" \
+    || refuse "$TASK: git worktree list failed — cannot tell which worktree to check."
+WT_PATH="$(awk -v b="branch ${BRANCH_REF}" '/^worktree /{wt=substr($0,10)} $0==b{print wt; exit}' <<<"$WTLIST")"
 FALLBACK="$HOME/code/.worktrees/${CLIENT}/${SLUG}"
 if [[ -z "$WT_PATH" ]]; then
     # Not on the branch (detached, or another branch checked out): find it by
     # the ledger's recorded path or the convention path, if git lists it, so
     # the worktree checks below see it (FOLLOWUP-1 #2).
-    LISTED="$(git -C "$REPO_ROOT" worktree list --porcelain | sed -n 's/^worktree //p')"
+    LISTED="$(sed -n 's/^worktree //p' <<<"$WTLIST")"
     for cand in "$REC_WORKTREE" "$FALLBACK"; do
         [[ -n "$cand" && "$cand" != - ]] || continue
         if grep -qxF -- "$cand" <<<"$LISTED"; then WT_PATH="$cand"; break; fi
@@ -326,6 +327,9 @@ if [[ -n "$REC_CREATED" ]]; then
         || date -u -d "$REC_CREATED" +%s 2>/dev/null || true)"
 fi
 FINDINGS="$(python3 -I -c "$HOOKS_PY" "$COMMON_DIR" "${WT_PATH:-}" "${CREATED_EPOCH:-}")" || refuse "$TASK: the repo-config check could not run."
+git -C "$REPO_ROOT" config --local --includes --name-only --list -z >/dev/null 2>&1 \
+    || refuse "$TASK: the repo-config check could not read the local config (git config --local failed)."
+# --worktree legitimately fails when extensions.worktreeConfig is off (then it equals --local, read above).
 CFG_KEYS="$( { git -C "$REPO_ROOT" config --local --includes --name-only --list -z 2>/dev/null || true
               git -C "$REPO_ROOT" config --worktree --includes --name-only --list -z 2>/dev/null || true; } \
     | python3 -I -c '
@@ -368,43 +372,78 @@ worker_guard() {
     fi
 }
 
+# gq NAME CMD... — run CMD (stdout to $TMPD/gq.out, stderr to $TMPD/gq.err) and
+# refuse, naming NAME, unless it exits 0 (FOLLOWUP-2 #1: the guard fails closed).
+gq() {
+    local name="$1" grc=0
+    shift
+    "$@" >"$TMPD/gq.out" 2>"$TMPD/gq.err" || grc=$?
+    if [[ $grc -ne 0 ]]; then
+        refuse "$TASK: the worktree check could not run: $name failed (exit $grc: $(clean "$(head -1 "$TMPD/gq.err")"))."
+    fi
+}
+
 # wt_guard MODE EXCLUDE... — what the worktree holds, immediately before removal
 # (FOLLOWUP-1 #2). MODE normal refuses; discard (and discard-quiet) only lists.
 # Sets WT_EXTRA (commits reachable from the worktree's HEAD, its per-worktree
-# refs, its HEAD reflog or the branch reflog, and in none of EXCLUDE) and
-# WT_DIRTY (tracked changes and untracked files outside .agent/, "XY path").
-WT_EXTRA="" WT_DIRTY=""
+# refs, its HEAD reflog or the branch reflog, and in none of EXCLUDE),
+# WT_DIRTY (tracked changes and untracked files outside .agent/, "XY path") and
+# WT_IGNORED (ignored entries outside .agent/, collapsed as git reports them;
+# information only, never a refusal — FOLLOWUP-2 #2). Every git command here
+# has its exit status checked: any failure refuses, in every mode.
+WT_EXTRA="" WT_DIRTY="" WT_IGNORED=""
 wt_guard() {
-    local mode="$1" sym head c e cands=() okc=()
+    local mode="$1" sym="" head="" c e ty cands=() okc=() src=() src_rc=0
     shift
-    WT_EXTRA="" WT_DIRTY=""
+    WT_EXTRA="" WT_DIRTY="" WT_IGNORED=""
     [[ -n "$WT_PATH" && -d "$WT_PATH" ]] || return 0
-    sym="$(gw symbolic-ref -q HEAD 2>/dev/null || true)"
-    head="$(gw rev-parse --verify -q 'HEAD^{commit}' 2>/dev/null || true)"
+    # symbolic-ref -q: 0 = on a branch, 1 = detached; anything else is a failure.
+    gw symbolic-ref -q HEAD >"$TMPD/gq.out" 2>"$TMPD/gq.err" || src_rc=$?
+    [[ $src_rc -le 1 ]] || refuse "$TASK: the worktree check could not run: git symbolic-ref HEAD failed (exit $src_rc: $(clean "$(head -1 "$TMPD/gq.err")"))."
+    [[ $src_rc -eq 0 ]] && sym="$(cat "$TMPD/gq.out")"
+    gq "git rev-parse HEAD" gw rev-parse --verify 'HEAD^{commit}'
+    head="$(cat "$TMPD/gq.out")"
     if [[ "$sym" != "$BRANCH_REF" || "$head" != "$BRANCH_TIP" ]]; then
         local what
         what="the worktree's HEAD is $(clean "${sym:-detached}") at ${head:-?}, not $BRANCH at the checked tip ${BRANCH_TIP:--}"
         [[ $mode == normal ]] && refuse "$TASK: $what — investigate it (--discard only if Zach discards the work)."
         [[ $mode == discard ]] && echo "discard: $what (its commits are listed below)"
     fi
-    while IFS= read -r c; do
-        [[ "$c" =~ ^[0-9a-f]{40}$ ]] && cands+=("$c")
-    done < <( { echo "$head"; echo "$BRANCH_TIP"
-                gw for-each-ref --format='%(objectname)' refs/worktree refs/bisect refs/rewritten
-                gw reflog show --format=%H HEAD; gw reflog show --format=%H "$BRANCH_REF"; } 2>/dev/null | LC_ALL=C sort -u )
-    for c in ${cands[@]+"${cands[@]}"}; do
-        git -C "$REPO_ROOT" cat-file -e "$c^{commit}" 2>/dev/null && okc+=("$c")
-    done
-    if [[ ${#okc[@]} -gt 0 ]]; then
-        WT_EXTRA="$(git -C "$REPO_ROOT" log --format='%H %s' "${okc[@]}" --not "$@" --)" \
-            || refuse "$TASK: could not list the worktree's commits."
+    src=("$head")
+    [[ -n "$BRANCH_TIP" ]] && src+=("$BRANCH_TIP")
+    gq "git for-each-ref (per-worktree refs)" gw for-each-ref --format='%(objectname)' refs/worktree refs/bisect refs/rewritten
+    while IFS= read -r c; do src+=("$c"); done < "$TMPD/gq.out"
+    gq "git reflog show HEAD" gw reflog show --format=%H HEAD
+    while IFS= read -r c; do src+=("$c"); done < "$TMPD/gq.out"
+    if [[ -n "$BRANCH_TIP" ]]; then
+        gq "git reflog show $BRANCH_REF" gw reflog show --format=%H "$BRANCH_REF"
+        while IFS= read -r c; do src+=("$c"); done < "$TMPD/gq.out"
     fi
+    for c in "${src[@]}"; do [[ "$c" =~ ^[0-9a-f]{40}$ ]] && cands+=("$c"); done
+    # An object a reflog still names may be gone (gc): batch-check says "missing" and exits 0.
+    printf '%s\n' ${cands[@]+"${cands[@]}"} | LC_ALL=C sort -u > "$TMPD/gq.in"
+    gq "git cat-file --batch-check" git -C "$REPO_ROOT" cat-file --batch-check='%(objectname) %(objecttype)' < "$TMPD/gq.in"
+    while read -r c ty; do
+        [[ "$ty" == commit ]] && okc+=("$c")
+    done < "$TMPD/gq.out"
+    if [[ ${#okc[@]} -gt 0 ]]; then
+        gq "git log (the worktree's commits)" git -C "$REPO_ROOT" log --format='%H %s' "${okc[@]}" --not "$@" --
+        WT_EXTRA="$(cat "$TMPD/gq.out")"
+    fi
+    gq "git status" gw status --porcelain=v1 -z --untracked-files=all --no-renames
     while IFS= read -r -d '' e; do
         [[ ${#e} -gt 3 ]] || continue
         case "${e:3}" in .agent/*|.agent) continue ;; esac
         WT_DIRTY+="${e:0:2} $(clean "${e:3}")"$'\n'
-    done < <(gw status --porcelain=v1 -z --untracked-files=all --no-renames 2>/dev/null || true)
+    done < "$TMPD/gq.out"
     WT_DIRTY="${WT_DIRTY%$'\n'}"
+    gq "git status --ignored" gw status --porcelain=v1 -z --ignored=traditional --untracked-files=normal --no-renames
+    while IFS= read -r -d '' e; do
+        [[ "${e:0:3}" == '!! ' ]] || continue
+        case "${e:3}" in .agent/*|.agent) continue ;; esac
+        WT_IGNORED+="$(clean "${e:3}")"$'\n'
+    done < "$TMPD/gq.out"
+    WT_IGNORED="${WT_IGNORED%$'\n'}"
     if [[ $mode == normal ]]; then
         if [[ -n "$WT_EXTRA" ]]; then
             refuse "$TASK: the worktree holds $(wc -l <<<"$WT_EXTRA" | tr -d ' ') commit(s) in neither the default branch nor the checked tip: $(cut -c1-12 <<<"$WT_EXTRA" | head -10 | tr '\n' ' ')— investigate (--discard only if Zach discards them)."
@@ -413,6 +452,13 @@ wt_guard() {
             refuse "$TASK: the worktree has uncommitted changes outside .agent/: $(cut -c4- <<<"$WT_DIRTY" | head -10 | tr '\n' ' ')— investigate (--discard only if Zach discards them)."
         fi
     fi
+}
+
+# ignored_line — one line naming the ignored entries the removal deletes (information only).
+ignored_line() {
+    local n=0
+    [[ -n "$WT_IGNORED" ]] && n="$(wc -l <<<"$WT_IGNORED" | tr -d ' ')"
+    echo "ignored files will be removed: $n entries${WT_IGNORED:+: $(head -10 <<<"$WT_IGNORED" | tr '\n' ' ' | sed 's/ $//')}"
 }
 
 # remove_all — archive, remove the worktree, delete the branch only at the checked tip, prune.
@@ -427,6 +473,7 @@ remove_all() {
         fi
     else
         wt_guard normal "refs/remotes/origin/$H_DEFAULT" "$BRANCH_TIP"
+        [[ -n "$WT_PATH" && -d "$WT_PATH" ]] && ignored_line
     fi
     if [[ -n "$WT_PATH" && -d "$WT_PATH/.agent" ]]; then
         mkdir -p "$ARCHIVE_DIR"
@@ -452,7 +499,10 @@ remove_all() {
 
 # ── --discard ──
 if [[ $DISCARD -eq 1 ]]; then
-    DEFAULT_REF="$(git -C "$REPO_ROOT" symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null || true)"
+    # symbolic-ref -q: 0 = set, 1 = origin/HEAD not set; anything else is a failure.
+    drc=0; DEFAULT_REF="$(git -C "$REPO_ROOT" symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null)" || drc=$?
+    [[ $drc -le 1 ]] || refuse "$TASK: the discard listing could not run: git symbolic-ref refs/remotes/origin/HEAD failed (exit $drc)."
+    [[ $drc -eq 0 ]] || DEFAULT_REF=""
     NOT_REFS=(--remotes)
     for r in "$DEFAULT_REF" refs/heads/main refs/heads/master; do
         [[ -n "$r" ]] && git -C "$REPO_ROOT" show-ref --verify --quiet "$r" && NOT_REFS+=("$r")
@@ -463,7 +513,8 @@ if [[ $DISCARD -eq 1 ]]; then
         wt_guard discard "${NOT_REFS[@]}"
         LOST="$WT_EXTRA" DIRTY="$WT_DIRTY"
     elif [[ -n "$BRANCH_TIP" ]]; then
-        LOST="$(git -C "$REPO_ROOT" log --format='%H %s' "$BRANCH_TIP" --not "${NOT_REFS[@]}" --)"
+        LOST="$(git -C "$REPO_ROOT" log --format='%H %s' "$BRANCH_TIP" --not "${NOT_REFS[@]}" --)" \
+            || refuse "$TASK: the discard listing could not run: git log (the branch's commits) failed."
     fi
     if [[ -n "$BRANCH_TIP" || -n "$LOST" ]]; then
         echo "discard: $BRANCH has $(sed '/^$/d' <<<"$LOST" | wc -l | tr -d ' ') commit(s) on neither the default branch nor any remote branch; they are destroyed:"
@@ -475,6 +526,7 @@ if [[ $DISCARD -eq 1 ]]; then
         echo "discard: uncommitted changes outside .agent/ in the worktree; they are destroyed:"
         while IFS= read -r e; do echo "  uncommitted: ${e:3} (${e:0:2})"; done <<<"$DIRTY"
     fi
+    [[ -n "$WT_PATH" && -d "$WT_PATH" ]] && echo "discard: $(ignored_line)"
     if [[ $LEDGER == open ]]; then
         ledger phase "$TASK" abandoned || refuse "$TASK: the ledger refused to record abandoned (above)."
         echo "ledger: $TASK abandoned (reason: discarded)"

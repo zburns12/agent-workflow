@@ -496,7 +496,10 @@ message asserts. (Zach may also nudge you manually — same procedure.)
    neither the default branch nor that tip (an amended or reset-away commit
    counts: look at it, and expire the reflog only if it is junk), or when it
    holds tracked changes or untracked files outside `.agent/` (one line, up
-   to ten commits or paths). With a ledger record it records `evidence pr` and `evidence merge`
+   to ten commits or paths), and when any git command of that check fails.
+   Ignored files never refuse, but close-out prints `ignored files will be
+   removed: N entries` with up to ten names before removing: check that line
+   for hand-written local files (a `.env`) before confirming. With a ledger record it records `evidence pr` and `evidence merge`
    and moves the task to `merged` — a ledger refusal (not the owner, a
    phase it cannot move from) stops it before anything is removed — then
    archives `.agent/`, removes the worktree and the branch, and moves the task
