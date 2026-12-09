@@ -4459,4 +4459,40 @@ fi
 chmod 600 "$L24D/i-wo.log"
 ok "decision log: an unterminated last launched record stays intact on its own line, the audit line is standalone (allowed and denied, twice each); terminated and empty logs append as before; an unreadable last byte -> 2, nothing appended"
 
+# j. FOLLOWUP-3: a NUL byte anywhere in the log refuses the whole log (read cannot see past it).
+rec24j="2026-12-01T00:00:00Z${T24}launched${T24}fleet${T24}j24${T24}internal${T24}client floor${T24}T2${T24}claude${T24}anthropic${T24}-${T24}m${T24}allowed${T24}-${T24}$C24"
+aud24j="2026-12-01T00:00:00Z${T24}audit${T24}fleet${T24}-${T24}internal${T24}--data-class${T24}X${T24}codex${T24}openai${T24}-${T24}m${T24}allowed${T24}-${T24}$C24"
+oth24j="2026-12-01T00:00:00Z${T24}launched${T24}fleet${T24}o24${T24}internal${T24}client floor${T24}T2${T24}claude${T24}anthropic${T24}-${T24}m${T24}allowed${T24}-${T24}$WORK/cx24-other"
+nul24() {   # nul24 NAME — the logs for one case: $L24D/j-NAME.log (with NUL), j-NAME-clean.log (NUL removed)
+    case "$1" in
+        audit-tail) { printf '%s\n' "$rec24j"; printf '%s\000\textra\n' "$aud24j"; } ;;
+        in-launched) printf '%s\000%s\n' "${rec24j%%${T24}j24${T24}*}" "${T24}j24${T24}${rec24j#*${T24}j24${T24}}" ;;
+        other-line) { printf '%s\n' "$rec24j"; printf '%s\000%s\n' "${oth24j%%${T24}o24${T24}*}" "${T24}o24${T24}${oth24j#*${T24}o24${T24}}"; } ;;
+    esac > "$L24D/j-$1.log"
+    LC_ALL=C tr -d '\000' < "$L24D/j-$1.log" > "$L24D/j-$1-clean.log"
+}
+for c24j in audit-tail in-launched other-line; do
+    nul24 "$c24j"
+    LOG24="$L24D/j-$c24j.log"
+    [[ "$(LC_ALL=C tr -d '\000' < "$LOG24" | wc -c)" -lt "$(wc -c < "$LOG24")" ]] || fail "24: NUL fixture $c24j has no NUL"
+    for run24 in 1 2; do
+        cx24 "$LOG24" "$C24"
+        [[ $RC24 -eq 5 && ! -s "$CXR24.out" && "$(cat "$CXR24.err")" == "DENIED: codex-audit: the decision log $LOG24 contains a NUL byte (or could not be checked for one). Nothing was sent to codex." ]] \
+            || fail "24: log with a NUL ($c24j, run $run24): exit $RC24: $(cat "$CXR24.out" "$CXR24.err")"
+        not_run24 "log with a NUL ($c24j, run $run24)"
+    done
+    [[ "$(tail -n 1 "$LOG24" | cut -f2,12,13)" == "audit${T24}denied${T24}the decision log contains a NUL byte" ]] \
+        || fail "24: log with a NUL ($c24j): no quiet denied line appended: $(tail -n 1 "$LOG24" | tr -d '\000')"
+done
+# the same logs with the NUL removed behave as without this check
+cx24 "$L24D/j-other-line-clean.log" "$C24"
+[[ $RC24 -eq 0 && -s "$CXR24/prompt" ]] || fail "24: other-line log without its NUL: exit $RC24, want allowed: $(cat "$CXR24.err")"
+cx24 "$L24D/j-in-launched-clean.log" "$C24"
+[[ $RC24 -eq 0 && -s "$CXR24/prompt" ]] || fail "24: in-launched log without its NUL: exit $RC24, want allowed: $(cat "$CXR24.err")"
+cx24 "$L24D/j-audit-tail-clean.log" "$C24"
+[[ $RC24 -eq 5 && "$(cat "$CXR24.err")" == "DENIED: codex-audit: line 2 of the decision log $L24D/j-audit-tail-clean.log names $C24 but is not a well-formed 'launched' record. Nothing was sent to codex." ]] \
+    || fail "24: audit-tail log without its NUL (a 15-field audit line): exit $RC24: $(cat "$CXR24.err")"
+not_run24 "audit-tail log without its NUL"
+ok "codex-audit.sh: a NUL byte after a valid audit line, inside a launched line, or on a line for another worktree -> the whole log refused, exit 5, one DENIED: line, a quiet denied line, codex never run; without the NUL: allowed, allowed, and the 15-field line refused as before"
+
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, audit log) verified" >&2

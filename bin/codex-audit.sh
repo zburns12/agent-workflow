@@ -36,7 +36,9 @@
 # no diff, prompt or file is sent to codex. Then Zach's own review of the diff
 # is the independent review. A policy table error exits 1. A log path that
 # exists but is not a readable regular file, or a damaged line naming this
-# worktree, is also a refusal (exit 5).
+# worktree, is also a refusal (exit 5). A log holding a NUL byte anywhere, even
+# on a line that does not name this worktree, is refused as a whole (exit 5):
+# `read` cannot see past a NUL, so such a log cannot be checked line by line.
 # Every audit decision, allowed and refused, is logged (LYS-790): one `audit`
 # line in the same decision log, in the launcher's 14-field format (client,
 # class, class source, tier X, harness codex, provider openai, model,
@@ -150,6 +152,20 @@ if [[ -n "$ROUTING_LOG" ]] && [[ -e "$ROUTING_LOG" || -L "$ROUTING_LOG" ]] \
     # the log is the problem: try the append quietly, stderr stays one line
     audit_log "$DATA_CLASS" denied "the decision log is not a readable regular file" 2>/dev/null || true
     exit 5
+fi
+# A NUL byte hides the rest of its line from `read`, so the raw-line checks
+# below could not see it. Counted on the file's bytes; a count that cannot be
+# taken refuses the same way.
+if [[ -n "$ROUTING_LOG" && -f "$ROUTING_LOG" ]]; then
+    rec_bytes="$(LC_ALL=C wc -c < "$ROUTING_LOG" 2>/dev/null)" || rec_bytes=""
+    rec_nonul="$(set -o pipefail; LC_ALL=C tr -d '\000' < "$ROUTING_LOG" 2>/dev/null | LC_ALL=C wc -c)" || rec_nonul=""
+    rec_bytes="${rec_bytes//[[:space:]]/}" rec_nonul="${rec_nonul//[[:space:]]/}"
+    if ! [[ "$rec_bytes" =~ ^[0-9]+$ && "$rec_nonul" =~ ^[0-9]+$ && "$rec_bytes" == "$rec_nonul" ]]; then
+        echo "DENIED: codex-audit: the decision log $ROUTING_LOG contains a NUL byte (or could not be checked for one). Nothing was sent to codex." >&2
+        # the log is the problem: try the append quietly, stderr stays one line
+        audit_log "$DATA_CLASS" denied "the decision log contains a NUL byte" 2>/dev/null || true
+        exit 5
+    fi
 fi
 if [[ -n "$ROUTING_LOG" && -f "$ROUTING_LOG" ]]; then
     # The most recent well-formed `launched` line for this worktree wins. The
