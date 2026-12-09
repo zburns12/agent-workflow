@@ -106,7 +106,7 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   proof of the driver seam, the t3code and herdr state mappings, the t3code
   driver against a stub WS client, the herdr driver against a fake
   `herdr`, the rex driver against a fake `rex` and the rex status hook on a
-  real pty; run by `gates.sh`), `t3-bump.sh` (T3 and herdr pin drift check, Rex API-fingerprint check,
+  real pty; run by `gates.sh`), `t3-bump.sh` (T3 and herdr pin drift check, Rex API-fingerprint check and live contract probe,
   and pin bumps — see "Pins" below), `pi-orchestrator.sh` (starts Pi as
   the alternative orchestrator — see "Pi orchestrator" above)
 - `drivers/` — one file per control-plane backend (`t3code.sh`, `cmux.sh`,
@@ -184,8 +184,10 @@ bin/t3-bump.sh check                # all three: pin vs local, latest, remote ho
 bin/t3-bump.sh to <version>         # T3, on a branch: rewrite pin, smoke, restore on red
 bin/t3-bump.sh herdr-to <version>   # herdr, on a branch, after installing it locally:
                                     # re-pin from the installed binary, self-test, restore on red
-bin/t3-bump.sh rex-refresh          # Rex, on a branch, after a real API change is ported: re-take the
-                                    # API fingerprint from the local server, self-test, restore on red
+bin/t3-bump.sh rex-verify           # Rex: live contract probe of every driver operation against the local
+                                    # server (one throwaway fleet-verify/… session, removed afterwards)
+bin/t3-bump.sh rex-refresh          # Rex, on a branch, after a real API change is ported: rex-verify must
+                                    # pass, then re-take the API fingerprint, self-test, restore on red
 ```
 
 Rex has no version pin (LYS-727): Rex Beta.app updates itself about daily, so
@@ -195,7 +197,10 @@ the Rex CLI and server versions as `note:` lines (including a server older
 than its CLI — restart it from the app between dispatches) and reports DRIFT
 only for a changed fingerprint or a server without `program_status`. The
 fingerprint catches a removed method or changed inputs, not a method that
-behaves differently.
+behaves differently; `rex-verify` checks behaviour (session create, process
+facts, working/blocked/done reports, screen and scrollback, prompt, key,
+write, exit, kill, session removal), and `rex-refresh` records nothing until
+it passes. After `REX API DRIFT`, run `rex-verify` first.
 
 `check` exits 0 when every pin matches, 1 on drift in any tool (the last
 line names which), 3 when a local version cannot be read. After a green `to`, follow the steps it prints:
@@ -204,8 +209,9 @@ accepted by the t3 version that minted them), restart remote servers
 (`computers.md`), commit on the branch. Between bumps,
 `drivers/t3code.sh spawn` warns loudly on drift but never refuses;
 `drivers/herdr.sh spawn` does the same for herdr (`HERDR VERSION DRIFT`), and
-`drivers/rex.sh spawn` for Rex (`REX API DRIFT`, `REX SERVER HAS NO
-program_status`; a server older than its CLI is one `note:` line).
+`drivers/rex.sh spawn` for Rex (`REX API DRIFT` → `bin/t3-bump.sh
+rex-verify`; `REX SERVER HAS NO program_status`; a server older than its CLI
+is one `note:` line).
 
 ## One-time machine setup
 

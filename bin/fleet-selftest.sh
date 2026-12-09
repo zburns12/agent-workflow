@@ -2604,7 +2604,7 @@ cp "$SB9/drivers/rex.env" "$WORK/rex.env.before"
 # rex-refresh refuses (file unchanged) when it cannot read what it records.
 for why in down api-list-fails; do
     touch "$RSTUB/$why"
-    rc=0; T3_BUMP_SELFTEST=true rbump rex-refresh >/dev/null 2>"$WORK/rexref-$why.err" || rc=$?
+    rc=0; FLEET_REX_VERIFY_WAIT=1 T3_BUMP_SELFTEST=true rbump rex-refresh >/dev/null 2>"$WORK/rexref-$why.err" || rc=$?
     rm -f "$RSTUB/$why"
     [[ $rc -eq 1 ]] && cmp -s "$SB9/drivers/rex.env" "$WORK/rex.env.before" \
         || fail "rex-refresh with $why -> exit $rc, must refuse and leave rex.env: $(cat "$WORK/rexref-$why.err")"
@@ -2613,25 +2613,10 @@ rc=0; T3_BUMP_SELFTEST=true rbump rex-refresh 0.1.0-preview.19 >/dev/null 2>&1 |
 [[ $rc -eq 2 ]] && cmp -s "$SB9/drivers/rex.env" "$WORK/rex.env.before" || fail "rex-refresh takes no argument (exit $rc)"
 rc=0; T3_BUMP_SELFTEST=true rbump rex-to 0.1.0-preview.19 >/dev/null 2>&1 || rc=$?
 [[ $rc -eq 2 ]] || fail "rex-to is gone (usage, exit 2), got $rc"
-# A new build with a changed API, CLI ahead of the server: no version argument
-# needed, the record is taken from the server.
-echo 0.1.0-preview.20 > "$RSTUB/cli-version"; echo 15 > "$RSTUB/cli-api"
-echo 0.1.0-preview.19 > "$RSTUB/server-version"; echo 14 > "$RSTUB/server-api"
-touch "$RSTUB/api-extra"
-NEWRFP="$(RSTUB_DIR="$RSTUB" REX_PIN_FILE="$SB9/drivers/rex.env" "$RBIN/rex" api list --json | ( source "$KIT_ROOT/drivers/_contract.sh"; rex_api_fingerprint ))"
-rc=0; T3_BUMP_SELFTEST=false rbump rex-refresh >/dev/null 2>"$WORK/rexref-red.err" || rc=$?
-[[ $rc -eq 1 ]] && cmp -s "$SB9/drivers/rex.env" "$WORK/rex.env.before" && grep -q '^restored: ' "$WORK/rexref-red.err" \
-    || fail "rex-refresh with a red self-test -> exit $rc, record not restored: $(cat "$WORK/rexref-red.err")"
-rc=0; T3_BUMP_SELFTEST=true rbump rex-refresh >"$WORK/rexref-green.out" 2>"$WORK/rexref-green.err" || rc=$?
-[[ $rc -eq 0 ]] && grep -q '^GREEN: ' "$WORK/rexref-green.out" || fail "rex-refresh with a green self-test -> exit $rc: $(cat "$WORK/rexref-green.err")"
-( . "$SB9/drivers/rex.env"; [[ "$REX_VERIFIED_VERSION" == 0.1.0-preview.19 && "$REX_VERIFIED_API_REVISION" == 14 && "$REX_API_SHA256" == "$NEWRFP" \
-    && "$REX_MIN_STATUS_API_REVISION" == "$(. "$WORK/rex.env.before"; echo "$REX_MIN_STATUS_API_REVISION")" ]] ) \
-    || fail "rex-refresh did not rewrite version/API/fingerprint from the server: $(grep ^REX "$SB9/drivers/rex.env")"
-[[ "$(diff "$WORK/rex.env.before" "$SB9/drivers/rex.env" | grep -c '^>')" == 3 ]] || fail "rex-refresh changed more than the three record lines"
-rc=0; BOUT="$(rbump check)" || rc=$?
-[[ $rc -eq 0 ]] || fail "check after rex-refresh -> exit $rc: $BOUT"
-rm -f "$RSTUB/cli-version" "$RSTUB/cli-api" "$RSTUB/server-version" "$RSTUB/server-api" "$RSTUB/api-extra"
-ok "t3-bump rex-refresh: no version argument (rex-to gone); refuses with the server down or its API list unreadable; re-takes fingerprint + last-verified build from the server on green (CLI ahead is fine); restores on red"
+# The green (record rewritten) and red (restored) refresh paths now sit behind
+# the live probe (LYS-788), which this section's fake cannot pass: section 23
+# covers them with a fake that plays the probe program.
+ok "t3-bump rex-refresh: no version argument (rex-to gone); refuses with the server down or its API list unreadable (green / red record paths: section 23, behind rex-verify)"
 
 echo "== 19. bin/pi-orchestrator.sh against a fake pi (sandbox kit, temp HOME, env -i, no keychain, no network)" >&2
 # The Pi orchestrator launcher (LYS-750). Runs under `env -i` with PATH =
@@ -4179,6 +4164,394 @@ set --
 pi22_same "FOLLOWUP-1"
 ok "pi-worker agent dir <client>/<slug>: a--b/c and a/b--c differ; '.', '..', a leading dot or a '/' in client or slug -> exit 2"
 
+echo "== 23. bin/t3-bump.sh rex-verify, the live contract probe, and rex-refresh behind it (LYS-788: fake rex that plays the probe program, temp HOME/TMPDIR, no real Rex)" >&2
+# Real t3-bump.sh / fleet-ctl.sh / rex.sh / rex-status.sh in a sandbox kit. The
+# fake rex keeps the probe session's state in a file and answers each input
+# the way the probe's /bin/sh script does (the script itself runs only against
+# a real server: the orchestrator's live run, and the private-server run in
+# LYS-788's SUMMARY). Injection files in its dir: down, break (no-blocked |
+# no-ack), cli-version, server-version, server-api, api-extra, ls-fail-count,
+# new-fails, new-fails-created, lock-tmp, kill-fails.
+SB23="$WORK/kit23"
+mkdir -p "$SB23/bin" "$SB23/drivers" "$SB23/t3"
+cp "$KIT_ROOT/bin/t3-bump.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$SB23/bin/"
+cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/rex.sh" "$KIT_ROOT/drivers/rex.env" "$KIT_ROOT/drivers/rex-status.sh" \
+   "$KIT_ROOT/drivers/herdr.env" "$SB23/drivers/"
+cp "$KIT_ROOT/t3/t3.env" "$SB23/t3/"
+chmod +x "$SB23"/bin/*.sh "$SB23"/drivers/*.sh
+SB23="$(cd "$SB23" && pwd -P)"
+RSTUB23="$WORK/rexstub23" RBIN23="$WORK/rexbin23" RHOME23="$WORK/rhome23" RTMP23="$WORK/rtmp23"
+mkdir -p "$RSTUB23" "$RBIN23" "$RHOME23" "$RTMP23"
+cat > "$RBIN23/rex" <<'REXPY23'
+#!/usr/bin/env python3
+# selftest fake rex for rex-verify: the CLI subset the probe and drivers/rex.sh
+# use, plus a model of the probe program's answers. State: $RSTUB_DIR/state.json;
+# every argv logged to $RSTUB_DIR/calls.
+import json, os, sys
+D = os.environ["RSTUB_DIR"]
+argv = sys.argv[1:]
+with open(os.path.join(D, "calls"), "a") as fh:
+    fh.write(json.dumps(argv) + "\n")
+def rd(name, default=""):
+    try:
+        return open(os.path.join(D, name)).read().strip()
+    except OSError:
+        return default
+has = lambda n: os.path.exists(os.path.join(D, n))
+pin = dict(l.strip().split("=", 1) for l in open(os.environ["REX_PIN_FILE"]) if "=" in l and not l.startswith("#"))
+if argv[:1] == ["--autostart=false"]:
+    argv = argv[1:]
+if argv[:1] == ["-S"]:
+    argv = argv[2:]
+cli_v, cli_a = rd("cli-version", pin["REX_VERIFIED_VERSION"]), int(pin["REX_VERIFIED_API_REVISION"])
+if argv[:2] == ["version", "--json"]:
+    print(json.dumps({"rex_version": cli_v, "api_revision": cli_a})); sys.exit(0)
+if has("down"):
+    sys.stderr.write("Error: no Rex server is running, and autostart is disabled\n"); sys.exit(4)
+stf = os.path.join(D, "state.json")
+st = json.load(open(stf)) if os.path.exists(stf) else {"sessions": {}, "pid": 7000}
+save = lambda: json.dump(st, open(stf, "w"))
+opt = lambda n: argv[argv.index(n) + 1] if n in argv else None
+if argv[:3] == ["api", "call", "server.version"]:
+    print(json.dumps({"rex_version": rd("server-version", cli_v), "api_revision": int(rd("server-api", str(cli_a)))})); sys.exit(0)
+if argv[:2] == ["api", "list"]:
+    ms = [{"name": m, "invoke": {"method": m}, "input_schema": {"type": "object"}} for m in
+          ("server.version", "session.create", "session.destroy", "block.event", "client.key")]
+    if has("api-extra"):
+        ms[2]["input_schema"] = {"type": "object", "properties": {"undoable": {"type": "boolean"}}}
+    print(json.dumps({"methods": ms, "block_types": [{"methods": [{"name": n, "invoke": {"method": "com.superlogical.terminal." + n},
+          "args_schema": {"type": "object"}} for n in ("process", "program_status", "format", "write", "modes")]}]})); sys.exit(0)
+if argv[:2] == ["ls", "--json"]:
+    lf = rd("ls-fail-count")
+    if lf and int(lf) > 0:
+        open(os.path.join(D, "ls-fail-count"), "w").write(str(int(lf) - 1))
+        sys.stderr.write("Error: stub: ls failed\n"); sys.exit(1)
+    print(json.dumps({"sessions": [{"session_id": "session:" + k, "label": v["label"]} for k, v in st["sessions"].items()]})); sys.exit(0)
+if argv[:1] == ["new"] and has("new-fails"):
+    sys.stderr.write("Error: stub: session.create timed out\n"); sys.exit(1)
+if argv[:1] == ["new"]:
+    n = len(st["sessions"]) + st["pid"]
+    sid, bid = "%08x-0000-4000-8000-%012x" % (n, n), "%08x-1111-4000-8000-%012x" % (n, n)
+    st["pid"] += 1
+    nonce = argv[-1]
+    screen = ["PROBE-LINE-%04d" % i for i in range(1, 301)] + ["PROBE-CWD:" + os.path.realpath(opt("-c")), "PROBE-PID:%d" % st["pid"], "PROBE-READY"]
+    st["sessions"][sid] = {"label": argv[1], "block": bid, "pid": st["pid"], "nonce": nonce, "screen": screen, "phase": "turn",
+                           "records": [{"state": "working", "app": "fleet-verify", "updated_at": "t"}], "exit": None, "paste": "", "closed": False}
+    save()
+    if has("lock-tmp"):     # the probe's temp directory stops taking files
+        os.chmod(os.path.dirname(opt("-c")), 0o500)
+    if has("new-fails-created"):     # created, but the reply was lost
+        sys.stderr.write("Error: stub: connection reset after session.create\n"); sys.exit(1)
+    print(json.dumps({"session_id": "session:" + sid, "initial_windows": [{"window_id": "window:w", "block_ids": ["block:" + bid], "revision": 1}]})); sys.exit(0)
+def target(need_block=True):
+    sid = (opt("-s") or "").replace("session:", "")
+    if sid not in st["sessions"]:
+        sys.stderr.write('Error: session "%s" not found\n' % opt("-s")); sys.exit(3)
+    s = st["sessions"][sid]
+    if need_block and ((opt("-b") or "").replace("block:", "") != s["block"] or s["closed"]):
+        sys.stderr.write('Error: block target "%s" not found\n' % opt("-b")); sys.exit(3)
+    return sid, s
+def finish(s, code):
+    s["exit"] = {"exit_code": code, "error": "exit status %d" % code}
+    s["records"] = [r for r in s["records"] if r["state"] in ("done", "error")]
+def line_in(s, text):     # the probe program reads one line
+    brk = rd("break")
+    if s["phase"] == "turn":
+        if brk == "no-ack":
+            return
+        lines = text.split("\n")
+        m = "yes" if ("probe-turn-1 " + s["nonce"]) in text and ("probe-turn-2 " + s["nonce"]) in text else "no"
+        s["screen"].append("PROBE-ACK:bracketed=yes:lines=%d:match=%s" % (len(lines), m))
+        if brk != "no-blocked":
+            s["records"] = [{"state": "blocked", "kind": "permission", "app": "claude-code", "msg": "Permission needed: fleet-verify", "updated_at": "t"}]
+        s["screen"].append("PROBE-BLOCKED"); s["phase"] = "key"
+    elif s["phase"] == "key":
+        if text:
+            s["screen"].append("PROBE-UNEXPECTED: input while blocked"); finish(s, 4); return
+        s["screen"] += ["PROBE-KEY:empty=yes", "PROBE-DONE"]
+        s["records"] = [{"state": "done", "app": "claude-code", "msg": "fleet-verify probe done", "updated_at": "t"}]
+        s["phase"] = "bye"
+    elif s["phase"] == "bye":
+        if text == "probe-exit " + s["nonce"]:
+            s["screen"].append("PROBE-BYE"); finish(s, 42)
+        else:
+            s["screen"].append("PROBE-UNEXPECTED: " + text); finish(s, 5)
+def eio(s):
+    if s["exit"]:
+        sys.stderr.write("Error: writing to terminal: input/output error (status=500 code=internal)\n"); sys.exit(1)
+if argv[:2] == ["block", "call"]:
+    sid, s = target()
+    meth = [a for a in argv[2:] if not a.startswith("-") and a not in (opt("-s"), opt("-b"))][0]
+    if meth == "process":
+        print(json.dumps({"last_exit": s["exit"]} if s["exit"] else {"last_exit": None, "child": {"pid": s["pid"], "name": "sh", "user_id": 501}}))
+    elif meth == "program_status":
+        print(json.dumps({"records": s["records"]}))
+    elif meth == "modes":
+        print(json.dumps({"screen": "primary", "modes": [{"name": "bracketed_paste", "number": 2004, "set": True}]}))
+    elif meth == "write":
+        eio(s)
+        data = json.loads(argv[-1])["data"]
+        for part in data.split("\r")[:-1]:
+            line_in(s, part)
+        print(json.dumps({"bytes_written": len(data.encode())}))
+    else:
+        sys.stderr.write('Error: no method "%s"\n' % meth); sys.exit(1)
+    save(); sys.exit(0)
+if argv[:1] == ["capture"]:
+    sid, s = target(); print("\n".join(s["screen"])); sys.exit(0)
+if argv[:3] == ["api", "call", "block.event"]:
+    req = json.load(sys.stdin)
+    sid = req["session_id"].replace("session:", "")
+    s = st["sessions"].get(sid) or sys.exit(3)
+    eio(s)
+    s["paste"] += req["event"]["payload"]["text"]; save(); print("{}"); sys.exit(0)
+if argv[:1] == ["send-key"]:
+    sid, s = target(); eio(s)
+    assert argv[-1] == "enter", argv
+    line_in(s, s["paste"]); s["paste"] = ""; save(); sys.exit(0)
+if argv[:2] == ["block", "ls"]:
+    sid, s = target(False)
+    print(json.dumps({"blocks": [] if s["closed"] else [{"block_id": "block:" + s["block"]}]})); sys.exit(0)
+if argv[:2] == ["block", "close"]:
+    sid, s = target(False)
+    s["closed"] = True; save(); sys.exit(0)
+if argv[:1] == ["kill"]:
+    sid = argv[1].replace("session:", "")
+    if sid not in st["sessions"]:
+        sys.stderr.write('Error: session target "%s" not found\n' % argv[1]); sys.exit(3)
+    if has("kill-fails"):
+        sys.stderr.write("Error: stub: session.destroy failed\n"); sys.exit(1)
+    del st["sessions"][sid]; save(); sys.exit(0)
+sys.stderr.write("stub rex23: unsupported %s\n" % argv); sys.exit(2)
+REXPY23
+chmod +x "$RBIN23/rex"
+RFP23="$(RSTUB_DIR="$RSTUB23" REX_PIN_FILE="$SB23/drivers/rex.env" "$RBIN23/rex" api list --json | ( source "$KIT_ROOT/drivers/_contract.sh"; rex_api_fingerprint ))"
+sed -i.bak "s/^REX_API_SHA256=.*/REX_API_SHA256=$RFP23/" "$SB23/drivers/rex.env" && rm -f "$SB23/drivers/rex.env.bak"
+RSOCK23="unix://$WORK/fake-rex23.sock"
+ENV23=(HOME="$RHOME23" TMPDIR="$RTMP23" RSTUB_DIR="$RSTUB23" REX_PIN_FILE="$SB23/drivers/rex.env" FLEET_REX_BIN="$RBIN23/rex"
+       FLEET_REX_SERVER="$RSOCK23" FLEET_REX_VERIFY_WAIT=2 REX_SERVER=unix:///nonexistent/caller.sock REX_SESSION=session:caller)
+# rv23 [ENV=VAL...] -- ARGS... — t3-bump.sh in the sandbox against the fake.
+rv23() {
+    local -a e=()
+    while [[ $# -gt 0 && "$1" != -- ]]; do e+=("$1"); shift; done
+    shift
+    env "${ENV23[@]}" ${e[@]+"${e[@]}"} "$SB23/bin/t3-bump.sh" "$@"
+}
+# clean23 WHAT — nothing left behind: no session in the fake, no temp dir, no
+# launch record in the default place.
+clean23() {
+    local left
+    left="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["sessions"]))' "$RSTUB23/state.json" 2>/dev/null || echo 0)"
+    [[ "$left" == 0 ]] || fail "23: $1 left $left session(s) in the fake Rex: $(cat "$RSTUB23/state.json")"
+    [[ -z "$(ls -A "$RTMP23")" ]] || fail "23: $1 left temp files: $(ls -A "$RTMP23")"
+    [[ ! -e "$RHOME23/.local/state/fleet-rex" ]] || fail "23: $1 wrote a launch record to the default state dir"
+}
+reset23() { rm -f "$RSTUB23"/{state.json,calls,down,break,cli-version,server-version,server-api,api-extra,ls-fail-count,new-fails,new-fails-created,lock-tmp,kill-fails}; : > "$RSTUB23/calls"; }
+
+# a. a passing probe: one ok: line per operation, PASS, exit 0, nothing left.
+reset23
+rc=0; rv23 -- rex-verify >"$WORK/rv23.out" 2>"$WORK/rv23.err" || rc=$?
+[[ $rc -eq 0 ]] || fail "23: passing probe -> exit $rc: $(cat "$WORK/rv23.out" "$WORK/rv23.err")"
+[[ "$(grep -c '^ok:   ' "$WORK/rv23.out")" == 18 ]] && ! grep -q '^FAIL' "$WORK/rv23.out" \
+    && [[ "$(tail -1 "$WORK/rv23.out")" == "PASS: rex-verify — all 18 operations"* ]] || fail "23: passing probe lines: $(cat "$WORK/rv23.out")"
+for op in server.version api.list session.create process.running format.screen format.scrollback status.working prompt \
+          status.blocked prompt.refused send-key status.done write process.exit format.after-exit kill session.destroy state.after-kill; do
+    [[ "$(grep -c "^ok:   $op — " "$WORK/rv23.out")" == 1 ]] || fail "23: no single ok line for $op: $(cat "$WORK/rv23.out")"
+done
+clean23 "a passing probe"
+python3 - "$RSTUB23/calls" "$RSOCK23" "$SB23" <<'PY' || fail "23: probe calls: $(cat "$RSTUB23/calls")"
+import json, re, sys
+calls = [json.loads(l) for l in open(sys.argv[1])]
+sock, sb = sys.argv[2], sys.argv[3]
+for c in calls:
+    if c[:2] == ["version", "--json"]:
+        continue
+    assert c[:3] == ["--autostart=false", "-S", sock], "call without --autostart=false -S <server>: %s" % c
+    assert not any("caller" in a for a in c), c
+    assert c[3] not in ("focus", "server", "split", "run"), c
+news = [c[3:] for c in calls if c[3:4] == ["new"]]
+assert len(news) == 1, news
+n = news[0]
+assert re.fullmatch(r"fleet-verify/[0-9a-f]{8}", n[1]), n[1]
+assert "--keep-open" in n and "--json" in n and "/rtmp23/rex-verify." in n[n.index("-c") + 1], n
+argv = n[n.index("--") + 1:]
+assert argv[0] == "/usr/bin/env" and "FLEET_REX_HOOK=%s/drivers/rex-status.sh" % sb in argv, argv
+i = argv.index("fleet-rex-worker")
+assert argv[i + 1:i + 3] == ["/bin/sh", "-c"] and argv[i + 4] == "fleet-verify-probe" and argv[i + 5] == n[1].split("/")[1], argv[i:]
+# the driver did the work: its prompt (paste + Enter), its kill (block close, then the emptied session)
+assert any(c[3:5] == ["block", "close"] for c in calls) and any(c[3:4] == ["kill"] for c in calls)
+assert sum(1 for c in calls if c[3:6] == ["api", "call", "block.event"]) == 1, "one paste only (the blocked prompt sent nothing)"
+PY
+ok "rex-verify passing probe: 18 ok lines (one per operation), PASS, exit 0; every call --autostart=false -S <server>, no caller context, no focus; label fleet-verify/<hex8>, cwd a temp dir, the driver's launch wrapper + hook; driver did prompt and kill; the blocked prompt sent nothing; nothing left (session, temp dir, launch record)"
+
+# b. one failing operation: the blocked report never arrives.
+reset23; echo no-blocked > "$RSTUB23/break"
+rc=0; rv23 -- rex-verify >"$WORK/rv23.out" 2>"$WORK/rv23.err" || rc=$?
+[[ $rc -eq 1 ]] && grep -q "^FAIL: status.blocked — expected state 'blocked' after the hook's permission report, saw state 'working'" "$WORK/rv23.out" \
+    && grep -q '^ok:   status.working' "$WORK/rv23.out" && tail -1 "$WORK/rv23.out" | grep -q '^FAIL: rex-verify — [0-9]* of 18 operations failed' \
+    || fail "23: failing operation -> exit $rc: $(cat "$WORK/rv23.out" "$WORK/rv23.err")"
+[[ "$(grep -cE '^(ok:   |FAIL: )' "$WORK/rv23.out")" == 19 ]] || fail "23: a failing probe must still print one line per operation (+ the FAIL summary): $(cat "$WORK/rv23.out")"
+clean23 "a failing probe"
+reset23; echo no-ack > "$RSTUB23/break"
+rc=0; rv23 -- rex-verify >"$WORK/rv23.out" 2>"$WORK/rv23.err" || rc=$?
+[[ $rc -eq 1 ]] && grep -q '^FAIL: prompt — drivers/rex.sh prompt exited 0, but the program never acknowledged' "$WORK/rv23.out" \
+    && grep -q '^FAIL: kill — not run: the turn did not arrive' "$WORK/rv23.out" \
+    && [[ "$(grep -cE '^(ok:   |FAIL: )' "$WORK/rv23.out")" == 19 ]] || fail "23: aborted probe -> exit $rc: $(cat "$WORK/rv23.out")"
+clean23 "an aborted probe"
+ok "rex-verify failing operation -> exit 1, 'FAIL: status.blocked — expected … saw …', one line per operation, FAIL summary; an aborted probe names the skipped operations; cleanup done both ways"
+
+# c. unreachable server and a remote FLEET_REX_SERVER: one line, exit 3, nothing created.
+reset23; touch "$RSTUB23/down"
+rc=0; out="$(rv23 -- rex-verify 2>&1)" || rc=$?
+[[ $rc -eq 3 && "$(wc -l <<<"$out" | tr -d ' ')" == 1 ]] && grep -q 'not running or not answering.*never starts it' <<<"$out" \
+    && ! grep -q '"new"' "$RSTUB23/calls" || fail "23: unreachable server -> exit $rc: $out"
+clean23 "an unreachable server"
+reset23
+for remote in forge https://rex.example:7777 tcp://10.0.0.5:7000; do
+    rc=0; out="$(rv23 FLEET_REX_SERVER="$remote" -- rex-verify 2>&1)" || rc=$?
+    [[ $rc -eq 3 && "$(wc -l <<<"$out" | tr -d ' ')" == 1 ]] && grep -q 'remote Rex hosts are not supported' <<<"$out" \
+        || fail "23: remote FLEET_REX_SERVER=$remote -> exit $rc: $out"
+done
+python3 -c 'import json,sys
+for l in open(sys.argv[1]):
+    assert json.loads(l)[:2] == ["version", "--json"], l' "$RSTUB23/calls" || fail "23: a remote FLEET_REX_SERVER reached the server: $(cat "$RSTUB23/calls")"
+clean23 "a remote server"
+ok "rex-verify refuses an unreachable server and a remote FLEET_REX_SERVER with one line, exit 3, no session (never starts a server: --autostart=false)"
+
+# d. TERM mid-probe: the session, the record and the temp dir still go.
+reset23; echo no-ack > "$RSTUB23/break"
+# A simple command in the background: env execs t3-bump.sh, so $! is the probe's own pid.
+env "${ENV23[@]}" FLEET_REX_VERIFY_WAIT=60 "$SB23/bin/t3-bump.sh" rex-verify >"$WORK/rv23.out" 2>"$WORK/rv23.err" &
+P23=$!
+for _ in $(seq 1 100); do
+    grep -q '^ok:   status.working' "$WORK/rv23.out" 2>/dev/null && break
+    sleep 0.1
+done
+grep -q '^ok:   status.working' "$WORK/rv23.out" || { kill "$P23" 2>/dev/null; fail "23: the TERM probe never got going: $(cat "$WORK/rv23.out" "$WORK/rv23.err")"; }
+sleep 0.5
+kill -TERM "$P23"
+rc=0; wait "$P23" || rc=$?
+kill -0 "$P23" 2>/dev/null && fail "23: the probe is still running after TERM"
+[[ $rc -eq 143 ]] || fail "23: TERM -> exit $rc (expected 143): $(cat "$WORK/rv23.out" "$WORK/rv23.err")"
+grep -q '"kill"' "$RSTUB23/calls" || fail "23: TERM cleanup sent no rex kill: $(tail -5 "$RSTUB23/calls")"
+clean23 "a TERMed probe"
+ok "rex-verify on TERM: exit 143, probe session killed, temp dir and launch record gone"
+
+# e. rex-refresh runs the probe first: a failed probe leaves drivers/rex.env byte-identical.
+reset23; echo no-blocked > "$RSTUB23/break"; touch "$RSTUB23/api-extra"
+echo 0.1.0-preview.31 > "$RSTUB23/server-version"; echo 30 > "$RSTUB23/server-api"
+cp "$SB23/drivers/rex.env" "$WORK/rex.env.before23"
+rc=0; rv23 T3_BUMP_SELFTEST=true -- rex-refresh >"$WORK/rr23.out" 2>"$WORK/rr23.err" || rc=$?
+[[ $rc -eq 1 ]] && cmp -s "$SB23/drivers/rex.env" "$WORK/rex.env.before23" && grep -q '^FAIL: status.blocked' "$WORK/rr23.err" \
+    && grep -q 'rex-verify did not pass.*drivers/rex.env unchanged' "$WORK/rr23.err" && ! grep -q '^GREEN' "$WORK/rr23.out" \
+    || fail "23: rex-refresh with a failing probe -> exit $rc, must leave rex.env byte-identical: $(diff "$WORK/rex.env.before23" "$SB23/drivers/rex.env"; cat "$WORK/rr23.err")"
+clean23 "rex-refresh with a failing probe"
+reset23; touch "$RSTUB23/down"
+rc=0; rv23 T3_BUMP_SELFTEST=true -- rex-refresh >/dev/null 2>"$WORK/rr23.err" || rc=$?
+[[ $rc -eq 1 ]] && cmp -s "$SB23/drivers/rex.env" "$WORK/rex.env.before23" || fail "23: rex-refresh with the server down -> exit $rc: $(cat "$WORK/rr23.err")"
+ok "rex-refresh: probe first; a failing probe (or none possible) -> exit 1, drivers/rex.env byte-identical, no GREEN"
+
+# f. a passing probe, then the record (moved here from section 18, which has no
+# fake that can pass the probe): green rewrites the three values from the
+# server (CLI ahead of it is fine), red restores.
+reset23; touch "$RSTUB23/api-extra"; echo 0.1.0-preview.32 > "$RSTUB23/cli-version"
+echo 0.1.0-preview.31 > "$RSTUB23/server-version"; echo 30 > "$RSTUB23/server-api"
+NEWRFP23="$(RSTUB_DIR="$RSTUB23" REX_PIN_FILE="$SB23/drivers/rex.env" "$RBIN23/rex" api list --json | ( source "$KIT_ROOT/drivers/_contract.sh"; rex_api_fingerprint ))"
+rc=0; rv23 T3_BUMP_SELFTEST=false -- rex-refresh >/dev/null 2>"$WORK/rr23.err" || rc=$?
+[[ $rc -eq 1 ]] && cmp -s "$SB23/drivers/rex.env" "$WORK/rex.env.before23" && grep -q '^PASS: rex-verify' "$WORK/rr23.err" \
+    && grep -q '^restored: ' "$WORK/rr23.err" || fail "23: rex-refresh, probe green + self-test red -> exit $rc, not restored: $(cat "$WORK/rr23.err")"
+clean23 "rex-refresh with a red self-test"
+rc=0; rv23 T3_BUMP_SELFTEST=true -- rex-refresh >"$WORK/rr23.out" 2>"$WORK/rr23.err" || rc=$?
+[[ $rc -eq 0 ]] && grep -q '^GREEN: ' "$WORK/rr23.out" && grep -q 'The live probe (rex-verify) passed' "$WORK/rr23.out" \
+    && ! grep -q 'spawn -> state -> prompt -> kill' "$WORK/rr23.out" && ! grep -qi 'PRIVATE server' "$WORK/rr23.out" \
+    || fail "23: rex-refresh green -> exit $rc: $(cat "$WORK/rr23.out" "$WORK/rr23.err")"
+( . "$SB23/drivers/rex.env"; [[ "$REX_VERIFIED_VERSION" == 0.1.0-preview.31 && "$REX_VERIFIED_API_REVISION" == 30 && "$REX_API_SHA256" == "$NEWRFP23" ]] ) \
+    || fail "23: rex-refresh did not record the probed server: $(grep ^REX "$SB23/drivers/rex.env")"
+[[ "$(diff "$WORK/rex.env.before23" "$SB23/drivers/rex.env" | grep -c '^>')" == 3 ]] || fail "23: rex-refresh changed more than the three record lines"
+clean23 "rex-refresh green"
+cp "$WORK/rex.env.before23" "$SB23/drivers/rex.env"
+ok "rex-refresh after a passing probe: red self-test restores; green records version/API/fingerprint (3 lines) and its GREEN text no longer asks for a manual live spawn/state/prompt/kill"
+
+# g. FOLLOWUP-1 #1: a failed temp-directory setup never deletes anything.
+# TMPDIR missing, then read-only; run from a scratch cwd holding a sentinel.
+SCR23="$WORK/scratch-cwd23"
+mkdir -p "$SCR23" "$WORK/ro-tmp23"
+echo keep > "$SCR23/SENTINEL"
+chmod 555 "$WORK/ro-tmp23"
+for tdir in "$WORK/no-such-tmp23" "$WORK/ro-tmp23"; do
+    reset23
+    rc=0; out="$(cd "$SCR23" && env "${ENV23[@]}" TMPDIR="$tdir" "$SB23/bin/t3-bump.sh" rex-verify 2>&1)" || rc=$?
+    [[ $rc -eq 3 && "$(wc -l <<<"$out" | tr -d ' ')" == 1 ]] && grep -q 'cannot create a temp directory' <<<"$out" \
+        || fail "23: TMPDIR=$tdir -> exit $rc (expected 3, one line): $out"
+    [[ -d "$SCR23" && "$(cat "$SCR23/SENTINEL" 2>/dev/null)" == keep ]] || fail "23: TMPDIR=$tdir: the working directory or its sentinel was deleted"
+    if grep -qE '"(new|kill)"' "$RSTUB23/calls"; then fail "23: TMPDIR=$tdir: the fake saw new/kill: $(cat "$RSTUB23/calls")"; fi
+done
+chmod 755 "$WORK/ro-tmp23"
+[[ -z "$(ls -A "$WORK/ro-tmp23")" ]] || fail "23: something was created in the read-only TMPDIR"
+ok "rex-verify with TMPDIR missing or read-only: exit 3, one line, nothing created, no new/kill, the caller's cwd and its sentinel untouched"
+
+# h. FOLLOWUP-1 #2: never a label that exists, never kill a session it did not create.
+FOREIGN23=ffffffff-0000-4000-8000-ffffffffffff
+preseed23() {   # preseed23 LABEL — a foreign session already on the server
+    python3 -c 'import json,sys; json.dump({"sessions": {sys.argv[2]: {"label": sys.argv[1], "block": sys.argv[2], "pid": 1, "closed": False}}, "pid": 7000}, open(sys.argv[3], "w"))' \
+        "$1" "$FOREIGN23" "$RSTUB23/state.json"
+}
+foreign_left23() { python3 -c 'import json,sys; print(" ".join(sorted(json.load(open(sys.argv[1]))["sessions"])))' "$RSTUB23/state.json"; }
+new_label23() { python3 -c 'import json,sys
+print(" ".join(c[4] for c in map(json.loads, open(sys.argv[1])) if c[3:4] == ["new"]))' "$RSTUB23/calls"; }
+# h1. the first nonce's label is taken -> the next one is used; the foreign session is never touched
+reset23; preseed23 fleet-verify/aaaaaaaa
+rc=0; rv23 FLEET_REX_VERIFY_NONCES="aaaaaaaa bbbbbbbb" -- rex-verify >"$WORK/rv23.out" 2>&1 || rc=$?
+[[ $rc -eq 0 && "$(new_label23)" == fleet-verify/bbbbbbbb && "$(foreign_left23)" == "$FOREIGN23" ]] \
+    || fail "23: taken label -> exit $rc, new label '$(new_label23)', sessions left '$(foreign_left23)': $(tail -3 "$WORK/rv23.out")"
+if grep -q "$FOREIGN23" "$RSTUB23/calls"; then fail "23: the foreign session was addressed: $(grep "$FOREIGN23" "$RSTUB23/calls")"; fi
+# h2. every candidate taken -> exit 3, one line, nothing created
+reset23; preseed23 fleet-verify/aaaaaaaa
+rc=0; out="$(rv23 FLEET_REX_VERIFY_NONCES="aaaaaaaa aaaaaaaa aaaaaaaa" -- rex-verify 2>&1)" || rc=$?
+[[ $rc -eq 3 && "$(wc -l <<<"$out" | tr -d ' ')" == 1 && -z "$(new_label23)" && "$(foreign_left23)" == "$FOREIGN23" && -z "$(ls -A "$RTMP23")" ]] \
+    && grep -q 'no free fleet-verify/<nonce> label' <<<"$out" || fail "23: all labels taken -> exit $rc: $out"
+# h3. FOLLOWUP-2 #2: the pre-creation listing is unreadable -> exit 3 before `rex new`
+#     (a lost new reply could otherwise leave a session cleanup cannot tell apart)
+reset23; preseed23 fleet-verify/aaaaaaaa; echo 1 > "$RSTUB23/ls-fail-count"
+rc=0; out="$(rv23 FLEET_REX_VERIFY_NONCES="aaaaaaaa" -- rex-verify 2>&1)" || rc=$?
+[[ $rc -eq 3 && "$(wc -l <<<"$out" | tr -d ' ')" == 1 && -z "$(new_label23)" && "$(foreign_left23)" == "$FOREIGN23" && -z "$(ls -A "$RTMP23")" ]] \
+    && grep -q 'cannot read the session list' <<<"$out" && ! grep -q '"kill"' "$RSTUB23/calls" \
+    || fail "23: unreadable pre-creation listing -> exit $rc (expected 3, one line, no new/kill, no temp files): $out"
+# h4. `rex new` created the session but its reply was lost -> the one NEW session with the label is removed
+reset23; preseed23 fleet-verify/aaaaaaaa; touch "$RSTUB23/new-fails-created"
+rc=0; rv23 FLEET_REX_VERIFY_NONCES="aaaaaaaa cccccccc" -- rex-verify >"$WORK/rv23.out" 2>&1 || rc=$?
+[[ $rc -eq 1 && "$(new_label23)" == fleet-verify/cccccccc && "$(foreign_left23)" == "$FOREIGN23" ]] && grep -q '"kill"' "$RSTUB23/calls" \
+    && [[ -z "$(ls -A "$RTMP23")" ]] || fail "23: lost new reply -> exit $rc, sessions '$(foreign_left23)': $(cat "$WORK/rv23.out")"
+reset23
+ok "rex-verify labels: a label already listed is skipped (next nonce; all taken -> exit 3, nothing created); an unreadable listing -> exit 3 before rex new (no new/kill, no temp files); a lost rex new reply still removes the probe's own new session, never the pre-existing one"
+
+# i. FOLLOWUP-2 #1: cleanup kills the session even when no temp file can be
+#    made, and a session or temp dir left behind is named and never PASS.
+reset23; touch "$RSTUB23/lock-tmp"
+rc=0; rv23 -- rex-verify >"$WORK/rv23.out" 2>&1 || rc=$?
+LEFT23="$(ls -A "$RTMP23")"
+[[ -n "$LEFT23" ]] && chmod -R u+w "$RTMP23/$LEFT23" && rm -r -- "${RTMP23:?}/$LEFT23"
+[[ $rc -eq 1 && "$(foreign_left23)" == "" ]] && grep -q '"kill"' "$RSTUB23/calls" \
+    && tail -1 "$WORK/rv23.out" | grep -q "^FAIL: rex-verify — .*the temp directory '.*rex-verify\.......' remains" \
+    || fail "23: temp files impossible after creation -> exit $rc, sessions left '$(foreign_left23)': $(tail -4 "$WORK/rv23.out")"
+reset23; touch "$RSTUB23/kill-fails"
+rc=0; rv23 -- rex-verify >"$WORK/rv23.out" 2>&1 || rc=$?
+SID23="$(foreign_left23)"
+[[ $rc -eq 1 && -n "$SID23" ]] && tail -1 "$WORK/rv23.out" | grep -q "^FAIL: rex-verify — .*session:$SID23 ('fleet-verify/[0-9a-f]*') may remain: rex kill failed" \
+    && ! grep -q '^PASS' "$WORK/rv23.out" && [[ -z "$(ls -A "$RTMP23")" ]] \
+    || fail "23: rex kill failing -> exit $rc: $(tail -3 "$WORK/rv23.out")"
+reset23
+ok "rex-verify cleanup: the kill and its listing need no temp file (a temp dir that stops taking files still gets the session killed; the left temp dir is named, FAIL); a failed rex kill names the session that may remain, never PASS"
+
+# j. FOLLOWUP-2 #3: a relative TMPDIR is refused before anything exists.
+for tdir in . rel/tmp; do
+    reset23
+    rc=0; out="$(cd "$SCR23" && env "${ENV23[@]}" TMPDIR="$tdir" "$SB23/bin/t3-bump.sh" rex-verify 2>&1)" || rc=$?
+    [[ $rc -eq 3 && "$(wc -l <<<"$out" | tr -d ' ')" == 1 && "$(ls -A "$SCR23")" == SENTINEL ]] && grep -q 'is not an absolute path' <<<"$out" \
+        && ! grep -qE '"(new|kill|ls)"' "$RSTUB23/calls" || fail "23: TMPDIR=$tdir -> exit $rc (expected 3, one line, nothing created): $out; cwd: $(ls -A "$SCR23")"
+done
+ok "rex-verify refuses a relative TMPDIR (., rel/tmp) with one line, exit 3, nothing created"
+
 echo "== 24. codex-audit.sh logs every audit decision (LYS-790: fake codex, scratch FLEET_ROUTING_LOG, env -i, temp HOME)" >&2
 # Its own sandbox kit (codex-audit.sh, fleet-policy.sh, the real tables), a
 # fake codex that records each call and, on `exec`, a copy of the decision log
@@ -4520,4 +4893,4 @@ env -i HOME="$CXH24" PATH="$WCB24:$CXB24:/usr/bin:/bin" TMPDIR="$WORK" CXREC="$C
     || fail "24: NUL check with a log appended to between reads: exit $RC24, want allowed: $(cat "$CXR24.err")"
 ok "codex-audit.sh NUL check: one read of the log; an append after each wc call (a racing launcher) does not refuse a clean log"
 
-echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, audit log) verified" >&2
+echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log) verified" >&2
