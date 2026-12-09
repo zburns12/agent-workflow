@@ -59,6 +59,10 @@
 #       driver is reported as `working` (with a note on stderr).
 #   output <handle>
 #       What the backend has of the worker's transcript/screen, on stdout.
+#   blockinfo <handle> / retry <handle> [--check]   (optional, LYS-794)
+#       Only drivers/rex.sh implements them (contract and pattern lists
+#       there); bin/fleet-ctl.sh answers exit 3 for every other backend
+#       without invoking its driver.
 #   kill   <handle>
 #       Stop the worker. Idempotent: killing a dead worker succeeds. It does
 #       NOT remove the worktree or branch — that is bin/closeout.sh's job,

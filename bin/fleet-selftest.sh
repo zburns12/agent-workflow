@@ -6317,4 +6317,282 @@ for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/README.md"; do
 done
 ok "F2: the skill and README limit sentences name git send-pack (works over ssh with the unencrypted key) and a worker-set pushurl"
 
-echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection, task ledger, push restrictions) verified" >&2
+echo "== 30. block kind and bounded retry (LYS-794: fleet-ctl.sh blockinfo / retry, drivers/rex.sh against the section-17 fake rex behind a state-flipping wrapper, temp FLEET_TASK_DIR and launch records, never the real ledger or a real Rex)" >&2
+# Sandbox kit: the real fleet-ctl.sh, fleet-task.sh and rex driver; tripwires
+# for every other driver (blockinfo / retry must answer exit 3 without them).
+SB30="$WORK/kit30" RS30="$WORK/rexstub30" RB30="$WORK/rexbin30" T30="$WORK/tasks30" ST30="$WORK/rex-state30" O30="$WORK/out30"
+mkdir -p "$SB30/bin" "$SB30/drivers" "$RS30" "$RB30" "$O30"
+cp "$KIT_ROOT/bin/fleet-ctl.sh" "$KIT_ROOT/bin/fleet-task.sh" "$SB30/bin/"
+cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/rex.sh" "$KIT_ROOT/drivers/rex.env" "$SB30/drivers/"
+for real in t3code cmux herdr mock; do
+    printf '#!/usr/bin/env bash\necho "SELFTEST TRIPWIRE: drivers/%s.sh (retry sandbox)" >&2\ntouch "%s/TRIPPED30"\nexit 99\n' \
+        "$real" "$WORK" > "$SB30/drivers/$real.sh"
+done
+chmod +x "$SB30"/bin/*.sh "$SB30"/drivers/*.sh
+# The wrapper counts program_status calls; when $RS30/flip.json says
+# {"at": N, "records": [...]} it replaces the worker's records on the Nth one,
+# before the section-17 fake answers (the state changing between check and send).
+cat > "$RB30/rex" <<'PYREX30'
+#!/usr/bin/env python3
+import json, os, sys
+D = os.environ["RSTUB_DIR"]
+a = sys.argv[1:]
+fp = os.path.join(D, "flip.json")
+if "program_status" in a and os.path.exists(fp):
+    cp = os.path.join(D, "ps-count")
+    n = (int(open(cp).read()) if os.path.exists(cp) else 0) + 1
+    open(cp, "w").write(str(n))
+    flip = json.load(open(fp))
+    if n == flip["at"]:
+        sp = os.path.join(D, "state.json")
+        st = json.load(open(sp))
+        for ses in st["sessions"].values():
+            ses["records"] = flip["records"]
+        json.dump(st, open(sp, "w"))
+real = os.environ["RSTUB_REAL"]
+os.execv(real, [real] + a)
+PYREX30
+chmod +x "$RB30/rex"
+SID30="30303030-3030-4030-8030-303030303030" BID30="31313131-3131-4131-8131-313131313131"
+H30="rex:$SID30/$BID30/4242"
+OWN30="block:33333333-3333-4333-8333-333333333333" OTH30="block:44444444-4444-4444-8444-444444444444"
+TURN30="Continue from where you stopped."
+M429='API error rate_limit: 429 Too Many Requests'
+# world30 RECORDS_JSON [SCREEN] [exited] — reset the fake: one live session for H30.
+world30() {
+    rm -f "${RS30:?}/events" "${RS30:?}/flip.json" "${RS30:?}/ps-count"
+    python3 - "$RS30/state.json" "$SID30" "$BID30" "$1" "${2:-STUB-SCREEN ready}" "${3:-}" <<'PYW30'
+import json, sys
+p, sid, bid, recs, screen, exited = sys.argv[1:7]
+json.dump({"pid": 5000, "sessions": {sid: {"label": "selftest/r30", "block": bid, "pid": 4242, "cwd": "/tmp",
+    "keep_open": True, "argv": [], "mode": "fixture", "records": json.loads(recs), "reads": 0, "screen": screen,
+    "exit": {"exit_code": 1, "error": "exit status 1"} if exited else None}}}, open(p, "w"))
+PYW30
+}
+# err30 MSG [KIND] — a root error record (JSON) carrying MSG, encoded by python (any bytes survive).
+err30() {
+    python3 -c '
+import json, sys
+r = {"state": "error", "app": "claude-code", "msg": sys.argv[1], "updated_at": "t"}
+if sys.argv[2]:
+    r["kind"] = sys.argv[2]
+print(json.dumps([r]))' "$1" "${2:-}"
+}
+rec30() { printf '[{"state": "%s", "kind": "%s", "app": "claude-code", "msg": "m", "updated_at": "t"}]' "$1" "${2:-}"; }
+# launchrec30 — the driver's launch record for H30 (as spawn writes it).
+launchrec30() {
+    mkdir -p "$ST30"; chmod 700 "$ST30"
+    printf 'block=%s\nserver=local\nlabel=selftest/r30\nworktree=/tmp/r30\ncreated=2026-12-08T10:00:00Z\n' "$BID30" > "$ST30/$SID30"
+    chmod 600 "$ST30/$SID30"
+}
+# task30 SLUG PHASE OWNER HANDLE [RETRY] — a ledger record as written before LYS-794 (no retry= line) unless RETRY.
+task30() {
+    mkdir -p "$T30/selftest"; chmod 700 "$T30" "$T30/selftest"
+    { printf '%s\n' client=selftest "slug=$1" "issue=LYS-$((RANDOM + 30000))" class=internal tier=T3 harness=claude \
+        provider=anthropic model=claude-opus-5-5 "handle=$4" worktree=/tmp/r30 "branch=agent/selftest-$1" \
+        base=0123456789abcdef0123456789abcdef01234567 "phase=$2" delivery=not-required "owner=$3" created=2026-12-08T10:00:00Z \
+        updated=2026-12-08T10:00:00Z pr=- approval=-
+      if [[ -n "${5:-}" ]]; then printf 'retry=%s\n' "$5"; fi; } > "$T30/selftest/$1.task"
+    chmod 600 "$T30/selftest/$1.task"
+}
+# rmtasks30 — empty the section's own ledger client directory (files only).
+rmtasks30() { if [[ -d "${T30:?}/selftest" ]]; then find "${T30:?}/selftest" -type f -delete; fi; return 0; }
+# fc30 [ENV=VAL...] -- ARGS — fleet-ctl.sh in the sandbox as the owner.
+fc30() {
+    local envs=()
+    while [[ "$1" != -- ]]; do envs+=("$1"); shift; done; shift
+    env RSTUB_DIR="$RS30" RSTUB_REAL="$RBIN/rex" REX_PIN_FILE="$SB30/drivers/rex.env" FLEET_REX_BIN="$RB30/rex" \
+        FLEET_REX_STATE_DIR="$ST30" FLEET_TASK_DIR="$T30" FLEET_ACTOR_KIND=engineering-agent FLEET_ACTOR_HARNESS=claude \
+        REX_BLOCK="$OWN30" FLEET_TASK_LOCK_WAIT=0 ${envs[@]+"${envs[@]}"} "$SB30/bin/fleet-ctl.sh" "$@"
+}
+sent30() { if [[ -f "$RS30/events" ]]; then wc -l < "$RS30/events" | tr -d ' '; else echo 0; fi; }
+retry30() { sed -n 's/^retry=//p' "$T30/selftest/$1.task"; }
+evn30() { if [[ -f "$T30/selftest/$1.events" ]]; then wc -l < "$T30/selftest/$1.events" | tr -d ' '; else echo 0; fi; }
+BI_RE30='^kind=(human|transient|unknown|none) reason=[a-z][a-z0-9-]{0,31}$'
+launchrec30
+
+# a. A 429: blockinfo says transient/rate-limit, state still says blocked,
+# prompt still refuses, retry sends exactly the fixed turn once (one paste of
+# the constant + one Enter) and the ledger counts one retry with that reason.
+rmtasks30; task30 r30 dispatched "$OWN30" "$H30"
+world30 "$(err30 "$M429")"
+[[ "$(fc30 -- blockinfo "$H30" 2>/dev/null)" == "kind=transient reason=rate-limit" ]] || fail "30a: blockinfo on a 429: $(fc30 -- blockinfo "$H30" 2>&1)"
+[[ "$(fc30 -- state "$H30" 2>/dev/null)" == blocked ]] || fail "30a: state on a 429 is not blocked"
+rc=0; fc30 -- prompt "$H30" "hello" >/dev/null 2>"$O30/err" || rc=$?
+{ [[ $rc -eq 1 && "$(sent30)" == 0 ]] && grep -q 'reports blocked' "$O30/err"; } || fail "30a: prompt to a blocked worker -> exit $rc, $(sent30) events"
+{ env FLEET_TASK_DIR="$T30" "$SB30/bin/fleet-task.sh" show selftest/r30 >"$O30/show" 2>&1 && grep -qx 'retry=-' "$O30/show"; } \
+    || fail "30a: a record without retry= does not read as retry=-: $(cat "$O30/show")"
+rc=0; fc30 -- retry "$H30" >"$O30/out" 2>"$O30/err" || rc=$?
+[[ $rc -eq 0 ]] || fail "30a: retry on a 429 -> exit $rc: $(cat "$O30/out" "$O30/err")"
+python3 - "$RS30/events" "$SID30" "$BID30" "$TURN30" <<'PYE30' || fail "30a: events sent: $(cat "$RS30/events")"
+import json, sys
+ev = [json.loads(l) for l in open(sys.argv[1])]
+want = [{"session_id": "session:" + sys.argv[2], "block_id": "block:" + sys.argv[3],
+         "event": {"type": "paste", "payload": {"text": sys.argv[4]}}},
+        {"key": "enter", "session_id": "session:" + sys.argv[2]}]
+sys.exit(0 if ev == want else 1)
+PYE30
+[[ "$(retry30 r30)" =~ ^1\ [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z$ && "$(evn30 r30)" == 1 ]] \
+    && [[ "$(cut -f2-8 "$T30/selftest/r30.events" | tr '\t' '|')" == "engineering-agent|claude|$OWN30|retry|0|1|reason rate-limit; handle $H30" ]] \
+    || fail "30a: ledger after the retry: $(cat "$T30/selftest/r30.task" "$T30/selftest/r30.events")"
+ok "429: blockinfo kind=transient reason=rate-limit, state still blocked, prompt still refused, retry sends exactly one paste of the fixed turn + Enter; a pre-LYS-794 record reads retry=-, then retry=1 <time> and one event (retry 0 -> 1, reason rate-limit, handle)"
+
+# b. Refused, nothing sent, ledger untouched, one REFUSED: line naming kind and token.
+refuse30() {   # refuse30 LABEL RECORDS WANT-KIND WANT-REASON [SCREEN] [exited]
+    rmtasks30; task30 r30 dispatched "$OWN30" "$H30"; cp "$T30/selftest/r30.task" "$O30/r30.orig"
+    world30 "$2" "${5:-}" "${6:-}"
+    local bi; bi="$(fc30 -- blockinfo "$H30" 2>/dev/null)" || fail "30b $1: blockinfo failed"
+    [[ "$bi" == "kind=$3 reason=$4" ]] || fail "30b $1: blockinfo '$bi', want kind=$3 reason=$4"
+    rc=0; fc30 -- retry "$H30" >"$O30/out" 2>"$O30/err" || rc=$?
+    [[ $rc -eq 1 && ! -s "$O30/out" && "$(wc -l < "$O30/err" | tr -d ' ')" == 1 && "$(sent30)" == 0 ]] \
+        && grep -q "^REFUSED: rex retry rex:.*: kind=$3 reason=$4 — .*Nothing was sent\.$" "$O30/err" \
+        && cmp -s "$O30/r30.orig" "$T30/selftest/r30.task" && [[ "$(evn30 r30)" == 0 ]] \
+        || fail "30b $1: retry -> exit $rc, $(sent30) events: $(cat "$O30/out" "$O30/err")"
+}
+refuse30 permission "$(rec30 blocked permission)" human permission
+refuse30 question "$(rec30 blocked question)" human question
+refuse30 dialog "$(rec30 blocked)" human dialog
+refuse30 "blocked child + 429 root" "[{\"state\": \"error\", \"msg\": \"$M429\"}, {\"id\": \"build\", \"state\": \"blocked\", \"kind\": \"question\"}]" human question
+refuse30 folder-trust '[]' human folder-trust $'Quick safety check: Is this a project you created or one you trust?\n Yes, I trust this folder'
+refuse30 "folder-trust over a 429" "$(err30 "$M429")" human folder-trust 'Do you trust the files in this folder?'
+refuse30 401 "$(err30 'API error authentication_failed: 401 Invalid API key')" unknown auth
+refuse30 "auth kind" "$(err30 "$M429" auth)" unknown auth
+refuse30 403 "$(err30 'API error: HTTP 403 Forbidden')" unknown forbidden
+refuse30 policy "$(err30 'API error invalid_request: Output blocked by content filtering policy')" unknown policy
+refuse30 guardrail "$(err30 'Request refused by a guardrail')" unknown policy
+refuse30 quota "$(err30 'You exceeded your current quota, please check your plan')" unknown quota
+refuse30 billing "$(err30 'API error billing_error: payment required')" unknown billing
+refuse30 unmatched "$(err30 'API error unknown: something odd happened')" unknown unmatched
+refuse30 "500 is not on the list" "$(err30 'API error server_error: 500 Internal Server Error')" unknown unmatched
+refuse30 "both lists" "$(err30 'API error rate_limit: 429 — see the usage policy')" unknown policy
+refuse30 "both lists, 503 + 401" "$(err30 '503 Service Unavailable then 401 Unauthorized')" unknown auth
+refuse30 no-message "$(err30 '')" unknown no-message
+refuse30 working '[{"state": "working"}]' none working
+refuse30 "no record" '[]' none working
+refuse30 'done' '[{"state": "done", "msg": "429 rate limit"}]' none 'done'
+refuse30 dead "$(err30 "$M429")" none dead "" exited
+ok "refused with one REFUSED: line (kind + token), nothing sent, ledger untouched: permission, question, other dialog, a blocked child over a 429, folder-trust (alone and over a 429), 401, auth kind, 403, policy, guardrail, quota, billing, unmatched, 500, both lists (never wins), no message, working, no record, done, dead"
+
+# c. Hostile status text cannot change blockinfo's shape, reach the ledger
+# except as a token, or be part of the turn.
+hostile30() {   # hostile30 LABEL RECORDS WANT-LINE SEND(yes|no)
+    rmtasks30; task30 r30 dispatched "$OWN30" "$H30"
+    world30 "$2"
+    fc30 -- blockinfo "$H30" >"$O30/bi" 2>/dev/null || fail "30c $1: blockinfo failed"
+    [[ "$(wc -l < "$O30/bi" | tr -d ' ')" == 1 && "$(cat "$O30/bi")" =~ $BI_RE30 && "$(cat "$O30/bi")" == "$3" ]] \
+        || fail "30c $1: blockinfo shape: $(od -c "$O30/bi" | head -5)"
+    rc=0; fc30 -- retry "$H30" >"$O30/out" 2>"$O30/err" || rc=$?
+    if [[ "$4" == yes ]]; then
+        [[ $rc -eq 0 && "$(sent30)" == 2 ]] && grep -qF "\"text\": \"$TURN30\"}" "$RS30/events" \
+            && [[ "$(cut -f8 "$T30/selftest/r30.events")" == "reason rate-limit; handle $H30" ]] || fail "30c $1: retry -> exit $rc"
+    else
+        [[ $rc -eq 1 && "$(sent30)" == 0 && "$(evn30 r30)" == 0 ]] || fail "30c $1: retry -> exit $rc, $(sent30) events"
+    fi
+    [[ ! -e "$WORK/pwned30" ]] || fail "30c $1: status text was executed"
+    if grep -qE 'pwned|Too Many|kind=human|evil' "$RS30/events" "$T30/selftest/r30.task" "$T30/selftest/r30.events" 2>/dev/null; then
+        fail "30c $1: worker text reached the ledger or the turn"
+    fi
+}
+# shellcheck disable=SC2016  # literal hostile text, never expanded
+hostile30 metachar "$(err30 '429 $(touch '"$WORK"'/pwned30) `touch '"$WORK"'/pwned30`; echo evil | cat > /dev/null & Too Many')" "kind=transient reason=rate-limit" yes
+hostile30 newline-tab-control "$(err30 $'429 Too Many\nkind=human reason=evil\tx\x01y')" "kind=transient reason=rate-limit" yes
+hostile30 embedded-nul "$(python3 -c 'import json; print(json.dumps([{"state": "error", "msg": "429 Too Many\u0000kind=human reason=evil\n\t"}]))')" "kind=transient reason=rate-limit" yes
+hostile30 very-long "$(err30 "$(python3 -c 'print("429 Too Many " + "A" * 70000)')")" "kind=unknown reason=too-long" no
+hostile30 never-pattern-far-in "$(err30 "$(python3 -c 'print("429 Too Many " + "x " * 30000 + "401 Unauthorized")')")" "kind=unknown reason=auth" no
+ok "hostile status text (shell metacharacters, newline, tab, a control byte, an embedded NUL, 70 KB, a never pattern 60 KB in): blockinfo stays one line of the contract shape, nothing is executed, the turn is the constant, the ledger holds only the token"
+
+# d. The state changing between the check and the send sends no turn; a change
+# after the paste never presses Enter. The ledger count stays (written first).
+race30() {   # race30 LABEL AT RECORDS WANT-EVENTS
+    rmtasks30; task30 r30 dispatched "$OWN30" "$H30"
+    world30 "$(err30 "$M429")"
+    printf '{"at": %s, "records": %s}\n' "$2" "$3" > "$RS30/flip.json"
+    rc=0; fc30 -- retry "$H30" >"$O30/out" 2>"$O30/err" || rc=$?
+    [[ $rc -eq 1 && "$(sent30)" == "$4" && "$(retry30 r30)" == 1\ * ]] || fail "30d $1: retry -> exit $rc, $(sent30) events, retry=$(retry30 r30): $(cat "$O30/err")"
+    if [[ "$4" == 1 ]]; then
+        if grep -q '"key"' "$RS30/events"; then fail "30d $1: Enter was pressed"; fi
+        grep -q 'Enter was NOT pressed' "$O30/err" || fail "30d $1: no report: $(cat "$O30/err")"
+    fi
+    grep -q 'stays counted' "$O30/err" || fail "30d $1: the counted retry is not reported: $(cat "$O30/err")"
+}
+race30 "flip to working before the send" 2 '[{"state": "working"}]' 0
+race30 "flip to a permission prompt before the send" 2 "$(rec30 blocked permission)" 0
+race30 "flip to a permission prompt after the paste" 3 "$(rec30 blocked permission)" 1
+ok "state flips between check and send (to working, to a permission prompt): no turn sent; a flip after the paste: Enter never pressed, and reported; the retry stays counted and the failure is reported"
+
+# e. Bounds and ownership, all in the ledger.
+rmtasks30; task30 r30 dispatched "$OWN30" "$H30"; world30 "$(err30 "$M429")"
+{ fc30 FLEET_RETRY_MIN_WAIT=0 -- retry "$H30" >/dev/null 2>&1 && fc30 FLEET_RETRY_MIN_WAIT=0 -- retry "$H30" >/dev/null 2>&1; } \
+    || fail "30e: two retries with no wait failed"
+[[ "$(sent30)" == 4 && "$(retry30 r30)" == 2\ * ]] || fail "30e: after two retries: $(sent30) events, retry=$(retry30 r30)"
+cp "$T30/selftest/r30.task" "$O30/r30.two"
+rc=0; fc30 FLEET_RETRY_MIN_WAIT=0 -- retry "$H30" >"$O30/out" 2>"$O30/err" || rc=$?
+{ [[ $rc -eq 1 && "$(sent30)" == 4 && "$(wc -l < "$O30/err" | tr -d ' ')" == 1 ]] && cmp -s "$O30/r30.two" "$T30/selftest/r30.task" \
+    && grep -q '^REFUSED: retry rex:.*: kind=transient reason=rate-limit — .*already has 2 retries.*Nothing was sent\.$' "$O30/err"; } \
+    || fail "30e: third retry -> exit $rc: $(cat "$O30/err")"
+rmtasks30; task30 r30 dispatched "$OWN30" "$H30"; world30 "$(err30 "$M429")"
+fc30 -- retry "$H30" >/dev/null 2>&1 || fail "30e: first retry failed"
+rc=0; fc30 -- retry "$H30" >"$O30/out" 2>"$O30/err" || rc=$?
+{ [[ $rc -eq 1 && "$(sent30)" == 2 && "$(retry30 r30)" == 1\ * ]] && grep -q 'minimum wait is 60s' "$O30/err"; } \
+    || fail "30e: a second retry inside 60 s -> exit $rc: $(cat "$O30/err")"
+rmtasks30; task30 r30 dispatched "$OWN30" "$H30" "1 2026-01-01T00:00:00Z"; world30 "$(err30 "$M429")"
+fc30 -- retry "$H30" >/dev/null 2>&1 && [[ "$(retry30 r30)" == 2\ * && "$(sent30)" == 2 ]] || fail "30e: a retry after the wait failed"
+ledger30() {   # ledger30 LABEL WANT-GREP [ENV...] — refused by the ledger: nothing sent, record unchanged
+    local label="$1" want="$2"; shift 2
+    cp "$T30/selftest/r30.task" "$O30/t.orig"
+    world30 "$(err30 "$M429")"
+    rc=0; fc30 "$@" -- retry "$H30" >"$O30/out" 2>"$O30/err" || rc=$?
+    { [[ $rc -eq 1 && "$(sent30)" == 0 && "$(wc -l < "$O30/err" | tr -d ' ')" == 1 ]] \
+        && grep -q "^REFUSED: retry rex:.*: kind=transient reason=rate-limit — .*$want" "$O30/err" \
+        && cmp -s "$O30/t.orig" "$T30/selftest/r30.task"; } \
+        || fail "30e $label: retry -> exit $rc, $(sent30) events: $(cat "$O30/err")"
+}
+rmtasks30; task30 r30 dispatched "$OTH30" "$H30"; ledger30 non-owner "not its owner — the owner is $OTH30"
+rmtasks30; task30 r30 closed "$OWN30" "$H30"; ledger30 closed "no open ledger task has that handle"
+rmtasks30; task30 r30 abandoned "$OWN30" "$H30"; ledger30 abandoned "no open ledger task has that handle"
+rmtasks30; task30 r30 dispatched "$OWN30" "rex:$SID30/$BID30/9999"; ledger30 "no ledger record" "no open ledger task has that handle"
+rmtasks30; task30 r30 dispatched "$OWN30" "$H30"; task30 r30b verifying "$OWN30" "$H30"; ledger30 "two tasks, one handle" "2 open ledger tasks have that handle"
+rmtasks30; task30 r30 dispatched "$OWN30" "$H30"; chmod 644 "$T30/selftest/r30.task"; ledger30 "ledger unreadable" "wider than 0600"
+chmod 600 "$T30/selftest/r30.task"
+rmtasks30; task30 r30 dispatched "$OWN30" "$H30"; chmod 500 "$T30/selftest"; ledger30 "ledger unwritable" "exit 1"
+chmod 700 "$T30/selftest"
+rmtasks30; task30 r30 dispatched "$OWN30" "$H30"; ledger30 "no actor kind" "no actor kind" FLEET_ACTOR_KIND=
+rmtasks30; task30 r30 dispatched "$OWN30" "$H30"; ledger30 "bad wait" "FLEET_RETRY_MIN_WAIT must be" FLEET_RETRY_MIN_WAIT=1m
+rmtasks30; task30 r30 dispatched "$OWN30" "$H30"; rm -f "${ST30:?}/${SID30:?}"; world30 "$(err30 "$M429")"
+rc=0; fc30 -- retry "$H30" >"$O30/out" 2>"$O30/err" || rc=$?
+{ [[ $rc -eq 1 && "$(sent30)" == 0 && "$(evn30 r30)" == 0 ]] && grep -q '^REFUSED: rex retry rex:.*kind=transient reason=rate-limit — not launched by this driver' "$O30/err"; } \
+    || fail "30e: retry of a handle the driver did not launch -> exit $rc: $(cat "$O30/err")"
+launchrec30
+ok "bounds: two retries then the third refused (count 2, record unchanged); a second retry inside FLEET_RETRY_MIN_WAIT (60) refused; one after it allowed; refused with nothing sent for a non-owner, a closed or abandoned task, a handle with no ledger record, a handle on two open tasks, an unreadable or unwritable ledger, no actor kind, a bad wait value, and a handle without the driver's launch record"
+
+# f. retry takes no text; unsupported backends answer exit 3 for both
+# operations without reaching their drivers; the ledger takes only a token.
+for args30 in "retry $H30 continue" "retry $H30 --owner" "blockinfo $H30 extra"; do
+    rc=0; read -ra a30 <<<"$args30"; fc30 -- "${a30[@]}" >/dev/null 2>&1 || rc=$?
+    [[ $rc -eq 2 ]] || fail "30f: fleet-ctl.sh $args30 -> exit $rc, want 2"
+done
+for b30 in t3code cmux herdr mock; do
+    for op30 in blockinfo retry; do
+        rc=0; fc30 -- "$op30" "$b30:x30" >"$O30/out" 2>"$O30/err" || rc=$?
+        { [[ $rc -eq 3 && ! -s "$O30/out" ]] && grep -q "^unsupported: $b30 $op30 — " "$O30/err"; } || fail "30f: $op30 on $b30 -> exit $rc: $(cat "$O30/err")"
+    done
+done
+[[ ! -e "$WORK/TRIPPED30" ]] || fail "30f: an unsupported backend's driver was reached"
+rc=0; env FLEET_TASK_DIR="$T30" FLEET_ACTOR_KIND=human REX_BLOCK="$OWN30" "$SB30/bin/fleet-task.sh" retried --handle "$H30" --reason 'Rate Limit' >/dev/null 2>&1 || rc=$?
+[[ $rc -eq 2 ]] || fail "30f: fleet-task.sh retried with a non-token reason -> exit $rc"
+ok "retry takes no text (an extra argument -> usage, exit 2); blockinfo and retry on t3code, cmux, herdr, mock -> exit 3 'unsupported:' without reaching the driver; the ledger refuses a reason that is not a token"
+
+# g. The pattern lists live in one place in the driver; the docs name the operations.
+[[ "$(grep -c '^REX_RETRY_PATTERNS=' "$KIT_ROOT/drivers/rex.sh")" == 1 && "$(grep -c '^transient ' "$KIT_ROOT/drivers/rex.sh")" == 4 \
+    && "$(grep -c '^never ' "$KIT_ROOT/drivers/rex.sh")" == 5 ]] || fail "30g: the retry patterns are not one block in drivers/rex.sh"
+dup30="$(grep -l 'too many requests' "$KIT_ROOT"/bin/*.sh "$KIT_ROOT"/drivers/*.sh | grep -v -e '/fleet-selftest.sh$' -e '/rex.sh$' || true)"
+if [[ -n "$dup30" ]]; then
+    fail "30g: a retry pattern is duplicated outside drivers/rex.sh"
+fi
+for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/README.md"; do
+    [[ -f "$f" ]] || continue     # section 14's nested kit copy has no README.md
+    { grep -q 'fleet-ctl.sh blockinfo' "$f" && grep -q 'fleet-ctl.sh retry' "$f"; } || fail "30g: $f does not document blockinfo / retry"
+done
+ok "the transient / never-retry lists are one block in drivers/rex.sh; the skill and README document blockinfo and retry"
+
+echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection, task ledger, push restrictions, bounded retry) verified" >&2
