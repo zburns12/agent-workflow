@@ -29,13 +29,16 @@ fi
 # Layer 2 (LYS-786) keeps the worker's push settings in per-worktree config,
 # which needs extensions.worktreeConfig. With it on, a core.worktree in the
 # shared config would apply to every worktree: refuse such a repo up front.
-if [[ -n "$(git -C "$REPO_ROOT" config --local --get core.worktree 2>/dev/null || true)" ]]; then
+# --includes: a core.worktree from a file the repo config includes applies too
+# (FOLLOWUP-2).
+if [[ -n "$(git -C "$REPO_ROOT" config --local --includes --get core.worktree 2>/dev/null || true)" ]]; then
     echo "error: $REPO_ROOT sets core.worktree in .git/config; the worker push block needs extensions.worktreeConfig, which would apply it to every worktree. Move it to .git/config.worktree first." >&2
     exit 1
 fi
 # A remote with an explicit pushurl is not rewritten by pushInsteadOf, so the
 # worktree's push block would not cover it (LYS-786 FOLLOWUP-1 #1): fail
-# closed. Read once, every scope the main checkout sees.
+# closed. Read once, every scope the main checkout sees (an unscoped read
+# follows include.path / includeIf by default).
 PUSHURL_REMOTES="$(git -C "$REPO_ROOT" config --get-regexp '^remote\..*\.pushurl$' 2>/dev/null \
     | sed -E 's/^remote\.(.*)\.pushurl .*$/\1/' | sort -u | paste -sd, - || true)"
 if [[ -n "$PUSHURL_REMOTES" ]]; then
@@ -107,6 +110,9 @@ push_block_fail() {
     echo "error: worktree $WT_PATH was created, but its push block could not be applied: $1. Do not launch a worker into it; remove it with bin/closeout.sh." >&2
     exit 1
 }
+# No --includes here: git reads repository-format extensions from the repo's
+# config file itself, never through an include, so this read matches what
+# git honours.
 if [[ "$(git -C "$REPO_ROOT" config --local --get extensions.worktreeConfig 2>/dev/null || true)" != true ]]; then
     git -C "$REPO_ROOT" config --local extensions.worktreeConfig true \
         || push_block_fail "could not set extensions.worktreeConfig in $REPO_ROOT/.git/config"
@@ -131,11 +137,12 @@ cat > "$HOOKS_DIR/fleet-hook-delegate" <<'HOOK' || push_block_fail "could not wr
 # worktree points here so pre-push can refuse; every other hook runs the
 # repository's own hook of the same name from the hooks path that applied
 # before the worktree override: core.hooksPath at local, else global, else
-# system scope, else <common dir>/hooks; resolved at run time.
+# system scope (each following include.path / includeIf, as git itself does),
+# else <common dir>/hooks; resolved at run time.
 name=${0##*/}
 orig=
 for scope in --local --global --system; do
-    orig=$(git config "$scope" --type=path --get core.hooksPath 2>/dev/null) || orig=
+    orig=$(git config "$scope" --includes --type=path --get core.hooksPath 2>/dev/null) || orig=
     [ -n "$orig" ] && break
 done
 if [ -z "$orig" ]; then

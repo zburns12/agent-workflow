@@ -5318,6 +5318,32 @@ rc=0; ( export GIT_CONFIG_GLOBAL=/dev/null; g26 "$WT26B" commit -q --allow-empty
 [[ $rc -eq 0 ]] || fail "26 F5: commit without the global hook failed: $(cat "$WORK/f5.out")"
 ok "F5: the hook delegate resolves core.hooksPath local > global > system > <common>/hooks — a rejecting global pre-commit still rejects a commit in a dispatched worktree"
 
+# FOLLOWUP-2. Values defined through include.path count (fails on 378b7fa)
+printf '[core]\n\thooksPath = %s\n' "$WORK/globalhooks26" > "$WORK/gitinc26-hooks"
+printf '[include]\n\tpath = %s\n' "$WORK/gitinc26-hooks" > "$WORK/gitglobal26inc"
+rc=0; ( export GIT_CONFIG_GLOBAL="$WORK/gitglobal26inc"; g26 "$WT26B" commit -q --allow-empty -m "g1" ) >"$WORK/g1.out" 2>&1 || rc=$?
+[[ $rc -ne 0 ]] && grep -q "global-hook-26 rejects" "$WORK/g1.out" \
+    || fail "26 G1: a core.hooksPath from a file the global config includes was skipped (exit $rc): $(cat "$WORK/g1.out")"
+# core.worktree through an include in the repo config: refused like a direct one
+REPO26W="$WORK/scratch-repo-26w"
+make_scratch_repo "$REPO26W"
+git -C "$REPO26W" remote add origin "$ORIGIN26" && git -C "$REPO26W" fetch -q origin && git -C "$REPO26W" remote set-head origin --auto >/dev/null
+printf '[core]\n\tworktree = %s\n' "$REPO26W" > "$WORK/gitinc26-wt"
+git -C "$REPO26W" config --local include.path "$WORK/gitinc26-wt"
+rc=0; env HOME="$H26" "$SB26/bin/dispatch.sh" "$REPO26W" selftest incwt26 >"$WORK/g2.out" 2>"$WORK/g2.err" || rc=$?
+[[ $rc -eq 1 ]] && grep -q 'sets core.worktree' "$WORK/g2.err" && [[ ! -e "$H26/code/.worktrees/selftest/incwt26" ]] \
+    || fail "26 G2: core.worktree through an include not refused (exit $rc): $(cat "$WORK/g2.out" "$WORK/g2.err")"
+# pushurl through an include: the unscoped read already follows includes (guard against a regression)
+REPO26I="$WORK/scratch-repo-26i"
+make_scratch_repo "$REPO26I"
+git -C "$REPO26I" remote add origin "$ORIGIN26" && git -C "$REPO26I" fetch -q origin && git -C "$REPO26I" remote set-head origin --auto >/dev/null
+printf '[remote "origin"]\n\tpushurl = %s\n' "$ORIGIN26" > "$WORK/gitinc26-push"
+git -C "$REPO26I" config --local include.path "$WORK/gitinc26-push"
+rc=0; env HOME="$H26" "$SB26/bin/dispatch.sh" "$REPO26I" selftest incpush26 >"$WORK/g3.out" 2>"$WORK/g3.err" || rc=$?
+[[ $rc -eq 1 ]] && grep -q "remote(s) origin .*explicit pushurl" "$WORK/g3.err" && [[ ! -e "$H26/code/.worktrees/selftest/incpush26" ]] \
+    || fail "26 G3: pushurl through an include not refused (exit $rc): $(cat "$WORK/g3.out" "$WORK/g3.err")"
+ok "FOLLOWUP-2: values from included config files count — a rejecting pre-commit under a core.hooksPath from a file the global config includes rejects a commit in a dispatched worktree; core.worktree and a pushurl defined through include.path are refused at the cut"
+
 # F3 / F6. herdr: a driver-owned server without the current credential block is
 # refused; recorded GH_CONFIG_DIRs are removed once their server is gone and
 # when a start fails.
