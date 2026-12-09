@@ -5344,6 +5344,27 @@ rc=0; env HOME="$H26" "$SB26/bin/dispatch.sh" "$REPO26I" selftest incpush26 >"$W
     || fail "26 G3: pushurl through an include not refused (exit $rc): $(cat "$WORK/g3.out" "$WORK/g3.err")"
 ok "FOLLOWUP-2: values from included config files count — a rejecting pre-commit under a core.hooksPath from a file the global config includes rejects a commit in a dispatched worktree; core.worktree and a pushurl defined through include.path are refused at the cut"
 
+# FOLLOWUP-3. includeIf "hasconfig:remote.*.url:…" in the global config selects
+# the hooks path (fails on df5ca88: scoped reads cannot see the repo's remotes)
+printf '[core]\n\thooksPath = %s\n' "$WORK/globalhooks26" > "$WORK/gitinc26-hascfg"
+printf '[includeIf "hasconfig:remote.*.url:%s"]\n\tpath = %s\n' "$ORIGIN26" "$WORK/gitinc26-hascfg" > "$WORK/gitglobal26hc"
+[[ "$(git -C "$REPO26" config --get remote.origin.url)" == "$ORIGIN26" ]] || fail "26 H1: fixture: REPO26's origin is not $ORIGIN26"
+rc=0; ( export GIT_CONFIG_GLOBAL="$WORK/gitglobal26hc"; g26 "$WT26B" commit -q --allow-empty -m "h1" ) >"$WORK/h1.out" 2>&1 || rc=$?
+if [[ $rc -eq 0 ]] || ! grep -q "global-hook-26 rejects" "$WORK/h1.out"; then
+    fail "26 H1: a core.hooksPath selected by includeIf hasconfig:remote.*.url was skipped (exit $rc): $(cat "$WORK/h1.out")"
+fi
+# a non-matching pattern selects nothing: the commit goes through
+printf '[includeIf "hasconfig:remote.*.url:%s"]\n\tpath = %s\n' "/nowhere/else26.git" "$WORK/gitinc26-hascfg" > "$WORK/gitglobal26hn"
+rc=0; ( export GIT_CONFIG_GLOBAL="$WORK/gitglobal26hn"; g26 "$WT26B" commit -q --allow-empty -m "h1 ok" ) >"$WORK/h1.out" 2>&1 || rc=$?
+[[ $rc -eq 0 ]] || fail "26 H1: a non-matching includeIf still selected the rejecting hook: $(cat "$WORK/h1.out")"
+# with the worker's credential block exported (GIT_CONFIG_COUNT …) it still applies
+rc=0; ( export GIT_CONFIG_GLOBAL="$WORK/gitglobal26hc"; export GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0='' \
+        GIT_CONFIG_KEY_1=url.fleet-worker-push-refused::.pushInsteadOf GIT_CONFIG_VALUE_1=''; g26 "$WT26B" commit -q --allow-empty -m "h1 env" ) >"$WORK/h1.out" 2>&1 || rc=$?
+if [[ $rc -eq 0 ]] || ! grep -q "global-hook-26 rejects" "$WORK/h1.out"; then
+    fail "26 H1: under the worker credential env the includeIf hook was skipped (exit $rc): $(cat "$WORK/h1.out")"
+fi
+ok "FOLLOWUP-3: the hook delegate reads core.hooksPath once, unscoped, in the main checkout — a global includeIf hasconfig:remote.*.url matching the repo's origin selects a rejecting pre-commit that rejects a commit in a dispatched worktree; a non-matching pattern does not; the same holds under the worker credential env"
+
 # F3 / F6. herdr: a driver-owned server without the current credential block is
 # refused; recorded GH_CONFIG_DIRs are removed once their server is gone and
 # when a start fails.

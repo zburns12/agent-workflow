@@ -135,19 +135,33 @@ cat > "$HOOKS_DIR/fleet-hook-delegate" <<'HOOK' || push_block_fail "could not wr
 #!/bin/sh
 # fleet worker hook delegate (bin/dispatch.sh, LYS-786): core.hooksPath of this
 # worktree points here so pre-push can refuse; every other hook runs the
-# repository's own hook of the same name from the hooks path that applied
-# before the worktree override: core.hooksPath at local, else global, else
-# system scope (each following include.path / includeIf, as git itself does),
-# else <common dir>/hooks; resolved at run time.
+# repository's own hook of the same name, from the hooks path git would use
+# for a commit in the MAIN checkout (FOLLOWUP-3): one unscoped read there, so
+# every scope, include.path and includeIf (hasconfig:remote.*.url included)
+# is evaluated together, and this worktree's config.worktree override is not
+# read. The calling process's repository-local variables (GIT_DIR,
+# GIT_WORK_TREE, GIT_CONFIG_COUNT/PARAMETERS, …) are cleared for that read.
+# A relative path resolves against the main working tree. Nothing set:
+# <common dir>/hooks. Bare main (no checkout): scope by scope (local, global,
+# system, with --includes). Resolved at run time; never delegates to itself.
 name=${0##*/}
+common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0
+main=$(git worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')
+bare=$(git worktree list --porcelain 2>/dev/null | sed -n '2,/^$/{/^bare$/p;}')
 orig=
-for scope in --local --global --system; do
-    orig=$(git config "$scope" --includes --type=path --get core.hooksPath 2>/dev/null) || orig=
-    [ -n "$orig" ] && break
-done
-if [ -z "$orig" ]; then
-    orig="$(git rev-parse --git-common-dir 2>/dev/null)/hooks" || exit 0
+if [ -n "$main" ] && [ -z "$bare" ] && [ -d "$main" ]; then
+    orig=$(
+        for v in $(git rev-parse --local-env-vars 2>/dev/null); do unset "$v"; done
+        cd "$main" 2>/dev/null && git config --type=path --get core.hooksPath 2>/dev/null
+    ) || orig=
+    case "$orig" in ""|/*|"~/"*) ;; *) orig="$main/$orig" ;; esac
+else
+    for scope in --local --global --system; do
+        orig=$(git config "$scope" --includes --type=path --get core.hooksPath 2>/dev/null) || orig=
+        [ -n "$orig" ] && break
+    done
 fi
+[ -n "$orig" ] || orig="$common/hooks"
 case "$orig" in "~/"*) orig="$HOME/${orig#"~/"}" ;; esac
 [ -f "$orig/$name" ] && [ -x "$orig/$name" ] || exit 0
 here=$(cd "${0%/*}" 2>/dev/null && pwd -P) || exit 0
