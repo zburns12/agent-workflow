@@ -31,10 +31,16 @@ set +x
 # `env -u OPENROUTER_API_KEY bin/pi-orchestrator.sh` workaround is no longer
 # needed. A missing or empty item refuses the launch before anything is
 # created; an inherited value is never a fallback. A disabled row is skipped
-# silently (no keychain read, no refusal). Every other credential-like
-# variable (the bin/pi-worker.sh list + LINEAR_API_KEY, LINEAR_ACCESS_TOKEN,
-# SSH_AUTH_SOCK) is removed from Pi's environment, names printed: no human
-# credential reaches the orchestrator. Adding a credential = adding a row.
+# silently (no keychain read, no refusal). Every other credential-SHAPED
+# variable is removed from Pi's environment, names printed: matched
+# case-insensitively by shape (name contains KEY / TOKEN / SECRET / PASSWORD /
+# PASSWD / PASSPHRASE / CREDENTIAL / COOKIE / PRIVATE, or a provider prefix
+# such as GH_ GITHUB_ LINEAR_ AWS_ OPENAI_ NPM_ …, or SSH_AUTH_SOCK,
+# SSH_ASKPASS, GIT_ASKPASS, NETRC, PGPASSWORD, DATABASE_URL; full list at
+# cred_shape below), so no human credential reaches the orchestrator.
+# Keep-list (shape matches that stay): none — KEEP_NAMES below is empty; the
+# one match seen in a normal Rex shell, OSC7577_TOKEN (Rex program resume),
+# is removed on purpose. Adding a credential = adding a row.
 #
 # Usage:
 #   pi-orchestrator.sh [--plan] [-- <extra pi args, e.g. --continue>]
@@ -65,9 +71,18 @@ set +x
 # PI_CODING_AGENT_DIR; among the extra args --agent-dir, --session-dir,
 # --export, --api-key, and --session / --fork with anything but a bare
 # session ID.
+# Also refused (exit 2, one line, nothing created; --plan too): an
+# environment entry whose name is not a plain identifier, or an exported
+# function whose name is not one (`OPENAI_API_KEY[0]`, a name with a newline:
+# the shell cannot unset those), counted, names and values not shown; and,
+# after the scrub, any removed name still in the environment Pi would get.
+# The names come from `/usr/bin/env -0` read NUL-separated, not compgen -e.
 # Missing keychain item, pi or extension package: exit 1, one line, before Pi
-# starts. Scrubbed from Pi's environment: the credential variables above,
-# PI_CMUX_* (pi-cmux worker identity), every
+# starts. Scrubbed from Pi's environment: the credential variables above;
+# shell startup variables that would re-source credentials in Pi's first
+# bash (BASH_ENV, ENV, PROMPT_COMMAND, PS4, CDPATH, GLOBIGNORE), every
+# exported function (BASH_FUNC_*), and SHELLOPTS / BASHOPTS unexported (as
+# bin/pi-worker.sh); PI_CMUX_* (pi-cmux worker identity), every
 # CMUX_* (Rex terminals can carry stale ones; launch-worker.sh checks Rex
 # first for the same reason), PI_CODING_AGENT_SESSION_DIR (sessions stay in
 # the agent dir). REX_BLOCK / REX_SESSION / REX_SERVER pass through untouched
@@ -284,28 +299,97 @@ enabled_var() {
 # Variables Pi must not inherit. Values are never read here, only names.
 #   IGNORED  an enabled row's variable set in the environment: dropped; Pi
 #            gets the keychain value instead
-#   REMOVED  every other credential-like variable: the bin/pi-worker.sh list
-#            (provider keys, cloud credentials, GH_TOKEN, GITHUB_TOKEN …)
-#            + LINEAR_API_KEY, LINEAR_ACCESS_TOKEN, SSH_AUTH_SOCK
-#   SCRUB    harness identity variables (silent, as before)
-SCRUB=() IGNORED=() REMOVED=()
-while IFS= read -r v; do
-    if enabled_var "$v"; then IGNORED+=("$v"); continue; fi
-    case "$v" in
-        PI_CMUX_*|CMUX_*|PI_CODING_AGENT_SESSION_DIR) SCRUB+=("$v") ;;
-        *_API_KEY|*_API_TOKEN|*_AUTH_TOKEN|*_OAUTH_TOKEN|*_SESSION_TOKEN|*_ACCESS_KEY_ID|*_SECRET_ACCESS_KEY) REMOVED+=("$v") ;;
-        AWS_*|ANTHROPIC_*|OPENAI_*|OPENROUTER_*|AZURE_OPENAI_*|CLOUDFLARE_*|GOOGLE_CLOUD_*|GOOGLE_APPLICATION_CREDENTIALS) REMOVED+=("$v") ;;
-        AI_GATEWAY_*|HF_TOKEN|GH_TOKEN|GITHUB_TOKEN|COPILOT_GITHUB_TOKEN) REMOVED+=("$v") ;;
-        LINEAR_API_KEY|LINEAR_ACCESS_TOKEN|SSH_AUTH_SOCK) REMOVED+=("$v") ;;
+#   REMOVED  every other credential-shaped variable, printed by name (FOLLOWUP-1
+#            finding 1: by shape, case-insensitively, not a list of known names):
+#            the name contains KEY TOKEN SECRET PASSWORD PASSWD PASSPHRASE
+#            CREDENTIAL COOKIE PRIVATE, or starts with GH_ GITHUB_ LINEAR_ AWS_
+#            AZURE_ GOOGLE_ GCP_ CLOUDFLARE_ ANTHROPIC_ OPENAI_ OPENROUTER_ HF_
+#            NPM_ PYPI_ TWINE_ DOCKER_ SUPABASE_ VERCEL_ RAILWAY_ STRIPE_ SENTRY_
+#            AI_GATEWAY_, or is SSH_AUTH_SOCK SSH_ASKPASS GIT_ASKPASS NETRC
+#            PGPASSWORD DATABASE_URL (this covers the bin/pi-worker.sh list)
+#   SCRUB    harness identity (PI_CMUX_* CMUX_* PI_CODING_AGENT_SESSION_DIR) and
+#            shell startup variables that would bring credentials back in the
+#            first bash Pi runs (finding 2): BASH_ENV ENV PROMPT_COMMAND PS4
+#            CDPATH GLOBIGNORE; silent, as before
+#   FUNCS    exported shell functions (BASH_FUNC_<name>%%): unset -f
+#   SHELLOPTS / BASHOPTS are readonly in bash: unexported, as bin/pi-worker.sh does
+# KEEP_NAMES: names that match a shape but are needed and hold no secret.
+# Empty: none found in a normal Rex shell (OSC7577_TOKEN, Rex's program-resume
+# channel, IS removed on purpose: resume of the orchestrator stays off, see
+# patches/pi-rex-migration.md §8).
+KEEP_NAMES=()
+ENV_BIN=/usr/bin/env   # literal: a PATH shim must not decide what is in the environment
+
+# cred_shape NAME — NAME looks like a credential (case-insensitive).
+cred_shape() {
+    local rc=1
+    shopt -s nocasematch
+    case "$1" in
+        *KEY*|*TOKEN*|*SECRET*|*PASSWORD*|*PASSWD*|*PASSPHRASE*|*CREDENTIAL*|*COOKIE*|*PRIVATE*) rc=0 ;;
+        GH_*|GITHUB_*|LINEAR_*|AWS_*|AZURE_*|GOOGLE_*|GCP_*|CLOUDFLARE_*|ANTHROPIC_*|OPENAI_*|OPENROUTER_*|HF_*) rc=0 ;;
+        NPM_*|PYPI_*|TWINE_*|DOCKER_*|SUPABASE_*|VERCEL_*|RAILWAY_*|STRIPE_*|SENTRY_*|AI_GATEWAY_*) rc=0 ;;
+        SSH_AUTH_SOCK|SSH_ASKPASS|GIT_ASKPASS|NETRC|PGPASSWORD|DATABASE_URL) rc=0 ;;
     esac
-done < <(compgen -e)
+    shopt -u nocasematch
+    return $rc
+}
+# classify NAME — sets CLASS to pass | ignored | scrub | unexport | removed.
+classify() {
+    local k
+    CLASS=pass
+    if enabled_var "$1"; then CLASS=ignored; return 0; fi
+    for k in "${KEEP_NAMES[@]+"${KEEP_NAMES[@]}"}"; do [[ "$1" == "$k" ]] && return 0; done
+    case "$1" in
+        PI_CMUX_*|CMUX_*|PI_CODING_AGENT_SESSION_DIR) CLASS=scrub; return 0 ;;
+        BASH_ENV|ENV|PROMPT_COMMAND|PS4|CDPATH|GLOBIGNORE) CLASS=scrub; return 0 ;;
+        SHELLOPTS|BASHOPTS) CLASS=unexport; return 0 ;;
+    esac
+    if cred_shape "$1"; then CLASS=removed; fi
+    return 0
+}
+# read_env — the names in the REAL process environment (what exec hands Pi),
+# read NUL-separated so a newline in a name or value cannot split an entry
+# (finding 3; compgen -e alone would not show what bash cannot import).
+#   ENV_NAMES  plain identifiers   ENV_FUNCS  exported function names
+#   BAD_NAMES  count of any other name (cannot be unset safely)
+read_env() {
+    local entry name f seen_home=0
+    ENV_NAMES=() ENV_FUNCS=() BAD_NAMES=0
+    [[ -x "$ENV_BIN" ]] || refuse "cannot read the environment: $ENV_BIN missing"
+    while IFS= read -r -d '' entry; do
+        name="${entry%%=*}"
+        if [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            ENV_NAMES+=("$name"); [[ "$name" == HOME ]] && seen_home=1
+        elif [[ "$name" =~ ^BASH_FUNC_[A-Za-z_][A-Za-z0-9_]*%%$ ]]; then
+            f="${name#BASH_FUNC_}"; ENV_FUNCS+=("${f%%%%}")
+        else
+            BAD_NAMES=$((BAD_NAMES + 1))
+        fi
+    done < <("$ENV_BIN" -0)
+    entry=""
+    # A failed read would look like an empty environment: HOME is always set here.
+    [[ $seen_home -eq 1 ]] || refuse "cannot read the environment (HOME not seen in $ENV_BIN -0 output)"
+}
+read_env
+[[ $BAD_NAMES -eq 0 ]] || refuse "the environment holds $BAD_NAMES entries whose name is not a plain identifier (or an exported function the shell cannot unset); such a variable cannot be removed reliably — start from a clean shell (names and values not shown)"
+SCRUB=() IGNORED=() REMOVED=() UNEXPORT=()
+for v in "${ENV_NAMES[@]+"${ENV_NAMES[@]}"}"; do
+    classify "$v"
+    case "$CLASS" in
+        ignored) IGNORED+=("$v") ;;
+        scrub) SCRUB+=("$v") ;;
+        unexport) UNEXPORT+=("$v") ;;
+        removed) REMOVED+=("$v") ;;
+    esac
+done
 # A disabled row's variable is always a stray credential, whatever its name.
 for j in "${!CRED_VARS[@]}"; do
     [[ "${CRED_ON[$j]}" == 1 ]] && continue
     v="${CRED_VARS[$j]}"
-    [[ -n "${!v+x}" ]] || continue
+    case " ${ENV_NAMES[*]+"${ENV_NAMES[*]}"} " in *" $v "*) ;; *) continue ;; esac
     case " ${REMOVED[*]+"${REMOVED[*]}"} " in *" $v "*) ;; *) REMOVED+=("$v") ;; esac
 done
+FUNCS=("${ENV_FUNCS[@]+"${ENV_FUNCS[@]}"}")
 
 IN_REX=""
 [[ -n "${REX_SESSION:-}" ]] && IN_REX="REX_SESSION"
@@ -379,7 +463,7 @@ for name, cfg in json.load(open(sys.argv[1]))["mcpServers"].items():
     else
         echo "rex: WARNING not in a Rex terminal (REX_BLOCK / REX_SESSION unset)"
     fi
-    echo "env-scrub: PI_CMUX_* CMUX_* PI_CODING_AGENT_SESSION_DIR${SCRUB[0]:+ (set now: ${SCRUB[*]})}"
+    echo "env-scrub: PI_CMUX_* CMUX_* PI_CODING_AGENT_SESSION_DIR BASH_ENV ENV PROMPT_COMMAND PS4 CDPATH GLOBIGNORE + exported functions; SHELLOPTS BASHOPTS unexported${SCRUB[0]:+ (set now: ${SCRUB[*]})}${FUNCS[0]:+ (functions now: ${FUNCS[*]})}"
     echo "env-pass: REX_BLOCK REX_SESSION REX_SERVER (untouched)"
     printf 'pi-argv: pi'; printf ' %q' "${PI_ARGV[@]}"; echo
     exit 0
@@ -414,6 +498,27 @@ for j in "${!CRED_VARS[@]}"; do
     KEY=""
 done
 
+# ── scrub the environment, then verify it (before anything is created) ──
+# Names only, never a value. Unset in this shell: Pi inherits the result.
+[[ ${#IGNORED[@]} -eq 0 ]] || echo "pi-orchestrator: ignored inherited ${IGNORED[*]} (value not used; taken from the keychain item instead)" >&2
+[[ ${#REMOVED[@]} -eq 0 ]] || echo "pi-orchestrator: removed from Pi's environment: ${REMOVED[*]}" >&2
+for v in "${SCRUB[@]+"${SCRUB[@]}"}" "${IGNORED[@]+"${IGNORED[@]}"}" "${REMOVED[@]+"${REMOVED[@]}"}"; do unset "$v" 2>/dev/null || true; done
+for f in "${FUNCS[@]+"${FUNCS[@]}"}"; do unset -f "$f" 2>/dev/null || true; done
+# SHELLOPTS / BASHOPTS are readonly in bash: drop the export instead.
+export -n SHELLOPTS BASHOPTS 2>/dev/null || true
+# Verify against the real environment: anything not plain, any exported
+# function, or any name that still classifies as non-pass refuses the launch.
+read_env
+LEFT=0
+for v in "${ENV_NAMES[@]+"${ENV_NAMES[@]}"}"; do
+    classify "$v"; [[ "$CLASS" == pass ]] || LEFT=$((LEFT + 1))
+done
+LEFT=$((LEFT + BAD_NAMES + ${#ENV_FUNCS[@]}))
+if [[ $LEFT -ne 0 ]]; then
+    KEYS=()
+    refuse "$LEFT variable(s) the launcher removes are still in the environment after the scrub — start from a clean shell (names and values not shown). Pi was not started; nothing was created."
+fi
+
 # ── materialize the profile (idempotent; auth and sessions untouched) ──
 umask 077
 mkdir -p "$AGENT_DIR"
@@ -426,10 +531,7 @@ mv -f "$TMP" "$AGENT_DIR/mcp.json"
 
 # The keys go into this shell's environment and Pi inherits them: never an
 # argument of any process (no `env VAR=…`, no --api-key), so `ps` never shows
-# them. Scrubbed variables are unset here for the same reason. Names only.
-[[ ${#IGNORED[@]} -eq 0 ]] || echo "pi-orchestrator: ignored inherited ${IGNORED[*]} (value not used; taken from the keychain item instead)" >&2
-[[ ${#REMOVED[@]} -eq 0 ]] || echo "pi-orchestrator: removed from Pi's environment: ${REMOVED[*]}" >&2
-for v in "${SCRUB[@]+"${SCRUB[@]}"}" "${IGNORED[@]+"${IGNORED[@]}"}" "${REMOVED[@]+"${REMOVED[@]}"}"; do unset "$v"; done
+# them.
 for j in "${!CRED_VARS[@]}"; do
     [[ "${CRED_ON[$j]}" == 1 ]] || continue
     export "${CRED_VARS[$j]}=${KEYS[$j]}"

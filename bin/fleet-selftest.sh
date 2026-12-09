@@ -4979,9 +4979,12 @@ rc=0; pio FAKE_SEC_KEY="$KC27" FLEET_PI_HOME="$H27" REX_BLOCK=block:0 >"$WORK/p2
 [[ $rc -eq 0 && -s "$PIREC/argv" ]] || fail "27d: plain launch -> exit $rc: $(cat "$WORK/p27.err")"
 grep -q fleet-linear-engineering "$PIREC/security-calls" && fail "27d: the disabled row's keychain item was read"
 grep -q '^LINEAR_' "$PIREC/env" && fail "27d: a LINEAR_ variable reached pi"
-grep -qE 'ignored inherited|removed from' "$WORK/p27.err" && fail "27d: a clean environment printed an ignore/remove line: $(cat "$WORK/p27.err")"
+grep -q 'ignored inherited' "$WORK/p27.err" && fail "27d: a clean environment printed an ignore line: $(cat "$WORK/p27.err")"
+# FOLLOWUP-1: the fake keychain's own FAKE_SEC_KEY is credential-shaped (*KEY*) and is the only removal
+[[ "$(grep 'removed from' "$WORK/p27.err")" == "pi-orchestrator: removed from Pi's environment: FAKE_SEC_KEY" ]] \
+    || fail "27d: a clean environment removed more than the fake keychain's FAKE_SEC_KEY: $(cat "$WORK/p27.err")"
 no_marker27 "d" "$WORK/p27.out" "$WORK/p27.err" "$PIREC/argv" "$PIREC/env-argv"
-ok "pi-orchestrator credentials: the disabled linear-engineering row is never read, never refuses, sets nothing; a clean environment prints no ignore/remove line"
+ok "pi-orchestrator credentials: the disabled linear-engineering row is never read, never refuses, sets nothing; a clean environment prints no ignore line and removes only the stub's FAKE_SEC_KEY"
 
 # e. one table, one rule: a copy with an added enabled row reads and exports it with no other change; a malformed row fails closed
 P27="$PK/bin/pi-orchestrator-27.sh"
@@ -5001,5 +5004,65 @@ rc=0; env -i HOME="$PH" PATH="$WORK/pibin:/usr/bin:/bin" TMPDIR="$WORK" PIREC="$
 rm -f "$P27" "$WORK/pibin/env"
 pi_home_same "27e"
 ok "pi-orchestrator credentials: an added enabled row is read from its item, exported and its inherited value ignored with no new logic; a row with an empty field fails closed (exit 1, nothing read or created)"
+
+# f. FOLLOWUP-1 #1: removal by shape, case-insensitive — names no known list had; harmless names pass
+SHAPE27=(NPM_TOKEN=npm-STRAY27-1 TWINE_PASSWORD=tw-STRAY27-2 GH_ENTERPRISE_TOKEN=ghe-STRAY27-3 GITHUB_ENTERPRISE_TOKEN=ghe-STRAY27-4
+    LINEAR_TOKEN=lin-STRAY27-5 openai_api_key=oai-STRAY27-6 SSH_ASKPASS=/x/STRAY27-7 GIT_ASKPASS=/x/STRAY27-8 NETRC=/x/STRAY27-9
+    PGPASSWORD=pg-STRAY27-10 DATABASE_URL=postgres://u:STRAY27-11@h/d Session_Cookie=ck-STRAY27-12 MY_PRIVATE_THING=pv-STRAY27-13
+    DOCKER_AUTH_CONFIG=dk-STRAY27-14 SUPABASE_SERVICE_ROLE=sb-STRAY27-15 AI_GATEWAY_API_KEY=ai-STRAY27-16)
+reset27
+rc=0; pio FAKE_SEC_KEY="$KC27" "${SHAPE27[@]}" LANG=en_US.UTF-8 EDITOR=vi FLEET_PI_HOME="$H27" REX_BLOCK=block:0 >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
+[[ $rc -eq 0 && -s "$PIREC/argv" ]] || fail "27f: launch -> exit $rc: $(cat "$WORK/p27.err")"
+for kv in "${SHAPE27[@]}"; do
+    n="${kv%%=*}"
+    grep -q "^$n=" "$PIREC/env" && fail "27f: $n reached pi"
+    grep "^pi-orchestrator: removed from Pi's environment:" "$WORK/p27.err" | tr ' ' '\n' | grep -qx "$n" || fail "27f: removal of $n not printed: $(cat "$WORK/p27.err")"
+done
+grep -q STRAY27 "$PIREC/env" && fail "27f: a credential value reached pi: $(grep -c STRAY27 "$PIREC/env") line(s)"
+grep -qx 'LANG=en_US.UTF-8' "$PIREC/env" && grep -qx 'EDITOR=vi' "$PIREC/env" && grep -qx 'REX_BLOCK=block:0' "$PIREC/env" || fail "27f: a harmless variable (LANG, EDITOR, REX_BLOCK) was removed"
+no_marker27 "f" "$WORK/p27.out" "$WORK/p27.err" "$PIREC/argv"
+reset27
+rc=0; pio "${SHAPE27[@]}" FLEET_PI_HOME="$H27" -- --plan >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
+[[ $rc -eq 0 && ! -e "$PIREC/security-calls" && ! -e "$H27" ]] || fail "27f: --plan -> exit $rc or read the keychain / created something"
+for kv in "${SHAPE27[@]}"; do
+    grep '^env-removed:' "$WORK/p27.out" | tr ' ' '\n' | grep -qx "${kv%%=*}" || fail "27f: --plan does not name ${kv%%=*} as removed"
+done
+no_marker27 "f plan" "$WORK/p27.out" "$WORK/p27.err"
+pi_home_same "27f"
+ok "pi-orchestrator credentials by shape (case-insensitive): NPM_TOKEN, TWINE_PASSWORD, GH_/GITHUB_ENTERPRISE_TOKEN, LINEAR_TOKEN, lower-case openai_api_key, SSH/GIT_ASKPASS, NETRC, PGPASSWORD, DATABASE_URL, *cookie*, *PRIVATE*, DOCKER_, SUPABASE_, AI_GATEWAY_ removed and named (launch and --plan); LANG, EDITOR, REX_BLOCK pass"
+
+# g. FOLLOWUP-1 #2: shell startup variables and exported functions never reach pi; SHELLOPTS unexported
+printf ':\n' > "$WORK/bashenv27"
+reset27
+rc=0; pio FAKE_SEC_KEY="$KC27" BASH_ENV="$WORK/bashenv27" ENV="$WORK/bashenv27" PROMPT_COMMAND=': STRAY27' PS4='+STRAY27 ' CDPATH=/tmp \
+    GLOBIGNORE='*.STRAY27' SHELLOPTS=braceexpand:hashall:interactive-comments $'BASH_FUNC_leak27%%=() {  echo STRAY27\n}' \
+    FLEET_PI_HOME="$H27" REX_BLOCK=block:0 >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
+[[ $rc -eq 0 && -s "$PIREC/argv" ]] || fail "27g: launch -> exit $rc: $(cat "$WORK/p27.err")"
+if grep -E '^(BASH_ENV|ENV|PROMPT_COMMAND|PS4|CDPATH|GLOBIGNORE|SHELLOPTS|BASHOPTS)=|^BASH_FUNC_' "$PIREC/env"; then
+    fail "27g: a shell startup variable or exported function reached pi (above)"
+fi
+grep -q STRAY27 "$PIREC/env" && fail "27g: a startup variable's value reached pi"
+reset27
+rc=0; pio BASH_ENV="$WORK/bashenv27" $'BASH_FUNC_leak27%%=() {  echo STRAY27\n}' FLEET_PI_HOME="$H27" -- --plan >"$WORK/p27.out" 2>&1 || rc=$?
+[[ $rc -eq 0 ]] && grep -q '^env-scrub: .*BASH_ENV ENV PROMPT_COMMAND PS4 CDPATH GLOBIGNORE.*(set now: BASH_ENV).*(functions now: leak27)' "$WORK/p27.out" \
+    || fail "27g: --plan does not report the startup scrub: $(grep '^env-scrub' "$WORK/p27.out")"
+pi_home_same "27g"
+ok "pi-orchestrator: BASH_ENV, ENV, PROMPT_COMMAND, PS4, CDPATH, GLOBIGNORE and an exported function (BASH_FUNC_*) never reach pi; SHELLOPTS unexported; --plan names them"
+
+# h. FOLLOWUP-1 #3: a name the shell cannot unset refuses the launch before anything exists (launch and --plan)
+for bad in 'OPENAI_API_KEY[0]=sk-STRAY27-arr' $'NL27\nOPENAI_API_KEY=sk-STRAY27-nl' $'BASH_FUNC_a-b%%=() {  echo STRAY27\n}'; do
+    for plan in "" --plan; do
+        reset27
+        rc=0; pio FAKE_SEC_KEY="$KC27" "$bad" FLEET_PI_HOME="$H27" REX_BLOCK=block:0 -- $plan >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
+        [[ $rc -eq 2 && "$(wc -l < "$WORK/p27.err" | tr -d ' ')" == 1 ]] \
+            && grep -q 'REFUSED: the environment holds 1 entries whose name is not a plain identifier.*start from a clean shell' "$WORK/p27.err" \
+            || fail "27h: '${bad%%=*}' ${plan:-launch} -> exit $rc (want 2, one line with the count): $(cat "$WORK/p27.err")"
+        [[ ! -e "$PIREC/argv" && ! -e "$H27" && ! -e "$PIREC/security-calls" ]] || fail "27h: '${bad%%=*}' ${plan:-launch}: pi ran, the keychain was read or the agent dir was created"
+        grep -qE 'OPENAI_API_KEY|NL27|a-b' "$WORK/p27.out" "$WORK/p27.err" && fail "27h: the refusal printed a name"
+        no_marker27 "h" "$WORK/p27.out" "$WORK/p27.err"
+    done
+done
+pi_home_same "27h"
+ok "pi-orchestrator: OPENAI_API_KEY[0], a name with a newline, a non-identifier exported function -> REFUSED (exit 2, one line with the count, no name or value), launch and --plan, nothing read or created"
 
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection) verified" >&2
