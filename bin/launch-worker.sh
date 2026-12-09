@@ -590,9 +590,31 @@ if [[ "$LEDGER_SET" == 1 ]]; then
     fi
     ledger_owner_args
 fi
-# ledger_failed REASON — a failed spawn marks the claimed record abandoned.
+# ledger_failed REASON — after a failed spawn (FOLLOWUP-1 #1). If the driver's
+# output reported a handle or a worktree, something may be running: record
+# what it reported, keep the record OPEN (launch-uncertain; new launches of the
+# issue stay refused) and print one line saying how to resolve it. Only when
+# it reported neither is the record marked abandoned. Never changes the exit
+# code or the driver output already printed.
 ledger_failed() {
     [[ "$LEDGER_SET" == 1 ]] || return 0
+    local h w b args t
+    h="$(sed -n 's/^handle: //p' <<<"$SPAWN_OUT" | head -1)"
+    w="$(sed -n 's/^worktree: //p' <<<"$SPAWN_OUT" | head -1)"
+    b="$(sed -n 's/^branch: //p' <<<"$SPAWN_OUT" | head -1)"
+    t="$(fp_clean "$TASK_NAME")"
+    if [[ -n "$h$w" ]]; then
+        args=(--reason "$1")
+        [[ -n "$h" ]] && args+=(--handle "$h")
+        [[ -n "$w" ]] && args+=(--worktree "$w")
+        [[ -n "$b" ]] && args+=(--branch "$b")
+        if "$TASK_LEDGER" launch-uncertain "$TASK_NAME" "${args[@]}" ${LEDGER_OWNER[@]+"${LEDGER_OWNER[@]}"} >/dev/null; then
+            echo "ledger: UNCERTAIN — $t stays OPEN (dispatched): the failed spawn reported ${h:+handle $(fp_clean "$h")}${h:+${w:+ and }}${w:+worktree $(fp_clean "$w")}, so a worker may exist. Resolve it: ${h:+bin/fleet-ctl.sh kill $(fp_clean "$h"), then }bin/closeout.sh $(fp_clean "$REPO") $(fp_clean "$CLIENT") $(fp_clean "$SLUG"), then bin/fleet-task.sh phase $t abandoned." >&2
+        else
+            echo "warning: the ledger record for $t was not updated after the failed spawn; it stays dispatched with no handle although the driver reported ${h:-a worktree} — resolve the worker by hand before bin/fleet-task.sh phase $t abandoned." >&2
+        fi
+        return 0
+    fi
     "$TASK_LEDGER" launch-failed "$TASK_NAME" --reason "$1" ${LEDGER_OWNER[@]+"${LEDGER_OWNER[@]}"} >/dev/null \
         || echo "warning: the ledger record for $(fp_clean "$TASK_NAME") was not marked abandoned; it stays dispatched with no handle — mark it with bin/fleet-task.sh phase $(fp_clean "$TASK_NAME") abandoned." >&2
     return 0
@@ -644,8 +666,19 @@ fleet_policy_log launched "$CLIENT" "$SLUG" "$FP_CLASS" "$FP_SOURCE" "$TIER" "$H
 # here warns and does not fail the launch (a re-launch would be a second worker).
 if [[ "$LEDGER_SET" == 1 ]]; then
     BR_REPORTED="$(echo "$SPAWN_OUT" | sed -n 's/^branch: //p' | head -1)"
-    BASE_SHA="$( (isolate_git; git -C "$WT_REPORTED" rev-parse -q --verify 'HEAD^{commit}') 2>/dev/null)" || BASE_SHA=""
-    [[ "$BASE_SHA" =~ ^[0-9a-f]{7,64}$ ]] || BASE_SHA=-
+    # The base the worktree was CUT from, never its HEAD (the worker may have
+    # committed already; FOLLOWUP-1 #4): the driver's `base: <ref> @ <sha>`
+    # line when it has one, else the oldest reflog entry of the new branch
+    # (its creation), else `-`.
+    # (a driver may print a short SHA: it is expanded here, in the worktree.)
+    BASE_SHA="$(sed -n 's/^base: .* @ \([0-9a-f]\{7,64\}\)$/\1/p' <<<"$SPAWN_OUT" | head -1)"
+    if [[ -n "$BASE_SHA" ]]; then
+        BASE_SHA="$( (isolate_git; git -C "$WT_REPORTED" rev-parse -q --verify "${BASE_SHA}^{commit}") 2>/dev/null)" || BASE_SHA=""
+    fi
+    if [[ -z "$BASE_SHA" ]]; then
+        BASE_SHA="$( (isolate_git; git -C "$WT_REPORTED" reflog show --format=%H "refs/heads/${BR_REPORTED:-$BRANCH}") 2>/dev/null | tail -1)" || BASE_SHA=""
+    fi
+    [[ "$BASE_SHA" =~ ^[0-9a-f]{40,64}$ ]] || BASE_SHA=-
     "$TASK_LEDGER" launched "$TASK_NAME" --handle "$HANDLE" --worktree "$WT_REPORTED" --branch "${BR_REPORTED:-$BRANCH}" \
         --base "$BASE_SHA" ${LEDGER_OWNER[@]+"${LEDGER_OWNER[@]}"} \
         || echo "warning: the ledger record for $(fp_clean "$TASK_NAME") was not completed (above); it stays dispatched without the handle $HANDLE. Check it with bin/fleet-task.sh show $(fp_clean "$TASK_NAME")." >&2

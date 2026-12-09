@@ -4905,10 +4905,23 @@ cp "$KIT_ROOT/drivers/mock.sh" "$SB25/drivers/mock-real.sh"
 cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB25/t3/"
 cp "$KIT_ROOT/routing/routes.tsv" "$SB25/routing/"
 policy_kit "$SB25"
+# FOLLOWUP-1: $R25/ghost makes the spawn fail AFTER reporting a handle and a
+# worktree; $R25/worker-commits makes the "worker" commit in its worktree
+# before the launcher reads the base; $R25/base-at adds `base: main @ <sha>`.
 cat > "$SB25/drivers/mock.sh" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$@" > "$R25/argv"
-exec "\$(dirname "\$0")/mock-real.sh" "\$@"
+if [[ -e "$R25/ghost" ]]; then
+    echo "handle: mock:ghost25"; echo "worktree: $R25/ghostwt"; echo "branch: agent/selftest-ghost"
+    echo "error: selftest ghost spawn (a worker may be left)" >&2; exit 1
+fi
+out="\$("\$(dirname "\$0")/mock-real.sh" "\$@")"; rc=\$?
+printf '%s\n' "\$out"
+[[ \$rc -eq 0 && -e "$R25/base-at" ]] && echo "base: main @ \$(cat "$R25/base-at")"
+if [[ \$rc -eq 0 && -e "$R25/worker-commits" ]]; then
+    git -C "\$(sed -n 's/^worktree: //p' <<<"\$out")" -c user.email=w@local -c user.name=worker commit -q --allow-empty -m worker-commit
+fi
+exit \$rc
 EOF
 for real in t3code cmux herdr rex; do
     printf '#!/usr/bin/env bash\necho "SELFTEST TRIPWIRE: drivers/%s.sh (ledger sandbox)" >&2\ntouch "%s/TRIPPED"\nexit 99\n' \
@@ -5347,5 +5360,83 @@ ft25 -- list >"$R25/out" 2>/dev/null || fail "25: list"
 ft25 -- show selftest/t25a >"$R25/out" && grep -qx "worker-state: not stored — bin/fleet-ctl.sh state $H25" "$R25/out" || fail "25: show worker-state line"
 ! grep -qE '^(state|status|worker)=' "$T25"/selftest/*.task || fail "25: a record stores worker state"
 ok "list shows only open tasks (closed / abandoned hidden); show points at fleet-ctl.sh for worker state, which no record stores"
+
+# q. FOLLOWUP-1 #1: a failed spawn that reported a handle / worktree keeps the
+# record OPEN (launch-uncertain) with what was reported, prints one line on how
+# to resolve it, and new launches of the issue stay refused; the launcher's
+# exit code and stdout are those of the same failure without --issue.
+touch "$R25/ghost"
+rc=0; lw25 g25 T2 -- --issue LYS-9701 >"$R25/gout" 2>"$R25/gerr" </dev/null || rc=$?
+rcn=0; env FLEET_BACKEND=mock FLEET_TASK_DIR="$WORK/tasks25-none" FLEET_ROUTING_LOG="$LOG25" \
+    "$L25" --client selftest --task-slug g25n --tier T2 --spec "$SPEC" --repo "$REPO25" >"$R25/gnout" 2>/dev/null </dev/null || rcn=$?
+rm -f "$R25/ghost"
+[[ $rc -eq 1 && $rcn -eq 1 ]] && cmp -s "$R25/gout" "$R25/gnout" || fail "25: ghost spawn: exit $rc / $rcn, stdout differs: $(diff "$R25/gout" "$R25/gnout" 2>&1)"
+[[ "$(grep -c '^ledger: UNCERTAIN' "$R25/gerr")" == 1 ]] \
+    && grep -q "^ledger: UNCERTAIN — selftest/g25 stays OPEN (dispatched): the failed spawn reported handle mock:ghost25 and worktree $R25/ghostwt, .*Resolve it: bin/fleet-ctl.sh kill mock:ghost25, then bin/closeout.sh $REPO25 selftest g25, then bin/fleet-task.sh phase selftest/g25 abandoned\.$" "$R25/gerr" \
+    || fail "25: ghost spawn resolve line: $(cat "$R25/gerr")"
+[[ "$(rec25 g25 phase)|$(rec25 g25 handle)|$(rec25 g25 worktree)|$(rec25 g25 branch)" == "dispatched|mock:ghost25|$R25/ghostwt|agent/selftest-ghost" ]] \
+    && tail -1 "$T25/selftest/g25.events" | awk -F'\t' '$5 == "launch-uncertain" && $8 ~ /mock.sh spawn exited 1; reported handle mock:ghost25/ { ok = 1 } END { exit !ok }' \
+    || fail "25: ghost spawn record: $(cat "$T25/selftest/g25.task"; tail -1 "$T25/selftest/g25.events")"
+refused25 g25b LYS-9701 "an open ledger record for issue LYS-9701 exists: selftest/g25"
+ft25 -- phase selftest/g25 abandoned >/dev/null || fail "25: owner abandons the uncertain record"
+rc=0; lw25 g25b T2 -- --issue LYS-9701 >/dev/null 2>&1 </dev/null || rc=$?
+[[ $rc -eq 0 ]] || fail "25: relaunch of the issue after the owner resolved it -> exit $rc"
+ok "FOLLOWUP-1 #1: a failed spawn that reported handle+worktree -> record kept dispatched with them, launch-uncertain event, one resolve line (kill, closeout, phase abandoned), exit code and stdout as without --issue; the issue stays refused until the owner abandons it"
+
+# FOLLOWUP-1 #2: two unlockers and a writer, interleaved. Unlock A has
+# identified the stale lock and is paused; unlock B and writer C start; A then
+# removes the stale lock. C's live lock must survive both unlockers.
+wait_file25() { local i; for ((i = 0; i < 400; i++)); do [[ -e "$1" ]] && return 0; sleep 0.05; done; return 1; }
+mkrec25 u25 verifying not-required "$OWN25"
+( exit 0 ) & DEAD25=$!; wait "$DEAD25" || true
+printf 'pid=%s\nstart=Mon_Jan__1_00:00:00_2001\ntask=selftest/u25\n' "$DEAD25" > "$T25/selftest/u25.lock"; chmod 600 "$T25/selftest/u25.lock"
+P25="$WORK/pause25"; mkdir -p "$P25"
+( rc=0; ft25 FLEET_TASK_SELFTEST_PAUSE="unlock-inspected:$P25" -- unlock selftest/u25 >"$R25/uA.out" 2>&1 || rc=$?; echo "$rc" > "$R25/uA.rc" ) & UA25=$!
+wait_file25 "$P25/unlock-inspected.paused" || fail "25: unlock A never reached its pause point"
+( rc=0; ft25 -- unlock selftest/u25 >"$R25/uB.out" 2>&1 || rc=$?; echo "$rc" > "$R25/uB.rc" ) & UB25=$!
+( rc=0; ft25 FLEET_TASK_LOCK_WAIT=30 FLEET_TASK_SELFTEST_PAUSE="holding-lock:$P25" -- phase selftest/u25 in-review >"$R25/uC.out" 2>&1 || rc=$?
+  echo "$rc" > "$R25/uC.rc" ) & UC25=$!
+sleep 1
+touch "$P25/unlock-inspected.go"
+wait "$UA25"
+wait_file25 "$P25/holding-lock.paused" || fail "25: writer C never took the lock: $(cat "$R25"/uA.out "$R25"/uC.out 2>/dev/null)"
+wait "$UB25"
+[[ -f "$T25/selftest/u25.lock" ]] && [[ "$(sed -n 's/^pid=//p' "$T25/selftest/u25.lock")" == "$(cat "$P25/holding-lock.paused")" ]] \
+    || fail "25: an unlock removed writer C's live lock (A: $(cat "$R25/uA.out"); B: $(cat "$R25/uB.out"))"
+touch "$P25/holding-lock.go"
+wait "$UC25"
+[[ "$(cat "$R25/uA.rc")" == 0 && "$(cat "$R25/uC.rc")" == 0 && " 0 4 " == *" $(cat "$R25/uB.rc") "* && "$(rec25 u25 phase)" == in-review && ! -e "$T25/selftest/u25.lock" ]] \
+    || fail "25: interleaved unlock: A $(cat "$R25/uA.rc"), B $(cat "$R25/uB.rc"), C $(cat "$R25/uC.rc"): $(cat "$R25/uA.out" "$R25/uB.out" "$R25/uC.out")"
+ok "FOLLOWUP-1 #2: unlock A paused between identifying the stale lock and removing it, unlock B and writer C started meanwhile -> C's live lock survives both unlockers (gate), A clears the stale lock, C's update lands"
+
+# FOLLOWUP-1 #3: archive names never collide or overwrite.
+mkrec25 ar25 closed not-required "$OWN25"
+printf 'an older archive\n' > "$T25/selftest/ar25.20261208T100000Z.archived"; chmod 600 "$T25/selftest/ar25.20261208T100000Z.archived"
+cp "$T25/selftest/ar25.task" "$R25/ar25.closed1"
+claim25() { ft25 -- claim --client selftest --slug ar25 --issue "$1" --class internal --tier T3 --harness claude --provider anthropic --model m --branch agent/selftest-ar25; }
+claim25 LYS-9801 >/dev/null 2>"$R25/err" || fail "25: claim behind a same-second archive: $(cat "$R25/err")"
+[[ "$(cat "$T25/selftest/ar25.20261208T100000Z.archived")" == "an older archive" ]] && cmp -s "$R25/ar25.closed1" "$T25/selftest/ar25.20261208T100000Z.1.archived" \
+    || fail "25: first collision: $(ls "$T25/selftest" | grep ar25)"
+mkrec25 ar25 abandoned not-required "$OWN25"
+cp "$T25/selftest/ar25.task" "$R25/ar25.closed2"
+claim25 LYS-9802 >/dev/null 2>"$R25/err" || fail "25: third claim in the same second: $(cat "$R25/err")"
+cmp -s "$R25/ar25.closed1" "$T25/selftest/ar25.20261208T100000Z.1.archived" && cmp -s "$R25/ar25.closed2" "$T25/selftest/ar25.20261208T100000Z.2.archived" \
+    && [[ "$(rec25 ar25 issue)" == LYS-9802 ]] || fail "25: second collision: $(ls "$T25/selftest" | grep ar25)"
+ok "FOLLOWUP-1 #3: terminal records created in the same second archive as .archived, .1.archived, .2.archived; no claim is blocked and no archive is overwritten"
+
+# FOLLOWUP-1 #4: the recorded base is the commit the worktree was cut from,
+# even when the worker has committed before the launcher reads it.
+touch "$R25/worker-commits"
+rc=0; lw25 bs25 T2 -- --issue LYS-9901 >"$R25/out" 2>/dev/null </dev/null || rc=$?
+WTB25="$(sed -n 's/^worktree: //p' "$R25/out")"
+[[ $rc -eq 0 && "$(rec25 bs25 base)" == "$(git -C "$REPO25" rev-parse main)" && "$(git -C "$WTB25" rev-parse HEAD)" != "$(git -C "$REPO25" rev-parse main)" ]] \
+    || fail "25: base after a worker commit: exit $rc, base $(rec25 bs25 base), main $(git -C "$REPO25" rev-parse main)"
+git -C "$REPO25" branch side25 main
+git -C "$REPO25" -c user.email=s@local -c user.name=s commit -q --allow-empty -m main-moves
+git -C "$REPO25" rev-parse --short side25 > "$R25/base-at"
+rc=0; lw25 bs25b T2 -- --issue LYS-9902 >"$R25/out" 2>/dev/null </dev/null || rc=$?
+rm -f "$R25/worker-commits" "$R25/base-at"
+[[ $rc -eq 0 && "$(rec25 bs25b base)" == "$(git -C "$REPO25" rev-parse side25)" ]] || fail "25: base from a 'base: <ref> @ <short sha>' line: $(rec25 bs25b base)"
+ok "FOLLOWUP-1 #4: base = the branch's creation commit (reflog), not the worker's HEAD; a driver 'base: <ref> @ <short sha>' line wins and is expanded to the full SHA"
 
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, task ledger) verified" >&2

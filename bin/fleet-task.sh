@@ -20,7 +20,10 @@
 #       [--approval-event E --approval-by A --approval-time T --approval-scope H]
 #       [--check | --dry-run]
 #   fleet-task.sh launched <task> --handle H --worktree W --branch B --base SHA|-
-#   fleet-task.sh launch-failed <task> --reason R
+#   fleet-task.sh launch-failed <task> --reason R     nothing reported -> abandoned
+#   fleet-task.sh launch-uncertain <task> --reason R [--handle H] [--worktree W] [--branch B]
+#                                  a failed spawn that reported a handle or a
+#                                  worktree: record them, keep it dispatched
 # Every command also takes --owner <id> (see Owner). A task is named
 # {client}/{slug}: client [A-Za-z0-9][A-Za-z0-9_-]{0,63}, slug
 # [A-Za-z0-9][A-Za-z0-9_-]{0,127}.
@@ -46,6 +49,7 @@
 #                                a closed / abandoned record moved aside by
 #                                the next claim of the same task
 #   .claims.lock                 held while a claim scans and creates
+#   .gate                        the flock(2) gate for lock creation and unlock
 #   .{slug}.*                    temporary files (ignored by every reader)
 #
 # Record: `key=value` lines, written in this order, every value validated on
@@ -67,8 +71,14 @@
 #   merged     -> closed   (only when delivery is not-required or delivered)
 #   closed, abandoned: terminal — no command changes them; the next claim of
 #   the same task moves the record aside and starts a new one.
-# `launch-failed` (the launcher, after a failed spawn) is the one other way to
-# abandoned: dispatched with no handle -> abandoned, with the reason.
+# `launch-failed` (the launcher, after a failed spawn whose output reported
+# neither a handle nor a worktree) is the one other way to abandoned:
+# dispatched with no handle -> abandoned, with the reason. A failed spawn that
+# DID report one (FOLLOWUP-1 #1: a worker may be running) is
+# `launch-uncertain`: the reported handle / worktree / branch are recorded, the
+# record stays OPEN in dispatched (so the conflict check keeps refusing new
+# launches of that issue and task), and the owner resolves it by hand — kill
+# the handle, close out the worktree, then `phase <task> abandoned`.
 #
 # Delivery is a separate field (engineering merge is never client delivery):
 # data class internal starts not-required, any other class starts pending.
@@ -124,10 +134,23 @@
 # the task's lock — and a claim lock left by a claim of that task — only when
 # the holder is provably gone; otherwise it refuses. FLEET_TASK_LOCK_WAIT
 # (seconds, default 5) is how long a command waits for a LIVE holder.
+# The gate (FOLLOWUP-1 #2): every lock CREATION (the hard link) and the whole
+# of `unlock` (inspect, compare, unlink) run under an exclusive flock(2) on
+# ${FLEET_TASK_DIR}/.gate. So identifying a lock as stale and removing it is
+# one step: no other unlock can remove it and no writer can create a new lock
+# in between, and an unlock can never delete a live holder's lock. The gate is
+# a kernel lock, released when its process exits however it exits, so it can
+# never be left over; it is held only for an instant by writers.
+# Archives (FOLLOWUP-1 #3): {slug}.{created}.archived, or with .1, .2, ...
+# before .archived when that name exists, chosen by exclusive create (link);
+# an existing archive is never overwritten.
 #
-# Test hook (bin/fleet-selftest.sh only): FLEET_TASK_SELFTEST_KILLPOINT =
+# Test hooks (bin/fleet-selftest.sh only): FLEET_TASK_SELFTEST_KILLPOINT =
 # holding-lock | update-after-tmp | claim-after-tmp makes this process SIGKILL
 # itself at that point, to prove the crash guarantees above.
+# FLEET_TASK_SELFTEST_PAUSE=<point>:<dir> (point holding-lock or
+# unlock-inspected) creates <dir>/<point>.paused there and waits (at most 30 s)
+# for <dir>/<point>.go, to interleave processes deterministically.
 
 set -euo pipefail
 
@@ -137,7 +160,7 @@ FT_PY=""
 # The core, as one Python program: exclusive create (os.link), rename, fsync
 # and one read of every file's bytes. Never sourced or evaluated from data.
 read -r -d '' FT_PY <<'PY' || true
-import errno, json, os, re, shutil, signal, stat, subprocess, sys, tempfile, time
+import errno, fcntl, json, os, re, shutil, signal, stat, subprocess, sys, tempfile, time
 
 os.umask(0o077)
 
@@ -336,6 +359,46 @@ def killpoint(name):
     if os.environ.get("FLEET_TASK_SELFTEST_KILLPOINT", "") == name:
         os.kill(os.getpid(), signal.SIGKILL)
 
+def pausepoint(name):
+    v = os.environ.get("FLEET_TASK_SELFTEST_PAUSE", "")
+    if ":" not in v or v.split(":", 1)[0] != name:
+        return
+    d = v.split(":", 1)[1]
+    with open(os.path.join(d, name + ".paused"), "w") as fh:
+        fh.write("%d\n" % os.getpid())
+    deadline = time.time() + 30
+    while not os.path.exists(os.path.join(d, name + ".go")) and time.time() < deadline:
+        time.sleep(0.05)
+
+# The gate: an exclusive flock on {ledger}/.gate (header). Re-entrant within
+# this process; the kernel drops it when the process exits.
+GATE = {"dir": None, "fd": -1, "depth": 0}
+
+class gate(object):
+    def __enter__(self):
+        if GATE["depth"] == 0:
+            p = os.path.join(GATE["dir"], ".gate")
+            try:
+                fd = os.open(p, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            except OSError as e:
+                err("cannot open the lock gate %s: %s" % (p, e.strerror))
+            why = private_why(os.fstat(fd), "the lock gate", p, "file")
+            if why:
+                os.close(fd)
+                err(why)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            GATE["fd"] = fd
+        GATE["depth"] += 1
+        return self
+
+    def __exit__(self, *exc):
+        GATE["depth"] -= 1
+        if GATE["depth"] == 0:
+            fcntl.flock(GATE["fd"], fcntl.LOCK_UN)
+            os.close(GATE["fd"])
+            GATE["fd"] = -1
+        return False
+
 # ── records ─────────────────────────────────────────────────────────────────
 def parse_task(task):
     if task.count("/") != 1:
@@ -351,6 +414,7 @@ def refuse_usage(msg):
 class Ledger(object):
     def __init__(self):
         self.dir = ledger_dir()
+        GATE["dir"] = self.dir
 
     def cdir(self, client):
         return os.path.join(self.dir, client)
@@ -553,7 +617,8 @@ def acquire(path, task):
     try:
         while True:
             try:
-                os.link(tmp, path)
+                with gate():
+                    os.link(tmp, path)
                 HELD.append((path, body))
                 return
             except FileExistsError:
@@ -734,6 +799,7 @@ def update(L, task, cmd, opt_owner, mutate):
     lock = L.path(client, slug, ".lock")
     acquire(lock, task)
     killpoint("holding-lock")
+    pausepoint("holding-lock")
     rec, ev = load(L, client, slug)
     old, new, detail = mutate(rec, ev, who)
     rec["updated"] = now()
@@ -876,22 +942,25 @@ def cmd_unlock(L, pos, opts):
     candidates = [(os.path.join(L.dir, ".claims.lock"), "claim lock")]
     if has_cdir:
         candidates.insert(0, (L.path(client, slug, ".lock"), "task lock"))
-    for path, what in candidates:
-        info = lock_info(path)
-        if info is None:
-            continue
-        if what == "claim lock" and info[3] != task:
-            continue
-        if info[0] == "live":
-            refuse("unlock %s: the %s %s is held by pid %d (started %s), which is still running. Nothing was changed."
-                   % (task, what, path, info[1], info[2]))
-        if info[0] != "gone":
-            refuse("unlock %s: the holder of the %s %s cannot be determined, so it is not provably gone. Nothing was "
-                   "changed; check it by hand." % (task, what, path))
-        # Remove it only if it is still the same lock we inspected.
-        if read_private(path, "the lock") == info[4]:
-            os.unlink(path)
-            cleared.append("%s (pid %d, started %s, gone)" % (what, info[1], info[2]))
+    # Under the gate from inspection to removal: no lock can be created or
+    # removed by anyone else in between (header, FOLLOWUP-1 #2).
+    with gate():
+        for path, what in candidates:
+            info = lock_info(path)
+            if info is None:
+                continue
+            if what == "claim lock" and info[3] != task:
+                continue
+            if info[0] == "live":
+                refuse("unlock %s: the %s %s is held by pid %d (started %s), which is still running. Nothing was changed."
+                       % (task, what, path, info[1], info[2]))
+            if info[0] != "gone":
+                refuse("unlock %s: the holder of the %s %s cannot be determined, so it is not provably gone. Nothing was "
+                       "changed; check it by hand." % (task, what, path))
+            pausepoint("unlock-inspected")
+            if read_private(path, "the lock") == info[4]:
+                os.unlink(path)
+                cleared.append("%s (pid %d, started %s, gone)" % (what, info[1], info[2]))
     if not cleared:
         print("ledger: %s has no lock" % task)
         return
@@ -1049,12 +1118,19 @@ def archive(path, rec):
     if rec["phase"] not in TERMINAL:
         err("internal: refusing to archive an open record %s" % path)
     stamp = rec["created"].replace("-", "").replace(":", "")
-    dest = path[:-5] + "." + stamp + ".archived"
-    try:
-        os.link(path, dest)
-    except FileExistsError:
-        if read_private(dest, "the archived record") != read_private(path, "the record"):
-            err("cannot move %s aside: %s exists with other content — refused" % (path, dest))
+    data = read_private(path, "the record")
+    n = 0
+    while True:
+        dest = path[:-5] + "." + stamp + ("" if n == 0 else ".%d" % n) + ".archived"
+        try:
+            os.link(path, dest)   # exclusive: an existing archive is never overwritten
+            break
+        except FileExistsError:
+            if read_private(dest, "the archived record") == data:
+                break             # already archived (a claim killed between link and unlink)
+            n += 1
+            if n > 9999:
+                err("cannot move %s aside: 10000 archive names in use" % path)
     os.unlink(path)
 
 def cmd_launched(L, pos, opts):
@@ -1088,6 +1164,33 @@ def cmd_launch_failed(L, pos, opts):
         return "dispatched", "abandoned", reason
     update(L, task, "launch-failed", opts.get("--owner"), m)
 
+def cmd_launch_uncertain(L, pos, opts):
+    need(pos, 1, "launch-uncertain")
+    task = pos[0]
+    reason = opts.get("--reason") or ""
+    if not reason:
+        refuse_usage("launch-uncertain needs --reason")
+    if not (opts.get("--handle") or opts.get("--worktree")):
+        refuse_usage("launch-uncertain needs a reported --handle or --worktree (with neither, use launch-failed)")
+    def m(rec, ev, who):
+        require_owner(rec, who, "launch-uncertain", task)
+        if rec["phase"] != "dispatched" or rec["handle"] != "-":
+            refuse("launch-uncertain on %s: the record is %s with handle %s, not a fresh claim. Nothing was changed." % (
+                task, rec["phase"], rec["handle"]))
+        kept, dropped = [], []
+        for opt, key in (("--handle", "handle"), ("--worktree", "worktree"), ("--branch", "branch")):
+            v = opts.get(opt)
+            if not v:
+                continue
+            if check_value(key, v) is None:
+                rec[key] = v
+                kept.append("%s %s" % (key, v))
+            else:
+                dropped.append("%s (invalid, not stored)" % key)
+        return "dispatched", "dispatched", "%s; reported %s; kept OPEN until the owner resolves it" % (
+            reason, "; ".join(kept + dropped))
+    update(L, task, "launch-uncertain", opts.get("--owner"), m)
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         say(USAGE)
@@ -1100,6 +1203,7 @@ def main(argv):
         "list": ((), ()), "show": ((), ()), "phase": ((), ()), "own": ((), ()), "release": ((), ()),
         "takeover": ((), ("--zach-override",)), "delivery": ((), ()), "evidence": ((), ()), "unlock": ((), ()),
         "launched": (("--handle", "--worktree", "--branch", "--base"), ()), "launch-failed": (("--reason",), ()),
+        "launch-uncertain": (("--reason", "--handle", "--worktree", "--branch"), ()),
     }
     if cmd not in names:
         refuse_usage("unknown command '%s'. %s" % (cmd, USAGE))
@@ -1107,7 +1211,7 @@ def main(argv):
     fn = {
         "list": cmd_list, "show": cmd_show, "phase": cmd_phase, "own": cmd_own, "release": cmd_release,
         "takeover": cmd_takeover, "delivery": cmd_delivery, "evidence": cmd_evidence, "unlock": cmd_unlock,
-        "launched": cmd_launched, "launch-failed": cmd_launch_failed,
+        "launched": cmd_launched, "launch-failed": cmd_launch_failed, "launch-uncertain": cmd_launch_uncertain,
     }[cmd]
     fn(L, pos, opts)
 
