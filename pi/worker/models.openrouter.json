@@ -2,6 +2,7 @@
   "$schema": "https://pi.dev/schemas/models.schema.json",
   "providers": {
     "openrouter": {
+      "apiKey": "!@FLEET_PI_KEY_COMMAND@",
       "compat": {
         "openRouterRouting": {
           "only": ["@FLEET_PI_UPSTREAM@"],

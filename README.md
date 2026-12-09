@@ -73,12 +73,34 @@ materialises the committed worker profile `pi/worker/` (settings with
 system prompt, and `models.json` for the route: OpenRouter pinned to the
 route's upstream with fallbacks off, or LM Studio at `127.0.0.1:1234`) into
 `${FLEET_PI_WORKER_HOME:-~/.local/state/fleet-pi-worker}/{client}/{slug}`,
-reads the OpenRouter key from the route's keychain item in its own process
-(never an argument), refuses when LM Studio does not answer or list the
+checks the route's keychain item and has Pi read the OpenRouter key from it
+per request (`models.json` `apiKey` command; never an argument or an
+environment variable, LYS-786), refuses when LM Studio does not answer or list the
 model (the LM Studio route also drops every proxy variable), refuses a
 stored credential in the agent dir, runs system tools by absolute path,
 scrubs the environment and execs `pi`. `--plan` shows what it would
 do without reading the keychain or contacting anything.
+
+**Worker push restrictions (LYS-786).** Workers never push; the
+orchestrator does. Three layers, for claude, codex and pi workers alike:
+(1) the rex and herdr drivers start the worker with no ssh-agent socket,
+no GitHub token and no askpass helper, with `GIT_TERMINAL_PROMPT=0`, an
+empty git credential helper, every push rewritten to a helper that does
+not exist, and an empty private `GH_CONFIG_DIR`; (2) `bin/dispatch.sh`
+gives each worktree its own git config (outside the worktree) that
+rewrites every push URL to that missing helper, plus a refusing `pre-push`
+hook, while the repo's other hooks still run; the main checkout's config
+gains only `extensions.worktreeConfig = true`; (3) the orchestrator pushes
+from the main checkout with `git -C "$REPO" push origin
+"refs/heads/$BRANCH:refs/heads/$BRANCH"` (dispatch skill, Permission
+posture). Pi reads its OpenRouter key itself, so the worker's shell
+commands do not inherit it. These controls stop a worker that pushes
+because its model decided to. They do not stop a worker that goes looking
+for credentials (`~/.ssh` keys, the keychain, `~/.config/gh`), so the
+orchestrator still checks that the branch was not pushed, Pi workers take
+supervised internal work only, and unattended client work waits for
+stronger isolation (LYS-786 report). t3code worktrees are cut by the T3
+server and get only the repo's deny rules.
 
 Everything for Zach's agentic development system: per-repo agent standards
 (formerly phase 1), and the dispatch/intake fleet machinery (formerly
@@ -108,7 +130,11 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   `herdr`, the rex driver against a fake `rex` and the rex status hook on a
   real pty; run by `gates.sh`), `t3-bump.sh` (T3 and herdr pin drift check, Rex API-fingerprint check and live contract probe,
   and pin bumps — see "Pins" below), `pi-orchestrator.sh` (starts Pi as
-  the alternative orchestrator — see "Pi orchestrator" above)
+  the alternative orchestrator — see "Pi orchestrator" above),
+  `fleet-gh-token.sh` (prints a one-hour installation token for the fleet's
+  GitHub App, for the orchestrator's push and draft PR; private key from
+  keychain item `fleet-github-app-key`, IDs from `fleet-gh-token.conf`;
+  built and stub-tested, NOT live until the App exists, LYS-796)
 - `drivers/` — one file per control-plane backend (`t3code.sh`, `cmux.sh`,
   `herdr.sh`, `rex.sh`, `mock.sh`) behind the five-operation fleet driver contract
   defined in `drivers/_contract.sh` (spawn / prompt / state / output / kill,

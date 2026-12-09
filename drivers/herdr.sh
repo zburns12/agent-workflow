@@ -575,9 +575,28 @@ ensure_server() {
     local -a keep=(HOME="$HOME" PATH="${clean_path:-/usr/bin:/bin:/usr/sbin:/sbin}"
                    SHELL="${SHELL:-/bin/zsh}" LANG="${LANG:-en_US.UTF-8}")
     local v
-    for v in USER LOGNAME LC_ALL TMPDIR SSH_AUTH_SOCK XDG_CONFIG_HOME XDG_STATE_HOME HERDR_CONFIG_PATH; do
+    for v in USER LOGNAME LC_ALL TMPDIR XDG_CONFIG_HOME XDG_STATE_HOME HERDR_CONFIG_PATH; do
         [[ -n "${!v:-}" ]] && keep+=("$v=${!v}")
     done
+    # The worker credential block (LYS-786): every pane of this server is a
+    # worker, so the server gets no SSH_AUTH_SOCK (dropped from the list
+    # above) and no GitHub token (never in it), plus GIT_TERMINAL_PROMPT=0, no
+    # git credential helper, every push rewritten to a helper that does not
+    # exist, and an empty private GH_CONFIG_DIR. A server started before this
+    # change keeps its old environment until `herdr session stop`. The pane's
+    # login shell can still re-export variables from the user's rc files.
+    # One fresh directory per server start, in the driver's own state dir.
+    local ghd=""
+    if mkdir -p "$OWN_DIR"; then
+        ghd="$(umask 077 && mktemp -d "$OWN_DIR/${SESSION}.gh-config.XXXXXX" 2>/dev/null)" || ghd=""
+        [[ -n "$ghd" ]] && { ghd="$(fleet_worker_gh_dir "$ghd")" || ghd=""; }
+    fi
+    if [[ -z "$ghd" ]]; then
+        echo "error: herdr session '$SESSION': could not create an empty private GH_CONFIG_DIR under $OWN_DIR for the workers. Nothing was created; the server was not started." >&2
+        exit 1
+    fi
+    fleet_worker_cred_env "$ghd"
+    keep+=("${FLEET_WORKER_ENV_SET[@]}")
     dir="$HOME"
     # The whole background subshell gets /dev/null on 0/1/2 and execs the
     # server: nothing may keep launch-worker.sh's stdout pipe (its $(...)

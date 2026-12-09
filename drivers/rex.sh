@@ -933,14 +933,25 @@ fi
 #    title, which Rex does not need (the session label names the worker).
 #  - FLEET_REX_TTY = this terminal's pty path, for the hooks (they run with no
 #    controlling terminal);
-#  - exec, so the agent keeps the pid Rex reports for the block.
+#  - exec, so the agent keeps the pid Rex reports for the block;
+#  - the worker credential block (fleet_worker_cred_env, LYS-786): no
+#    SSH_AUTH_SOCK / GitHub token / askpass, GIT_TERMINAL_PROMPT=0, no git
+#    credential helper, every push rewritten to a helper that does not exist,
+#    GH_CONFIG_DIR an empty 0700 directory. It stops a worker that pushes
+#    because its model decided to, not one that goes looking for credentials.
+#    The GH_CONFIG_DIR lives in the worktree's git admin dir, so
+#    `git worktree remove` (bin/closeout.sh) deletes it with the worktree.
+WT_ADMIN_DIR="$(git -C "$WT_PATH" rev-parse --absolute-git-dir 2>/dev/null)" || WT_ADMIN_DIR=""
+WORKER_GH_DIR="$(fleet_worker_gh_dir "${WT_ADMIN_DIR:-/nonexistent}/fleet-gh-config")" \
+    || spawn_fail "could not create an empty private GH_CONFIG_DIR for the worker in the worktree's git dir '${WT_ADMIN_DIR:-?}'"
+fleet_worker_cred_env "$WORKER_GH_DIR"
 LAUNCH=(/usr/bin/env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SSE_PORT
         -u CMUX_WORKSPACE_ID -u CMUX_SURFACE_ID -u CMUX_SOCKET_PATH -u T3CODE_THREADS_TOKEN
-        -u FLEET_DRIVER_CALLER -u FLEET_BACKEND -u FLEET_REX_TTY
-        "FLEET_REX_HOOK=$HOOK_SCRIPT" CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1
+        -u FLEET_DRIVER_CALLER -u FLEET_BACKEND -u FLEET_REX_TTY "${FLEET_WORKER_ENV_UNSET[@]}"
+        "FLEET_REX_HOOK=$HOOK_SCRIPT" CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 "${FLEET_WORKER_ENV_SET[@]}"
         /bin/sh -c 'FLEET_REX_TTY="$(tty 2>/dev/null)" || FLEET_REX_TTY=; export FLEET_REX_TTY; exec "$@"'
         fleet-rex-worker "${AGENT_ARGV[@]}")
-# A Pi worker gets the same orchestrator-context drops, plus every variable
+# A Pi worker gets the same orchestrator-context drops and credential block, plus every variable
 # that can make the bash running pi-worker.sh trace or run code before its
 # first line (BASH_ENV, ENV, SHELLOPTS, BASHOPTS, PS4, BASH_XTRACEFD;
 # FOLLOWUP-1 B) — no claude hooks, no tty wrapper. bin/pi-worker.sh scrubs the
@@ -950,6 +961,7 @@ if [[ "$KIND" == pi ]]; then
             -u CMUX_WORKSPACE_ID -u CMUX_SURFACE_ID -u CMUX_SOCKET_PATH -u T3CODE_THREADS_TOKEN
             -u FLEET_DRIVER_CALLER -u FLEET_BACKEND -u FLEET_REX_TTY
             -u BASH_ENV -u ENV -u SHELLOPTS -u BASHOPTS -u PS4 -u BASH_XTRACEFD
+            "${FLEET_WORKER_ENV_UNSET[@]}" "${FLEET_WORKER_ENV_SET[@]}"
             "${AGENT_ARGV[@]}")
 fi
 

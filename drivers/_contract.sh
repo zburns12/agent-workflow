@@ -419,3 +419,48 @@ a, b = key(sys.argv[1]), key(sys.argv[2])
 print((a > b) - (a < b))
 ' "$1" "$2"
 }
+
+# ── worker credential environment (LYS-786, layers 1 and 2) ──
+# FLEET_PUSH_REFUSED_HELPER is the remote helper every worker push is rewritten
+# to (url.<it>::.pushInsteadOf = "" matches every URL). No such helper exists,
+# so git fails locally, before it opens any connection:
+#   git: 'remote-fleet-worker-push-refused' is not a git command.
+FLEET_PUSH_REFUSED_HELPER="fleet-worker-push-refused"
+
+# fleet_worker_gh_dir DIR — make DIR (absolute; its parent must exist) an
+# empty private (0700) directory for the worker's GH_CONFIG_DIR, so `gh` finds
+# no stored login, and print it. An existing DIR is reused only when it is a
+# real directory (no symlink), 0700 and empty. Returns 1, prints nothing,
+# otherwise. Callers put DIR where their own cleanup removes it.
+fleet_worker_gh_dir() {
+    local d="${1:-}"
+    [[ "$d" == /* && "$d" != */ ]] || return 1
+    if [[ ! -e "$d" && ! -L "$d" ]]; then
+        ( umask 077 && mkdir "$d" ) 2>/dev/null || return 1
+    fi
+    [[ -d "$d" && ! -L "$d" ]] || return 1
+    [[ -z "$(ls -A "$d" 2>/dev/null)" && "$(stat -f %Lp "$d" 2>/dev/null)" == 700 ]] || return 1
+    printf '%s\n' "$d"
+}
+
+# fleet_worker_cred_env GH_DIR — set two arrays for a worker's `env` launch line:
+#   FLEET_WORKER_ENV_UNSET  -u options: no ssh-agent socket, no GitHub token,
+#                           no askpass helper;
+#   FLEET_WORKER_ENV_SET    assignments: git never prompts, no credential
+#                           helper (an empty value resets the list, so the
+#                           system osxkeychain helper is gone), every push is
+#                           rewritten to FLEET_PUSH_REFUSED_HELPER, and `gh`
+#                           reads the empty GH_DIR.
+# The git settings travel as GIT_CONFIG_COUNT/KEY/VALUE (command scope), so
+# they hold whatever the worker does to files in its worktree, its .git file
+# included. They stop a worker that pushes because its model decided to; a
+# worker that unsets them or goes looking for credentials is not stopped
+# (.agent/SUMMARY.md of LYS-786, "Residual risk").
+fleet_worker_cred_env() {
+    FLEET_WORKER_ENV_UNSET=(-u SSH_AUTH_SOCK -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN
+                            -u GITHUB_ENTERPRISE_TOKEN -u GIT_ASKPASS -u SSH_ASKPASS)
+    FLEET_WORKER_ENV_SET=(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2
+                          GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
+                          "GIT_CONFIG_KEY_1=url.${FLEET_PUSH_REFUSED_HELPER}::.pushInsteadOf" GIT_CONFIG_VALUE_1=
+                          "GH_CONFIG_DIR=$1")
+}

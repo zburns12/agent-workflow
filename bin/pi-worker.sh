@@ -40,8 +40,15 @@ set +xv
 #      Every launch rewrites settings.json and models.json; sessions stay.
 #   2. Key (openrouter only): read in THIS process from the keychain item the
 #      route names — only fleet-openrouter-internal or
-#      fleet-openrouter-confidential — and exported to Pi's environment. Never
-#      an argument of any process, never written to a file, never printed.
+#      fleet-openrouter-confidential — as a presence check only, then
+#      dropped. Pi reads the key itself, per request, through models.json
+#      providers.openrouter.apiKey = "!<security> find-generic-password -s
+#      ITEM -w" (Pi 1.7 runs a leading-! value as a command and reads its
+#      stdout). The key is never exported, so the shell commands Pi runs for
+#      the worker do not inherit it (LYS-786). Never an argument of any
+#      process, never written to a file, never printed. Any process of this
+#      user can still run that same `security` command: see LYS-786's
+#      residual-risk report.
 #      An inherited OPENROUTER_API_KEY is never used (the item decides which
 #      key, hence which data class, the worker runs under). lmstudio never
 #      reads the keychain.
@@ -102,8 +109,8 @@ set +xv
 # *_SESSION_TOKEN, *_ACCESS_KEY_ID, *_SECRET_ACCESS_KEY, AWS_*, ANTHROPIC_*,
 # OPENAI_*, OPENROUTER_*, AZURE_OPENAI_*, CLOUDFLARE_*, GOOGLE_CLOUD_*,
 # GOOGLE_APPLICATION_CREDENTIALS, AI_GATEWAY_*, HF_TOKEN, GH_TOKEN,
-# GITHUB_TOKEN, COPILOT_GITHUB_TOKEN). Only the openrouter route then exports
-# OPENROUTER_API_KEY.
+# GITHUB_TOKEN, COPILOT_GITHUB_TOKEN). No provider key is exported on any
+# route (LYS-786).
 # These guard against ACCIDENTAL misconfiguration; they are not a sandbox
 # (patches/pi-rex-migration.md §8 applies to workers too).
 
@@ -320,7 +327,7 @@ if [[ $PLAN -eq 1 ]]; then
     echo "model: $PROVIDER/$MODEL"
     if [[ "$PROVIDER" == openrouter ]]; then
         echo "openrouter-routing: only [$UPSTREAM], allow_fallbacks false (models.json providers.openrouter.compat.openRouterRouting)"
-        echo "key: macOS keychain item $KEY_ITEM (read at launch, in this process, into Pi's environment only)"
+        echo "key: macOS keychain item $KEY_ITEM (checked at launch; Pi reads it per request through models.json apiKey \"!$SECURITY find-generic-password -s $KEY_ITEM -w\"; never in any environment)"
     else
         echo "lmstudio: $LMSTUDIO_URL, model $MODEL must be listed by GET /models (checked at launch; never started here)"
         echo "key: none (no keychain read, no provider key variable)"
@@ -338,9 +345,7 @@ if [[ $PLAN -eq 1 ]]; then
     echo "context-file: ${CTX:-none in the worktree root} (discovery off: --no-context-files)"
     echo "append-system-prompt: $APPEND_FILE"
     echo "env-scrub: PI_* CMUX_* CLAUDECODE CLAUDE_CODE_* T3CODE_* FLEET_DRIVER_CALLER FLEET_BACKEND FLEET_REX_TTY FLEET_ROUTE_* FLEET_DATA_CLASS BASH_ENV ENV PS4 BASH_XTRACEFD (SHELLOPTS BASHOPTS unexported) + provider credential variables"
-    KEY_SET=""
-    [[ "$PROVIDER" == openrouter ]] && KEY_SET=" OPENROUTER_API_KEY=<from the keychain>"
-    echo "env-set: PI_CODING_AGENT_DIR=$AGENT_DIR PI_PROGRAM_STATUS=1 PI_OFFLINE=1$KEY_SET"
+    echo "env-set: PI_CODING_AGENT_DIR=$AGENT_DIR PI_PROGRAM_STATUS=1 PI_OFFLINE=1 (no provider key: LYS-786)"
     printf 'pi-argv: pi'; printf ' %q' "${PI_ARGV[@]}"; echo
     exit 0
 fi
@@ -374,8 +379,12 @@ print("listed" if sys.argv[1] in ids else "unlisted")
     esac
 else
     [[ -x "$SECURITY" ]] || die "macOS security tool not found at $SECURITY; cannot read keychain item $KEY_ITEM. Pi was not started; nothing was created."
-    # Command substitution: the key travels through a pipe into this shell,
-    # never through an argument list.
+    # Presence check only. Command substitution: the key travels through a
+    # pipe into this shell, never through an argument list, and is dropped
+    # right after. Pi reads it itself (models.json apiKey "!<security> ...",
+    # below), so it is never exported: the shell commands Pi runs for the
+    # worker do not inherit it (LYS-786).
+    [[ "$SECURITY" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "security tool path $SECURITY has characters that cannot go into models.json's key command. Pi was not started; nothing was created."
     KEY="$("$SECURITY" find-generic-password -s "$KEY_ITEM" -w 2>/dev/null)" || KEY=""
     [[ -n "$KEY" ]] || die "keychain item $KEY_ITEM is missing or empty. Store it once with: security add-generic-password -U -a \"\$USER\" -s $KEY_ITEM -w   (paste the key at the prompt). Pi was not started; nothing was created."
 fi
@@ -387,10 +396,14 @@ TMP="$AGENT_DIR/.settings.json.tmp.$$"
 "$SED" "s|@FLEET_PI_EXTENSIONS@|$EXT_DIR|g" "$PROFILE/settings.json" > "$TMP"
 "$MV" -f "$TMP" "$AGENT_DIR/settings.json"
 TMP="$AGENT_DIR/.models.json.tmp.$$"
-"$SED" -e "s|@FLEET_PI_UPSTREAM@|$UPSTREAM|g" -e "s|@FLEET_PI_MODEL@|$MODEL|g" "$PROFILE/models.$PROVIDER.json" > "$TMP"
+# @FLEET_PI_KEY_COMMAND@ (openrouter only): Pi runs this command at request
+# time and reads the key from its stdout; the item name and the tool path are
+# no secret, the key never lands in this file.
+"$SED" -e "s|@FLEET_PI_UPSTREAM@|$UPSTREAM|g" -e "s|@FLEET_PI_MODEL@|$MODEL|g" \
+    -e "s|@FLEET_PI_KEY_COMMAND@|$SECURITY find-generic-password -s $KEY_ITEM -w|g" "$PROFILE/models.$PROVIDER.json" > "$TMP"
 "$MV" -f "$TMP" "$AGENT_DIR/models.json"
 
-# ── environment: scrub, then set; the key only via export (never argv) ──
+# ── environment: scrub, then set; no provider key (Pi reads it itself) ──
 while IFS= read -r v; do
     case "$v" in
         PI_*|CMUX_*|CLAUDECODE|CLAUDE_CODE_*|T3CODE_*|FLEET_DRIVER_CALLER|FLEET_BACKEND|FLEET_REX_TTY|FLEET_ROUTE_*|FLEET_DATA_CLASS) ;;
@@ -411,9 +424,6 @@ fi
 export PI_CODING_AGENT_DIR="$AGENT_DIR"
 export PI_PROGRAM_STATUS=1   # report OSC 7501 to Rex without waiting for the support query
 export PI_OFFLINE=1          # no startup version check / catalog refresh from pi.dev
-if [[ "$PROVIDER" == openrouter ]]; then
-    export OPENROUTER_API_KEY="$KEY"
-fi
 KEY=""
 cd "$WORKTREE"
 exec "$PI_BIN" "${PI_ARGV[@]}"
