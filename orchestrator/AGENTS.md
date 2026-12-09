@@ -101,7 +101,9 @@ many T0–T2 subtasks — re-score each subtask individually.
    `cmux read-screen`. A `T3 VERSION DRIFT`, `HERDR VERSION DRIFT`,
    `REX API DRIFT` or `REX SERVER HAS NO program_status` warning at launch
    means run `bin/t3-bump.sh check` and tell Zach; it does not block the
-   launch. Rex has no version pin (the beta updates daily, LYS-727): a new
+   launch. For `REX API DRIFT` also run `bin/t3-bump.sh rex-verify` (live
+   probe of every driver operation in one throwaway `fleet-verify/…`
+   session; exit 0 = the driver still works) and report its result. Rex has no version pin (the beta updates daily, LYS-727): a new
    Rex version prints nothing, and a server older than its CLI is a single
    `note:` line (restart Rex from the app between dispatches).
    A `WARNING: FLEET KIT IS STALE` at launch (or `--plan`) means the kit
