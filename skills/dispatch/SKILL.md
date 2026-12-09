@@ -101,7 +101,9 @@ scripts so they cannot drift.
    is logged to `~/.local/state/fleet-routing/decisions.log`.
    `bin/codex-audit.sh` runs the same check for OpenAI before it sends a
    diff and refuses restricted work (exit 5); Zach's own review of the diff
-   is then the independent review, recorded at close-out.
+   is then the independent review, recorded at close-out. Each audit
+   decision, allowed or refused, is logged as one `audit` line in the same
+   decision log; a refusal that cannot be logged still exits 5 and says so.
 
    **t3 path** — the script creates the T3 thread (titled
    `{client}/{slug}`) with the spec as the opening turn; T3 cuts the
