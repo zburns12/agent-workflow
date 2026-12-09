@@ -158,7 +158,8 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   `providers.tsv` (provider and key → highest class it may receive, with
   plan, source and checked date) are the data-class policy (LYS-770),
   applied by `bin/fleet-policy.sh` in the launcher and `bin/codex-audit.sh`;
-  every launch decision is appended to
+  every launch decision, and every `bin/codex-audit.sh` decision (an `audit`
+  line, allowed or denied, in the same 14-field format), is appended to
   `${FLEET_ROUTING_LOG:-~/.local/state/fleet-routing/decisions.log}`
 - `computers.md` — the fleet's hosts (role, Tailscale, SSH, specs, T3
   server and version, default backend, tools), the T3 pin and its bump
