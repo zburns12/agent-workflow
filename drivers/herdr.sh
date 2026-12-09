@@ -511,20 +511,42 @@ proc_is_server() {   # proc_is_server PID — its command line is our session's 
     cmdline="$(ps -o command= -p "$1" 2>/dev/null || true)"
     [[ " $cmdline " == *" --session $SESSION server "* ]]
 }
-# write_marker PID — record the server this spawn started. Refuses to record
-# a pid that is not (or no longer) our session's server, e.g. when a racing
-# server won and ours exited.
+# The worker credential block (LYS-786) a server was started with is recorded
+# in its marker as cred=<this version>; a driver-owned server without the
+# current value is refused, never reused (FOLLOWUP-1 #3). Bump the version
+# whenever fleet_worker_cred_env changes what a server must carry.
+HERDR_CRED_VERSION="lys786-v1"
+# write_marker PID GH_DIR — record the server this spawn started, the
+# credential-block version and its GH_CONFIG_DIR. Refuses to record a pid
+# that is not (or no longer) our session's server, e.g. when a racing server
+# won and ours exited.
 write_marker() {
-    local pid="$1" start sock ino tmp
+    local pid="$1" ghd="$2" start sock ino tmp
     [[ "$pid" =~ ^[0-9]+$ ]] && proc_is_server "$pid" || return 1
     start="$(proc_start "$pid")"; sock="$(server_socket)"
     [[ -n "$start" && -n "$sock" ]] || return 1
     ino="$(file_inode "$sock")"; [[ -n "$ino" ]] || return 1
     mkdir -p "$OWN_DIR" || return 1
     tmp="$(mktemp "$OWN_DIR/.marker.XXXXXX")" || return 1
-    printf 'pid=%s\nstart=%s\nsocket=%s\ninode=%s\n' "$pid" "$start" "$sock" "$ino" > "$tmp" \
-        && mv "$tmp" "$OWN_MARKER"
+    printf 'pid=%s\nstart=%s\nsocket=%s\ninode=%s\ncred=%s\nghdir=%s\n' "$pid" "$start" "$sock" "$ino" \
+        "$HERDR_CRED_VERSION" "$ghd" > "$tmp" && mv "$tmp" "$OWN_MARKER"
 }
+# gh_dir_remove PATH — remove a GH_CONFIG_DIR this driver made (FOLLOWUP-1 #6):
+# only an absolute path directly under the absolute OWN_DIR named
+# <session>.gh-config.XXXXXX, a real directory (not a symlink). Anything else
+# is left alone. Never fails the caller.
+gh_dir_remove() {
+    local d="${1:-}" base
+    [[ -n "$d" && "$d" == /* && "$OWN_DIR" == /* && "$OWN_DIR" != / ]] || return 0
+    [[ "${d%/*}" == "$OWN_DIR" ]] || return 0
+    base="${d##*/}"
+    [[ "$base" == "${SESSION}.gh-config."* && "${base#"${SESSION}".gh-config.}" =~ ^[A-Za-z0-9]{6}$ ]] || return 0
+    [[ -d "$d" && ! -L "$d" && "$d" != "${HOME:-/}" ]] || return 0
+    rm -rf -- "${d:?}" 2>/dev/null || echo "warn: could not remove the old worker GH_CONFIG_DIR $d" >&2
+    return 0
+}
+# marker_field NAME — one field of the ownership marker ('' when absent).
+marker_field() { [[ -f "$OWN_MARKER" ]] && sed -n "s/^$1=//p" "$OWN_MARKER" | head -1 || true; }
 # server_owned — 0 when the RUNNING server is the one this driver started.
 # Sets OWN_WHY to the reason when it is not.
 OWN_WHY=""
@@ -551,7 +573,16 @@ server_owned() {
 STARTED_SERVER=0 FOREIGN_SERVER=0
 ensure_server() {
     if [[ "$SERVER_RUNNING" == "true" ]]; then
-        server_owned && return 0
+        if server_owned; then
+            [[ "$(marker_field cred)" == "$HERDR_CRED_VERSION" ]] && return 0
+            {
+                echo "LAUNCH REFUSED: herdr session '$SESSION' runs a server this driver started WITHOUT the current worker credential block ($HERDR_CRED_VERSION, LYS-786): its workers would inherit SSH_AUTH_SOCK and miss the push rewrite."
+                echo "  Nothing was created (no worktree, no workspace, no agent)."
+                echo "  Fix: herdr session stop $SESSION   (ends that session's panes), then re-run the launch — the driver starts"
+                echo "  a clean server with the block."
+            } >&2
+            exit 1
+        fi
         if [[ "${FLEET_HERDR_ALLOW_FOREIGN_SERVER:-}" == "1" ]]; then
             FOREIGN_SERVER=1
             {
@@ -575,9 +606,31 @@ ensure_server() {
     local -a keep=(HOME="$HOME" PATH="${clean_path:-/usr/bin:/bin:/usr/sbin:/sbin}"
                    SHELL="${SHELL:-/bin/zsh}" LANG="${LANG:-en_US.UTF-8}")
     local v
-    for v in USER LOGNAME LC_ALL TMPDIR SSH_AUTH_SOCK XDG_CONFIG_HOME XDG_STATE_HOME HERDR_CONFIG_PATH; do
+    for v in USER LOGNAME LC_ALL TMPDIR XDG_CONFIG_HOME XDG_STATE_HOME HERDR_CONFIG_PATH; do
         [[ -n "${!v:-}" ]] && keep+=("$v=${!v}")
     done
+    # The worker credential block (LYS-786): every pane of this server is a
+    # worker, so the server gets no SSH_AUTH_SOCK (dropped from the list
+    # above) and no GitHub token (never in it), plus GIT_TERMINAL_PROMPT=0, no
+    # git credential helper, every push rewritten to a helper that does not
+    # exist, and an empty private GH_CONFIG_DIR. A driver-owned server without
+    # the current block (marker cred=) is refused above, never reused. The
+    # pane's login shell can still re-export variables from the user's rc files.
+    # One fresh directory per server start, in the driver's own state dir. The
+    # previous driver-started server is stopped (we are starting one), so its
+    # recorded directory goes first (FOLLOWUP-1 #6).
+    gh_dir_remove "$(marker_field ghdir)"
+    local ghd=""
+    if mkdir -p "$OWN_DIR"; then
+        ghd="$(umask 077 && mktemp -d "$OWN_DIR/${SESSION}.gh-config.XXXXXX" 2>/dev/null)" || ghd=""
+        [[ -n "$ghd" ]] && { ghd="$(fleet_worker_gh_dir "$ghd")" || ghd=""; }
+    fi
+    if [[ -z "$ghd" ]]; then
+        echo "error: herdr session '$SESSION': could not create an empty private GH_CONFIG_DIR under $OWN_DIR for the workers. Nothing was created; the server was not started." >&2
+        exit 1
+    fi
+    fleet_worker_cred_env "$ghd"
+    keep+=("${FLEET_WORKER_ENV_SET[@]}")
     dir="$HOME"
     # The whole background subshell gets /dev/null on 0/1/2 and execs the
     # server: nothing may keep launch-worker.sh's stdout pipe (its $(...)
@@ -590,7 +643,8 @@ ensure_server() {
         if "$HERDR_BIN" --session "$SESSION" status --json 2>/dev/null \
             | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin)["server"]["running"] else 1)' 2>/dev/null; then
             SERVER_VERSION="$("$HERDR_BIN" --session "$SESSION" status --json 2>/dev/null | jfields server.version 2>/dev/null || true)"
-            if ! write_marker "$server_pid"; then
+            if ! write_marker "$server_pid" "$ghd"; then
+                gh_dir_remove "$ghd"
                 echo "error: herdr session '$SESSION': a server is running but it is not the one this spawn started (pid $server_pid) — another start raced this one. Nothing else was created; re-run the launch." >&2
                 exit 1
             fi
@@ -598,6 +652,7 @@ ensure_server() {
         fi
         sleep 0.25
     done
+    gh_dir_remove "$ghd"     # the start failed: its directory goes with it
     return 1
 }
 if ! ensure_server; then

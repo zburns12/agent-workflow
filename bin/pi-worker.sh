@@ -40,8 +40,15 @@ set +xv
 #      Every launch rewrites settings.json and models.json; sessions stay.
 #   2. Key (openrouter only): read in THIS process from the keychain item the
 #      route names — only fleet-openrouter-internal or
-#      fleet-openrouter-confidential — and exported to Pi's environment. Never
-#      an argument of any process, never written to a file, never printed.
+#      fleet-openrouter-confidential — as a presence check only, then
+#      dropped. Pi reads the key itself, per request, through models.json
+#      providers.openrouter.apiKey = "!<security> find-generic-password -s
+#      ITEM -w" (Pi 1.7 runs a leading-! value as a command and reads its
+#      stdout). The key is never exported, so the shell commands Pi runs for
+#      the worker do not inherit it (LYS-786). Never an argument of any
+#      process, never written to a file, never printed. Any process of this
+#      user can still run that same `security` command: see LYS-786's
+#      residual-risk report.
 #      An inherited OPENROUTER_API_KEY is never used (the item decides which
 #      key, hence which data class, the worker runs under). lmstudio never
 #      reads the keychain.
@@ -93,21 +100,33 @@ set +xv
 # dir holding anything but nothing or {}; a bad PATH entry or a pi inside the
 # worktree (see above).
 #
-# Scrubbed from Pi's environment: BASH_ENV, ENV, PS4, BASH_XTRACEFD (and
-# SHELLOPTS / BASHOPTS unexported); every PI_* (then this script sets
-# PI_CODING_AGENT_DIR, PI_PROGRAM_STATUS=1 and PI_OFFLINE=1), every CMUX_*,
-# CLAUDECODE / CLAUDE_CODE_* / T3CODE_*, FLEET_DRIVER_CALLER, FLEET_BACKEND,
-# FLEET_REX_TTY, FLEET_ROUTE_*, FLEET_DATA_CLASS, and every provider
-# credential variable (*_API_KEY, *_API_TOKEN, *_AUTH_TOKEN, *_OAUTH_TOKEN,
-# *_SESSION_TOKEN, *_ACCESS_KEY_ID, *_SECRET_ACCESS_KEY, AWS_*, ANTHROPIC_*,
-# OPENAI_*, OPENROUTER_*, AZURE_OPENAI_*, CLOUDFLARE_*, GOOGLE_CLOUD_*,
-# GOOGLE_APPLICATION_CREDENTIALS, AI_GATEWAY_*, HF_TOKEN, GH_TOKEN,
-# GITHUB_TOKEN, COPILOT_GITHUB_TOKEN). Only the openrouter route then exports
-# OPENROUTER_API_KEY.
+# Environment (LYS-786 FOLLOWUP-1 #7). The names are read once with
+# `/usr/bin/env -0`; a name that is not a plain identifier (OPENAI_API_KEY[0],
+# a name containing a newline) cannot be unset and would reach Pi, so the
+# launch is REFUSED (one line, the count) before anything is created.
+# Kept, checked first: GIT_CONFIG_COUNT, GIT_CONFIG_KEY_<n>, GIT_CONFIG_VALUE_<n>,
+# GIT_TERMINAL_PROMPT, GH_CONFIG_DIR (the driver's credential block),
+# FLEET_REX_HOOK, and the proxy variables on the openrouter route.
+# Dropped: every PI_* (then this script sets PI_CODING_AGENT_DIR,
+# PI_PROGRAM_STATUS=1 and PI_OFFLINE=1), CMUX_*, CLAUDECODE, CLAUDE_CODE_*,
+# T3CODE_*, FLEET_DRIVER_CALLER, FLEET_BACKEND, FLEET_REX_TTY, FLEET_ROUTE_*,
+# FLEET_DATA_CLASS; BASH_ENV, ENV, PS4, BASH_XTRACEFD, PROMPT_COMMAND, CDPATH,
+# GLOBIGNORE (SHELLOPTS / BASHOPTS unexported); every *_PROXY on the lmstudio
+# route; and by shape, case-insensitively: any name containing KEY, TOKEN,
+# SECRET, PASSWORD, PASSWD, PASSPHRASE, CREDENTIAL, COOKIE or PRIVATE; any
+# name starting with GH_, GITHUB_, LINEAR_, AWS_, AZURE_, GOOGLE_, GCP_,
+# CLOUDFLARE_, ANTHROPIC_, OPENAI_, OPENROUTER_, HF_, NPM_, PYPI_, TWINE_,
+# DOCKER_, SUPABASE_, VERCEL_, RAILWAY_, STRIPE_, SENTRY_, AI_GATEWAY_; and
+# SSH_AUTH_SOCK, SSH_ASKPASS, GIT_ASKPASS, NETRC, PGPASSWORD, DATABASE_URL.
+# Exported functions lose their export (a function this script defines is
+# kept, only unexported). No provider key is exported on any route (LYS-786).
 # These guard against ACCIDENTAL misconfiguration; they are not a sandbox
 # (patches/pi-rex-migration.md §8 applies to workers too).
 
 set -euo pipefail
+# An inherited GLOBIGNORE / CDPATH / PROMPT_COMMAND would act on THIS script
+# before the scrub (globbing, cd): clear them first (FOLLOWUP-1 #7).
+unset -v GLOBIGNORE CDPATH PROMPT_COMMAND 2>/dev/null || true
 
 # The system tool directories. Literal constants on purpose: nothing in the
 # environment or the arguments can move them. bin/fleet-selftest.sh runs a COPY
@@ -320,7 +339,7 @@ if [[ $PLAN -eq 1 ]]; then
     echo "model: $PROVIDER/$MODEL"
     if [[ "$PROVIDER" == openrouter ]]; then
         echo "openrouter-routing: only [$UPSTREAM], allow_fallbacks false (models.json providers.openrouter.compat.openRouterRouting)"
-        echo "key: macOS keychain item $KEY_ITEM (read at launch, in this process, into Pi's environment only)"
+        echo "key: macOS keychain item $KEY_ITEM (checked at launch; Pi reads it per request through models.json apiKey \"!$SECURITY find-generic-password -s $KEY_ITEM -w\"; never in any environment)"
     else
         echo "lmstudio: $LMSTUDIO_URL, model $MODEL must be listed by GET /models (checked at launch; never started here)"
         echo "key: none (no keychain read, no provider key variable)"
@@ -337,15 +356,25 @@ if [[ $PLAN -eq 1 ]]; then
     echo "package-out: pi-hindsight-memory, pi-cmux, pi-subagents, any MCP server (--no-mcp)"
     echo "context-file: ${CTX:-none in the worktree root} (discovery off: --no-context-files)"
     echo "append-system-prompt: $APPEND_FILE"
-    echo "env-scrub: PI_* CMUX_* CLAUDECODE CLAUDE_CODE_* T3CODE_* FLEET_DRIVER_CALLER FLEET_BACKEND FLEET_REX_TTY FLEET_ROUTE_* FLEET_DATA_CLASS BASH_ENV ENV PS4 BASH_XTRACEFD (SHELLOPTS BASHOPTS unexported) + provider credential variables"
-    KEY_SET=""
-    [[ "$PROVIDER" == openrouter ]] && KEY_SET=" OPENROUTER_API_KEY=<from the keychain>"
-    echo "env-set: PI_CODING_AGENT_DIR=$AGENT_DIR PI_PROGRAM_STATUS=1 PI_OFFLINE=1$KEY_SET"
+    echo "env-scrub: PI_* CMUX_* CLAUDECODE CLAUDE_CODE_* T3CODE_* FLEET_DRIVER_CALLER FLEET_BACKEND FLEET_REX_TTY FLEET_ROUTE_* FLEET_DATA_CLASS BASH_ENV ENV PS4 BASH_XTRACEFD PROMPT_COMMAND CDPATH GLOBIGNORE (SHELLOPTS BASHOPTS unexported, exported functions unexported) + credentials by shape (*KEY* *TOKEN* *SECRET* *PASSWORD* *PASSWD* *PASSPHRASE* *CREDENTIAL* *COOKIE* *PRIVATE*, GH_ GITHUB_ LINEAR_ AWS_ … prefixes, SSH_AUTH_SOCK …); kept: GIT_CONFIG_* GIT_TERMINAL_PROMPT GH_CONFIG_DIR FLEET_REX_HOOK; a non-identifier name refuses the launch"
+    echo "env-set: PI_CODING_AGENT_DIR=$AGENT_DIR PI_PROGRAM_STATUS=1 PI_OFFLINE=1 (no provider key: LYS-786)"
     printf 'pi-argv: pi'; printf ' %q' "${PI_ARGV[@]}"; echo
     exit 0
 fi
 
 # ── real launch: every check before anything is created ──
+# The environment's names, one read (FOLLOWUP-1 #7): refuse a name that is
+# not a plain identifier; exported functions are handled at the scrub.
+ENV_NAMES=() ENV_BAD=0
+while IFS= read -r -d '' entry; do
+    if [[ "$entry" != *=* ]]; then ENV_BAD=$(( ENV_BAD + 1 )); continue; fi
+    name="${entry%%=*}"
+    case "$name" in BASH_FUNC_*%%|BASH_FUNC_*'()') continue ;; esac
+    if [[ "$name" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then ENV_NAMES+=("$name"); else ENV_BAD=$(( ENV_BAD + 1 )); fi
+done < <(/usr/bin/env -0)
+entry="" name=""
+[[ $ENV_BAD -eq 0 ]] || refuse "$ENV_BAD environment variable name(s) are not plain identifiers (they cannot be unset and would reach Pi); launch from a clean environment. Pi was not started; nothing was created."
+[[ ${#ENV_NAMES[@]} -gt 0 ]] || die "could not read the environment (/usr/bin/env -0). Pi was not started; nothing was created."
 [[ $PI_FOUND -eq 1 ]] || die "pi not found on PATH (npm i -g @earendil-works/pi-coding-agent). Nothing was created."
 for p in "${PACKAGES_IN[@]}"; do
     [[ -d "$EXT_DIR/$p" ]] || die "extension package $EXT_DIR/$p not found (set FLEET_PI_EXTENSIONS). Pi was not started; nothing was created."
@@ -374,8 +403,12 @@ print("listed" if sys.argv[1] in ids else "unlisted")
     esac
 else
     [[ -x "$SECURITY" ]] || die "macOS security tool not found at $SECURITY; cannot read keychain item $KEY_ITEM. Pi was not started; nothing was created."
-    # Command substitution: the key travels through a pipe into this shell,
-    # never through an argument list.
+    # Presence check only. Command substitution: the key travels through a
+    # pipe into this shell, never through an argument list, and is dropped
+    # right after. Pi reads it itself (models.json apiKey "!<security> ...",
+    # below), so it is never exported: the shell commands Pi runs for the
+    # worker do not inherit it (LYS-786).
+    [[ "$SECURITY" =~ ^/[A-Za-z0-9._/-]+$ ]] || die "security tool path $SECURITY has characters that cannot go into models.json's key command. Pi was not started; nothing was created."
     KEY="$("$SECURITY" find-generic-password -s "$KEY_ITEM" -w 2>/dev/null)" || KEY=""
     [[ -n "$KEY" ]] || die "keychain item $KEY_ITEM is missing or empty. Store it once with: security add-generic-password -U -a \"\$USER\" -s $KEY_ITEM -w   (paste the key at the prompt). Pi was not started; nothing was created."
 fi
@@ -387,22 +420,39 @@ TMP="$AGENT_DIR/.settings.json.tmp.$$"
 "$SED" "s|@FLEET_PI_EXTENSIONS@|$EXT_DIR|g" "$PROFILE/settings.json" > "$TMP"
 "$MV" -f "$TMP" "$AGENT_DIR/settings.json"
 TMP="$AGENT_DIR/.models.json.tmp.$$"
-"$SED" -e "s|@FLEET_PI_UPSTREAM@|$UPSTREAM|g" -e "s|@FLEET_PI_MODEL@|$MODEL|g" "$PROFILE/models.$PROVIDER.json" > "$TMP"
+# @FLEET_PI_KEY_COMMAND@ (openrouter only): Pi runs this command at request
+# time and reads the key from its stdout; the item name and the tool path are
+# no secret, the key never lands in this file.
+"$SED" -e "s|@FLEET_PI_UPSTREAM@|$UPSTREAM|g" -e "s|@FLEET_PI_MODEL@|$MODEL|g" \
+    -e "s|@FLEET_PI_KEY_COMMAND@|$SECURITY find-generic-password -s $KEY_ITEM -w|g" "$PROFILE/models.$PROVIDER.json" > "$TMP"
 "$MV" -f "$TMP" "$AGENT_DIR/models.json"
 
-# ── environment: scrub, then set; the key only via export (never argv) ──
-while IFS= read -r v; do
-    case "$v" in
-        PI_*|CMUX_*|CLAUDECODE|CLAUDE_CODE_*|T3CODE_*|FLEET_DRIVER_CALLER|FLEET_BACKEND|FLEET_REX_TTY|FLEET_ROUTE_*|FLEET_DATA_CLASS) ;;
-        *_API_KEY|*_API_TOKEN|*_AUTH_TOKEN|*_OAUTH_TOKEN|*_SESSION_TOKEN|*_ACCESS_KEY_ID|*_SECRET_ACCESS_KEY) ;;
-        AWS_*|ANTHROPIC_*|OPENAI_*|OPENROUTER_*|AZURE_OPENAI_*|CLOUDFLARE_*|GOOGLE_CLOUD_*|GOOGLE_APPLICATION_CREDENTIALS) ;;
-        AI_GATEWAY_*|HF_TOKEN|GH_TOKEN|GITHUB_TOKEN|COPILOT_GITHUB_TOKEN) ;;
-        BASH_ENV|ENV|PS4|BASH_XTRACEFD) ;;
-        *_PROXY|*_proxy) [[ "$PROVIDER" == lmstudio ]] || continue ;;
-        *) continue ;;
+# ── environment: scrub, then set; no provider key (Pi reads it itself) ──
+# scrub_drop NAME — 0 when NAME must not reach Pi (rules: header).
+scrub_drop() {
+    local rc=1
+    shopt -s nocasematch
+    case "$1" in
+        GIT_CONFIG_COUNT|GIT_CONFIG_KEY_[0-9]*|GIT_CONFIG_VALUE_[0-9]*|GIT_TERMINAL_PROMPT|GH_CONFIG_DIR|FLEET_REX_HOOK) ;;
+        PI_*|CMUX_*|CLAUDECODE|CLAUDE_CODE_*|T3CODE_*|FLEET_DRIVER_CALLER|FLEET_BACKEND|FLEET_REX_TTY|FLEET_ROUTE_*|FLEET_DATA_CLASS) rc=0 ;;
+        BASH_ENV|ENV|PS4|BASH_XTRACEFD|PROMPT_COMMAND|CDPATH|GLOBIGNORE) rc=0 ;;
+        *_PROXY) [[ "$PROVIDER" == lmstudio ]] && rc=0 ;;
+        *KEY*|*TOKEN*|*SECRET*|*PASSWORD*|*PASSWD*|*PASSPHRASE*|*CREDENTIAL*|*COOKIE*|*PRIVATE*) rc=0 ;;
+        GH_*|GITHUB_*|LINEAR_*|AWS_*|AZURE_*|GOOGLE_*|GCP_*|CLOUDFLARE_*|ANTHROPIC_*|OPENAI_*|OPENROUTER_*|HF_*) rc=0 ;;
+        NPM_*|PYPI_*|TWINE_*|DOCKER_*|SUPABASE_*|VERCEL_*|RAILWAY_*|STRIPE_*|SENTRY_*|AI_GATEWAY_*) rc=0 ;;
+        SSH_AUTH_SOCK|SSH_ASKPASS|GIT_ASKPASS|NETRC|DATABASE_URL) rc=0 ;;   # PGPASSWORD: *PASSWORD* above
     esac
-    unset "$v" 2>/dev/null || true
-done < <(compgen -e)
+    shopt -u nocasematch
+    return $rc
+}
+for v in "${ENV_NAMES[@]}"; do
+    if scrub_drop "$v"; then unset "$v" 2>/dev/null || true; fi
+done
+# Exported functions: drop the export, keep the function.
+while read -r _ fattr fname; do
+    # shellcheck disable=SC2163  # the function NAMED by $fname is unexported, by design
+    if [[ "$fattr" == *x* && -n "$fname" ]]; then export -n -f "$fname" 2>/dev/null || true; fi
+done < <(declare -F)
 # SHELLOPTS / BASHOPTS are readonly in bash: drop the export instead.
 export -n SHELLOPTS BASHOPTS 2>/dev/null || true
 if [[ "$PROVIDER" == lmstudio ]]; then
@@ -411,9 +461,6 @@ fi
 export PI_CODING_AGENT_DIR="$AGENT_DIR"
 export PI_PROGRAM_STATUS=1   # report OSC 7501 to Rex without waiting for the support query
 export PI_OFFLINE=1          # no startup version check / catalog refresh from pi.dev
-if [[ "$PROVIDER" == openrouter ]]; then
-    export OPENROUTER_API_KEY="$KEY"
-fi
 KEY=""
 cd "$WORKTREE"
 exec "$PI_BIN" "${PI_ARGV[@]}"

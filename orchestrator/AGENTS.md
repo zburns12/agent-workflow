@@ -146,16 +146,24 @@ many T0–T2 subtasks — re-score each subtask individually.
    not name a session this driver launched — never hand-build a handle.
    `kill` closes the worker's block, not blocks others added to its session.
    Pi workers (T0, T1, T1C; LYS-771) launch only on the Rex backend, the
-   same way: Rex runs `bin/pi-worker.sh`, which pins the model, reads the
-   OpenRouter key from the route's keychain item inside the worker (T1/T1C,
-   upstream pinned, no fallbacks) or requires LM Studio to answer on
+   same way: Rex runs `bin/pi-worker.sh`, which pins the model, has Pi read
+   the OpenRouter key from the route's keychain item itself, never through
+   an environment variable (T1/T1C, upstream pinned, no fallbacks; LYS-786)
+   or requires LM Studio to answer on
    `127.0.0.1:1234` with the model loaded (T0; it never starts LM Studio).
    T0 keeps model inference on this Mac, but a Pi worker's own shell
    commands still have network access, so "restricted" is not enforced
    against what the worker itself runs.
    Pi reports its own OSC 7501 status, so `state` reads as for claude.
-   Pi has no permission prompts and nothing denies a push: verify the
-   branch was not pushed. A launch that fails with an LM Studio or
+   Pi has no permission prompts. Since LYS-786 every worker (claude, codex,
+   pi) starts without push credentials (no ssh-agent socket, no GitHub
+   token, no git credential helper, an empty `gh` config) and in a worktree
+   whose git config refuses every push; you push from the repo's main
+   checkout (the dispatch skill's Permission posture has the command).
+   These controls stop a push the model decides on, not a worker looking
+   for credentials, so still verify the branch was not pushed. Pi workers
+   take supervised internal work only; unattended client execution waits
+   for stronger isolation approved by Zach. A launch that fails with an LM Studio or
    missing-keychain-item line is Zach's to fix; record it and stop.
 3. Verify — when a worker reports done (or its thread goes idle), run the
    repo's gates.sh in the worktree yourself. Trust the worker's claim of

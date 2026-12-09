@@ -202,8 +202,11 @@ scripts so they cannot drift.
    `~/.local/state/fleet-pi-worker/{client}/{slug}` and execs `pi` with the
    pinned model, no MCP and no skills. The `model:` line reads
    `pi/<provider>/<model> (…)`. T1/T1C go to OpenRouter pinned to the
-   route's upstream only (`allow_fallbacks: false`); the key is read from
-   the route's keychain item INSIDE the worker. T0 goes to LM Studio on
+   route's upstream only (`allow_fallbacks: false`); Pi reads the key from
+   the route's keychain item itself, per request (`models.json` `apiKey`
+   command), so it is in no environment and the worker's shell commands do
+   not inherit it (LYS-786); they can still run that `security` command
+   themselves. T0 goes to LM Studio on
    `127.0.0.1:1234` with no key and no proxy. T0 keeps model inference on
    this Mac, but a Pi worker's own shell commands still have network
    access, so "restricted" is not enforced against what the worker itself
@@ -212,8 +215,12 @@ scripts so they cannot drift.
    verify as always) or `working`. It reads `blocked` also when Pi reports
    an error that stopped the run. A Pi worker has no permission prompts
    (Pi has no permission mode), so `blocked` never means a command waits
-   for approval, and nothing stops it from pushing: verify that the branch
-   was not pushed. Launch failures where `pi` never started (the process
+   for approval. Pushing is refused by the LYS-786 controls (credential
+   block and worktree push block, see Permission posture), which stop a
+   push the model decides on but not a worker looking for credentials:
+   verify that the branch was not pushed. Pi workers take supervised
+   internal work only; unattended client execution waits for stronger
+   isolation that Zach approves. Launch failures where `pi` never started (the process
    exited; the screen tail shows a `pi-worker:` line):
    `LM Studio is not answering … lms server start` → Zach starts LM Studio
    (and loads the model) — never you; `does not list model` → the model is
@@ -253,6 +260,38 @@ scripts so they cannot drift.
    - Tier-C repos only: full-access (`T3_RUNTIME_MODE=full-access` on t3,
      `bypassPermissions` on cmux) is acceptable if Zach has approved it for
      that repo.
+   - Push restrictions (LYS-786), for every harness (claude, codex, pi), on
+     top of the repo's deny rules. (1) Credentials: the rex and herdr
+     drivers start the worker with no `SSH_AUTH_SOCK`, `GH_TOKEN`,
+     `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GIT_ASKPASS` or `SSH_ASKPASS`,
+     with `GIT_TERMINAL_PROMPT=0`, an empty git credential helper, every push
+     rewritten to a helper that does not exist, and `GH_CONFIG_DIR` an empty
+     private directory. (2) The worktree: `bin/dispatch.sh` (rex, herdr,
+     cmux) sets, in the worktree's own git config outside the worktree,
+     `url.fleet-worker-push-refused::.pushInsteadOf ""` and a `pre-push`
+     hook that refuses; the repo's other hooks still run, and the main
+     checkout's config gains only `extensions.worktreeConfig = true`. A
+     worker's `git push` fails locally with `remote-fleet-worker-push-refused`
+     or `fleet: push refused`. t3code worktrees are cut by the T3 server:
+     only the repo's deny rules apply there. (3) You push from the repo's
+     main checkout, where none of this applies, with exactly:
+     `git -C "$REPO" push origin "refs/heads/$BRANCH:refs/heads/$BRANCH"`
+     (no `-u`: the branch keeps no upstream), then
+     `gh pr create --draft --head "$BRANCH"` from `$REPO`. Never run the
+     push inside the worker's worktree, and never remove the block to push.
+     These controls stop a worker that pushes because its model decided
+     to; they do not stop one that goes looking for credentials (`~/.ssh`
+     keys, the `osxkeychain` helper run by hand, `~/.config/gh`, this
+     kit's own files), edits git config outside its worktree, adds a
+     `pushurl` itself, or runs `git send-pack`, which uses neither the URL
+     rewrite nor the hook and works over ssh with the unencrypted
+     `~/.ssh` key. `bin/dispatch.sh` refuses to cut a worktree in a repo
+     whose remotes already set a `pushurl`. So you
+     still verify the branch was not pushed (`git ls-remote origin
+     "refs/heads/$BRANCH"` is empty) before your own push.
+     `bin/fleet-gh-token.sh` (a one-hour GitHub App installation token) is
+     built but NOT live until the App exists (LYS-796); this push step
+     does not use it yet.
    - A worker that stalls on a permission prompt is a *needs-input* event,
      not a failure: it shows on the T3 thread (and phone) or in the cmux
      sidebar (and phone); Zach approves or denies. If a stall reveals a

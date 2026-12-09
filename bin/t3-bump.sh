@@ -867,12 +867,19 @@ print(" ".join(x for x in sys.argv[1].split() if x not in have))' "$REX_API_METH
     # launch wrapper is the driver's, byte for byte, so FLEET_REX_TTY and
     # FLEET_REX_HOOK reach the script exactly as they reach claude's hooks.
     local hook="$KIT_ROOT/drivers/rex-status.sh"
+    # The worker credential block too (LYS-786), with its GH_CONFIG_DIR inside
+    # the probe's temp dir so cleanup removes it.
+    if ! ( umask 077 && mkdir "$PV_TMP/gh-config" ) 2>/dev/null; then
+        pv_fail session.create "could not create the probe's empty GH_CONFIG_DIR $PV_TMP/gh-config"
+        pv_skip_rest "no GH_CONFIG_DIR"; pv_end; return 1
+    fi
+    fleet_worker_cred_env "$PV_TMP/gh-config"
     PV_NEW_TRIED=1
     pv_rx new "$PV_LABEL" -c "$PV_TMP/cwd" --keep-open --json -- \
         /usr/bin/env -u CLAUDECODE -u CLAUDE_CODE_ENTRYPOINT -u CLAUDE_CODE_SSE_PORT \
         -u CMUX_WORKSPACE_ID -u CMUX_SURFACE_ID -u CMUX_SOCKET_PATH -u T3CODE_THREADS_TOKEN \
-        -u FLEET_DRIVER_CALLER -u FLEET_BACKEND -u FLEET_REX_TTY \
-        "FLEET_REX_HOOK=$hook" CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 \
+        -u FLEET_DRIVER_CALLER -u FLEET_BACKEND -u FLEET_REX_TTY "${FLEET_WORKER_ENV_UNSET[@]}" \
+        "FLEET_REX_HOOK=$hook" CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1 "${FLEET_WORKER_ENV_SET[@]}" \
         /bin/sh -c 'FLEET_REX_TTY="$(tty 2>/dev/null)" || FLEET_REX_TTY=; export FLEET_REX_TTY; exec "$@"' \
         fleet-rex-worker /bin/sh -c "$REX_VERIFY_SCRIPT" fleet-verify-probe "$nonce"
     if [[ $PV_RC -ne 0 ]]; then
