@@ -20,10 +20,21 @@ set +xv
 # Inputs:
 #   - private key: macOS keychain item `fleet-github-app-key` (the App's PEM
 #     private key), read INSIDE this script by command substitution. `security`
-#     prints a multi-line secret as hex; both forms are accepted.
-#     Store it once with (the key is in that one command's arguments while it
-#     runs; do it in your own terminal, not from an agent):
-#       security add-generic-password -U -a "$USER" -s fleet-github-app-key -w "$(cat app.private-key.pem)"
+#     prints a multi-line secret as hex; both forms (PEM text, or the PEM as
+#     one line of hex) are accepted. Store it once, in your own terminal, never
+#     through an agent, in ONE of these ways:
+#       a. security add-generic-password -U -a "$USER" -s fleet-github-app-key -w "$(cat app.private-key.pem)"
+#          WARNING: the key is in that command's ARGUMENTS while it runs
+#          (visible to `ps` for any process of this user for that moment).
+#       b. security add-generic-password -U -a "$USER" -s fleet-github-app-key -w
+#          and paste the single-line hex form at the prompt
+#          (xxd -p app.private-key.pem | tr -d '\n' | pbcopy). Caution: a
+#          terminal line takes at most 1024 bytes and a 2048-bit key is ~3.4k
+#          hex characters, so the paste may be cut; check with this script,
+#          which refuses a cut key with one line.
+#       c. Keychain Access > New Password Item (name fleet-github-app-key,
+#          account = your user), paste the hex form. The first read by
+#          `security` then asks for permission; choose Always Allow.
 #   - App ID and installation ID: bin/fleet-gh-token.conf (not secret), lines
 #     `app_id=<digits>` and `installation_id=<digits>`;
 #     FLEET_GH_TOKEN_CONFIG names another file.
@@ -34,6 +45,14 @@ set +xv
 # minutes) reaches curl on its stdin as a header (`-H @-`), never in argv.
 # Output: the token on stdout and nothing else; any refusal is one line on
 # stderr, exit 1 (exit 2 for a usage error).
+
+# Every variable this script assigns is unset here, before first use: an
+# inherited export of the same name (KEY, JWT, …) would otherwise keep its
+# export attribute, and the key or the JWT would reach every child's
+# environment (FOLLOWUP-1 #4). A read-only one cannot be cleared: refuse.
+unset -v KEY JWT TOKEN RESP SIG SIGNING_INPUT HEADER PAYLOAD NOW APP_ID INSTALLATION_ID \
+    CONF CONF_TEXT SELF KIT_ROOT KEY_ITEM API TOOL_USR SECURITY OPENSSL CURL PYTHON3 RUN PEM esc i t rc 2>/dev/null \
+    || { echo "fleet-gh-token: a variable this script uses is read-only in the calling environment; refusing" >&2; exit 1; }
 
 set -euo pipefail
 
@@ -51,19 +70,22 @@ KIT_ROOT="$(cd "${SELF%/*}/.." && pwd -P)"
 CONF="${FLEET_GH_TOKEN_CONFIG:-$KIT_ROOT/bin/fleet-gh-token.conf}"
 
 refuse() { echo "fleet-gh-token: $*" >&2; exit 1; }
+# RUN — every child process runs with an explicit minimal environment, never
+# this shell's exports (second layer behind the unset above).
+RUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=${HOME:-/}")
 
 case "${1:-}" in
     "") ;;
-    -h|--help) sed -n '9,36p' "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) "${RUN[@]}" sed -n '9,47p' "$SELF" | "${RUN[@]}" sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "fleet-gh-token: takes no arguments (usage: fleet-gh-token.sh)" >&2; exit 2 ;;
 esac
 
 # ── config: one read of the file, every field validated before the keychain ──
 [[ -f "$CONF" && ! -L "$CONF" ]] || refuse "config file $CONF is missing (needs app_id=<digits> and installation_id=<digits>)"
-CONF_TEXT="$(cat -- "$CONF" 2>/dev/null)" || refuse "config file $CONF cannot be read"
+CONF_TEXT="$("${RUN[@]}" cat -- "$CONF" 2>/dev/null)" || refuse "config file $CONF cannot be read"
 conf_field() {   # conf_field NAME — the last NAME=value line's value, digits only
     local v
-    v="$(printf '%s\n' "$CONF_TEXT" | sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\\([^[:space:]#]*\\).*$/\\1/p" | tail -1)"
+    v="$(printf '%s\n' "$CONF_TEXT" | "${RUN[@]}" sed -n "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\\([^[:space:]#]*\\).*$/\\1/p" | "${RUN[@]}" tail -1)"
     [[ -n "$v" ]] || return 1
     [[ "$v" =~ ^[1-9][0-9]{0,18}$ ]] || return 2
     printf '%s' "$v"
@@ -78,7 +100,7 @@ for t in "$SECURITY" "$OPENSSL" "$CURL" "$PYTHON3"; do
 done
 
 # ── the key: command substitution (a pipe into this shell), never argv ──
-KEY="$("$SECURITY" find-generic-password -s "$KEY_ITEM" -w 2>/dev/null)" || KEY=""
+KEY="$("${RUN[@]}" "$SECURITY" find-generic-password -s "$KEY_ITEM" -w 2>/dev/null)" || KEY=""
 [[ -n "$KEY" ]] || refuse "keychain item $KEY_ITEM is missing or empty (see the header of $SELF for how to store the App's private key)"
 if [[ "$KEY" != *"-----BEGIN"* ]]; then
     # `security -w` prints a secret that contains a newline as hex. Decode with
@@ -89,29 +111,29 @@ if [[ "$KEY" != *"-----BEGIN"* ]]; then
     printf -v KEY '%b' "$esc"
     esc=""
 fi
-[[ "$KEY" == *"-----BEGIN"*"PRIVATE KEY-----"* ]] || { KEY=""; refuse "keychain item $KEY_ITEM does not hold a PEM private key"; }
+[[ "$KEY" == *"-----BEGIN"*"PRIVATE KEY-----"*"-----END"*"PRIVATE KEY-----"* ]] || { KEY=""; refuse "keychain item $KEY_ITEM does not hold a PEM private key"; }
 
 # ── JWT (RS256): iat 60 s back for clock skew, exp 9 minutes ahead ──
-b64url() { "$PYTHON3" -c 'import base64,sys; sys.stdout.write(base64.urlsafe_b64encode(sys.stdin.buffer.read()).decode().rstrip("="))'; }
-NOW="$(/bin/date +%s)"
+b64url() { "${RUN[@]}" "$PYTHON3" -c 'import base64,sys; sys.stdout.write(base64.urlsafe_b64encode(sys.stdin.buffer.read()).decode().rstrip("="))'; }
+NOW="$("${RUN[@]}" /bin/date +%s)"
 [[ "$NOW" =~ ^[0-9]+$ ]] || { KEY=""; refuse "cannot read the clock"; }
 HEADER="$(printf '%s' '{"alg":"RS256","typ":"JWT"}' | b64url)" || { KEY=""; refuse "cannot encode the JWT header"; }
 PAYLOAD="$(printf '{"iat":%s,"exp":%s,"iss":"%s"}' "$(( NOW - 60 ))" "$(( NOW + 540 ))" "$APP_ID" | b64url)" \
     || { KEY=""; refuse "cannot encode the JWT payload"; }
 SIGNING_INPUT="$HEADER.$PAYLOAD"
 # printf is a builtin: the key goes from this shell straight into openssl's stdin.
-SIG="$(printf '%s\n' "$KEY" | "$OPENSSL" dgst -sha256 -sign /dev/stdin <(printf '%s' "$SIGNING_INPUT") 2>/dev/null | b64url)" || SIG=""
+SIG="$(printf '%s\n' "$KEY" | "${RUN[@]}" "$OPENSSL" dgst -sha256 -sign /dev/stdin <(printf '%s' "$SIGNING_INPUT") 2>/dev/null | b64url)" || SIG=""
 KEY=""
 [[ -n "$SIG" ]] || refuse "openssl could not sign the JWT with keychain item $KEY_ITEM (not an RSA private key?)"
 JWT="$SIGNING_INPUT.$SIG"
 
 # ── installation token: the JWT as a header on curl's stdin ──
 RESP="$(printf 'Authorization: Bearer %s\nAccept: application/vnd.github+json\nX-GitHub-Api-Version: 2022-11-28\n' "$JWT" \
-    | "$CURL" -sS --max-time 30 -X POST -H @- "$API/app/installations/$INSTALLATION_ID/access_tokens" 2>/dev/null)" || {
+    | "${RUN[@]}" "$CURL" -q -sS --max-time 30 -X POST -H @- "$API/app/installations/$INSTALLATION_ID/access_tokens" 2>/dev/null)" || {
     JWT=""; refuse "the GitHub API call failed (POST /app/installations/$INSTALLATION_ID/access_tokens; network or curl error)"
 }
 JWT=""
-TOKEN="$(printf '%s' "$RESP" | "$PYTHON3" -c '
+TOKEN="$(printf '%s' "$RESP" | "${RUN[@]}" "$PYTHON3" -c '
 import json, sys
 try:
     d = json.load(sys.stdin)

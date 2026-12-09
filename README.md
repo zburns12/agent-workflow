@@ -96,7 +96,10 @@ from the main checkout with `git -C "$REPO" push origin
 posture). Pi reads its OpenRouter key itself, so the worker's shell
 commands do not inherit it. These controls stop a worker that pushes
 because its model decided to. They do not stop a worker that goes looking
-for credentials (`~/.ssh` keys, the keychain, `~/.config/gh`), so the
+for credentials (`~/.ssh` keys, the keychain, `~/.config/gh`), sets a
+`pushurl` itself, or runs `git send-pack` (no URL rewrite, no hook; it works
+over ssh with the unencrypted `~/.ssh` key); `dispatch.sh` refuses a repo
+whose remotes already set a `pushurl`. So the
 orchestrator still checks that the branch was not pushed, Pi workers take
 supervised internal work only, and unattended client work waits for
 stronger isolation (LYS-786 report). t3code worktrees are cut by the T3

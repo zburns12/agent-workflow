@@ -258,7 +258,11 @@ scripts so they cannot drift.
      These controls stop a worker that pushes because its model decided
      to; they do not stop one that goes looking for credentials (`~/.ssh`
      keys, the `osxkeychain` helper run by hand, `~/.config/gh`, this
-     kit's own files) or edits git config outside its worktree. So you
+     kit's own files), edits git config outside its worktree, adds a
+     `pushurl` itself, or runs `git send-pack`, which uses neither the URL
+     rewrite nor the hook and works over ssh with the unencrypted
+     `~/.ssh` key. `bin/dispatch.sh` refuses to cut a worktree in a repo
+     whose remotes already set a `pushurl`. So you
      still verify the branch was not pushed (`git ls-remote origin
      "refs/heads/$BRANCH"` is empty) before your own push.
      `bin/fleet-gh-token.sh` (a one-hour GitHub App installation token) is

@@ -5171,6 +5171,7 @@ KC26_SHA="$(printf '%s\n' "$(cat "$TS26/fleet-github-app-key")" | shasum | cut -
 cat > "$TT26/security" <<EOF
 #!/bin/sh
 echo "\$*" >> "$TR26/security-calls"
+/usr/bin/env > "$TR26/security-env"
 [ "\$1" = find-generic-password ] && [ "\$2" = -s ] && [ -f "$TS26/\$3" ] || exit 44
 if [ -f "$TR26/hex" ]; then /usr/bin/xxd -p "$TS26/\$3" | /usr/bin/tr -d '\n'; echo; else cat "$TS26/\$3"; echo; fi
 EOF
@@ -5225,7 +5226,7 @@ hdr = open(sys.argv[2]).read()
 sig = base64.urlsafe_b64encode(b"FAKE-SIGNATURE-BYTES").decode().rstrip("=")
 assert "Authorization: Bearer %s.%s\n" % (si, sig) in hdr, hdr
 PY
-    [[ "$(tr '\n' ' ' < "$TR26/curl-argv")" == "-sS --max-time 30 -X POST -H @- https://api.github.com/app/installations/9090/access_tokens " ]] \
+    [[ "$(tr '\n' ' ' < "$TR26/curl-argv")" == "-q -sS --max-time 30 -X POST -H @- https://api.github.com/app/installations/9090/access_tokens " ]] \
         || fail "26: curl argv (the JWT must not be an argument): $(cat "$TR26/curl-argv")"
     if grep -qF -- "$KC26" "$TR26/openssl-argv" "$TR26/ps" "$TR26/openssl-env" "$TR26/curl-env" "$TR26/curl-argv" "$TR26/curl-stdin" "$WORK/tok26.out" "$WORK/tok26.err"; then
         fail "26: ($form) the private key appeared in an argument, ps, a child's environment, curl's input or the output"
@@ -5288,5 +5289,141 @@ if [[ -f "$KIT_ROOT/README.md" ]]; then
     grep -q 'fleet-gh-token.sh' "$KIT_ROOT/README.md" && grep -q 'LYS-786' "$KIT_ROOT/README.md" || fail "26: README lacks the fleet-gh-token.sh entry / worker-restriction text"
 fi
 ok "dispatch skill, orchestrator/AGENTS.md and README state the controls, the not-pushed check, the Pi limit and what the controls do not stop"
+
+# ── FOLLOWUP-1 (each check fails on 278de5e) ──
+# F1. a repo whose remote sets an explicit pushurl is refused at the cut
+REPO26P="$WORK/scratch-repo-26p"
+make_scratch_repo "$REPO26P"
+git -C "$REPO26P" remote add origin "$ORIGIN26"
+git -C "$REPO26P" fetch -q origin
+git -C "$REPO26P" remote set-head origin --auto >/dev/null
+git -C "$REPO26P" remote set-url --add --push origin "$ORIGIN26"
+rc=0; env HOME="$H26" "$SB26/bin/dispatch.sh" "$REPO26P" selftest pushurl26 >"$WORK/d26p.out" 2>"$WORK/d26p.err" || rc=$?
+[[ $rc -eq 1 && ! -s "$WORK/d26p.out" && "$(wc -l < "$WORK/d26p.err" | tr -d ' ')" == 1 ]] \
+    && grep -q "remote(s) origin .*explicit pushurl" "$WORK/d26p.err" || fail "26 F1: pushurl repo -> exit $rc: $(cat "$WORK/d26p.out" "$WORK/d26p.err")"
+if git -C "$REPO26P" show-ref --verify --quiet refs/heads/agent/selftest-pushurl26 || [[ -e "$H26/code/.worktrees/selftest/pushurl26" ]]; then
+    fail "26 F1: the refused cut created a branch or worktree"
+fi
+[[ -z "$(git -C "$REPO26P" config --local --get extensions.worktreeConfig || true)" ]] || fail "26 F1: the refused cut changed the repo's config"
+ok "F1: dispatch.sh refuses a repo whose remote has an explicit pushurl (one line naming the remote and why), before any branch, worktree or config change"
+
+# F5. a global core.hooksPath still applies in a dispatched worktree
+mkdir -p "$WORK/globalhooks26"
+printf '#!/bin/sh\necho "global-hook-26 rejects" >&2\nexit 1\n' > "$WORK/globalhooks26/pre-commit"
+chmod +x "$WORK/globalhooks26/pre-commit"
+printf '[core]\n\thooksPath = %s\n' "$WORK/globalhooks26" > "$WORK/gitglobal26"
+rc=0; ( export GIT_CONFIG_GLOBAL="$WORK/gitglobal26"; g26 "$WT26B" commit -q --allow-empty -m "f5" ) >"$WORK/f5.out" 2>&1 || rc=$?
+[[ $rc -ne 0 ]] && grep -q "global-hook-26 rejects" "$WORK/f5.out" || fail "26 F5: a global hooksPath pre-commit that rejects did not reject in the worktree (exit $rc): $(cat "$WORK/f5.out")"
+rc=0; ( export GIT_CONFIG_GLOBAL=/dev/null; g26 "$WT26B" commit -q --allow-empty -m "f5 ok" ) >"$WORK/f5.out" 2>&1 || rc=$?
+[[ $rc -eq 0 ]] || fail "26 F5: commit without the global hook failed: $(cat "$WORK/f5.out")"
+ok "F5: the hook delegate resolves core.hooksPath local > global > system > <common>/hooks — a rejecting global pre-commit still rejects a commit in a dispatched worktree"
+
+# F3 / F6. herdr: a driver-owned server without the current credential block is
+# refused; recorded GH_CONFIG_DIRs are removed once their server is gone and
+# when a start fails.
+HWRAP26B="$WORK/herdrwrap26b"; mkdir -p "$HWRAP26B"
+printf '#!/bin/bash\ncase " $* " in *" server "*) [ -e "%s/herdr-noserver26" ] && exit 1 ;; esac\nexec "%s/herdr" "$@"\n' "$WORK" "$HBIN" > "$HWRAP26B/herdr"
+chmod +x "$HWRAP26B/herdr"
+h26b() {   # h26b SLUG — a herdr spawn in session fleet-selftest26b
+    hrun env PATH="$HWRAP26B:$HBIN:$PATH" FLEET_HERDR_SESSION=fleet-selftest26b FLEET_BACKEND=herdr \
+        "$SB5/bin/launch-worker.sh" --client selftest --task-slug "$1" --tier T3 --spec "$SPEC" --repo "$HREPO"
+}
+M26="$WORK/herdr-own/fleet-selftest26b.server"
+stop26b() {   # stop the fake server of fleet-selftest26b and wait for it to exit
+    local pid; pid="$(sed -n 's/^pid=//p' "$M26" 2>/dev/null)"
+    rm -f "$HSTUB/running-fleet-selftest26b"
+    for _ in $(seq 1 50); do [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+}
+rc=0; h26b f3a >"$WORK/f3.out" 2>"$WORK/f3.err" || rc=$?
+[[ $rc -eq 0 ]] || fail "26 F3: first herdr spawn: $(cat "$WORK/f3.err")"
+grep -qx 'cred=lys786-v1' "$M26" || fail "26 F3: the marker does not record the credential block: $(cat "$M26")"
+GHD26A="$(sed -n 's/^ghdir=//p' "$M26")"
+[[ "$GHD26A" == "$WORK/herdr-own/fleet-selftest26b.gh-config."* && -d "$GHD26A" ]] || fail "26 F6: marker ghdir '$GHD26A'"
+sed -i.bak '/^cred=/d' "$M26" && rm -f "$M26.bak"     # a server started before the block
+rc=0; h26b f3b >"$WORK/f3.out" 2>"$WORK/f3.err" || rc=$?
+[[ $rc -eq 1 ]] && grep -q "LAUNCH REFUSED: herdr session 'fleet-selftest26b' runs a server this driver started WITHOUT the current worker credential block" "$WORK/f3.err" \
+    && grep -q 'herdr session stop fleet-selftest26b' "$WORK/f3.err" || fail "26 F3: pre-block server reused (exit $rc): $(cat "$WORK/f3.err")"
+[[ ! -e "$HHOME/code/.worktrees/selftest/f3b" ]] && ! git -C "$HREPO" show-ref --verify --quiet refs/heads/agent/selftest-f3b \
+    || fail "26 F3: the refused launch created a worktree or branch"
+ok "F3: herdr marker records cred=lys786-v1; a driver-owned server whose marker lacks it is REFUSED (herdr session stop guidance), nothing created"
+stop26b
+mkdir "$GHD26A/sub" && : > "$GHD26A/sub/state.yml"       # gh may have written into it
+rc=0; h26b f6a >"$WORK/f6.out" 2>"$WORK/f6.err" || rc=$?
+[[ $rc -eq 0 ]] || fail "26 F6: spawn after the server stopped: $(cat "$WORK/f6.err")"
+[[ ! -e "$GHD26A" ]] || fail "26 F6: the stopped server's GH_CONFIG_DIR $GHD26A was not removed"
+GHD26B="$(sed -n 's/^ghdir=//p' "$M26")"
+[[ "$GHD26B" != "$GHD26A" && -d "$GHD26B" ]] || fail "26 F6: no fresh GH_CONFIG_DIR recorded: $(cat "$M26")"
+stop26b
+# a failed start: its own directory goes too, and the stopped one before it
+touch "$WORK/herdr-noserver26"
+rc=0; h26b f6b >"$WORK/f6.out" 2>"$WORK/f6.err" || rc=$?
+rm -f "$WORK/herdr-noserver26"
+[[ $rc -eq 1 ]] && grep -q 'did not come up' "$WORK/f6.err" || fail "26 F6: failed start -> exit $rc: $(cat "$WORK/f6.err")"
+[[ -z "$(find "$WORK/herdr-own" -maxdepth 1 -name 'fleet-selftest26b.gh-config.*' -print)" ]] \
+    || fail "26 F6: GH_CONFIG_DIRs left after a failed start: $(find "$WORK/herdr-own" -maxdepth 1 -name 'fleet-selftest26b.gh-config.*')"
+# the guard: a recorded ghdir outside the pattern is never removed
+mkdir -p "$WORK/keep26"; : > "$WORK/keep26/precious"
+printf 'pid=1\nstart=x\nsocket=/nonexistent\ninode=1\ncred=lys786-v1\nghdir=%s\n' "$WORK/keep26" > "$M26"
+rc=0; h26b f6c >"$WORK/f6.out" 2>"$WORK/f6.err" || rc=$?
+stop26b
+[[ $rc -eq 0 && -f "$WORK/keep26/precious" ]] || fail "26 F6: a forged ghdir outside the driver's pattern was removed (exit $rc): $(cat "$WORK/f6.err")"
+ok "F6: herdr removes a recorded GH_CONFIG_DIR (contents included) once its server is gone and the new start begins, removes its own on a failed start, and never a recorded path outside <state>/<session>.gh-config.XXXXXX"
+
+# F4. the token helper never exports key material through an inherited name
+rm -rf "${TR26:?}"/*
+rc=0; tok26 KEY=caller-KEY-26 JWT=caller-JWT-26 TOKEN=caller-TOKEN-26 PEM=caller-PEM-26 SIG=caller-SIG-26 RESP=caller-RESP-26 \
+    >"$WORK/tok26.out" 2>"$WORK/tok26.err" || rc=$?
+[[ $rc -eq 0 && "$(cat "$WORK/tok26.out")" == ghs_FAKEselftest26 ]] || fail "26 F4: token helper with exported KEY/JWT/TOKEN/PEM -> exit $rc: $(cat "$WORK/tok26.err")"
+JWT26="$(sed -n 's/^Authorization: Bearer //p' "$TR26/curl-stdin")"
+[[ -n "$JWT26" ]] || fail "26 F4: no JWT reached curl"
+for f in security-env openssl-env curl-env; do
+    [[ -s "$TR26/$f" ]] || fail "26 F4: $f not recorded"
+    if grep -qF -- "$KC26" "$TR26/$f" || grep -qF -- "$JWT26" "$TR26/$f" || grep -qE '^(KEY|JWT|TOKEN|PEM|SIG|RESP)=' "$TR26/$f"; then
+        fail "26 F4: $f carries the key, the JWT or a caller variable: $(cut -c1-60 "$TR26/$f" | tr '\n' ' ')"
+    fi
+    [[ "$(cut -d= -f1 "$TR26/$f" | grep -vxE 'PATH|HOME|PWD|SHLVL|_|OLDPWD' || true)" == "" ]] || fail "26 F4: $f is not the minimal environment: $(cut -d= -f1 "$TR26/$f" | tr '\n' ' ')"
+done
+no_key26 "F4"
+ok "F4: with KEY, JWT, TOKEN, PEM, SIG and RESP exported by the caller, security / openssl / curl each run under env -i (PATH, HOME only): no key, no JWT, no caller variable in any child's environment; the token is still printed alone"
+
+# F7. pi-worker scrubs by shape, unexports functions, refuses non-identifier names
+pi22_reset
+rc=0; pw22 NPM_TOKEN=n26 TWINE_PASSWORD=t26 GH_ENTERPRISE_TOKEN=ghe26 LINEAR_TOKEN=l26 openai_api_key=o26 DATABASE_URL=postgres://u:p@h/d \
+    PGPASSWORD=p26 NETRC=/tmp/netrc26 SUPABASE_URL=https://s26 STRIPE_LIVE=s26 MY_PRIVATE_THING=x26 SESSION_COOKIE=c26 \
+    SSH_AUTH_SOCK=/tmp/agent26 GIT_ASKPASS=/bin/echo PROMPT_COMMAND=pc26 CDPATH=/tmp GLOBIGNORE='*' \
+    'BASH_FUNC_die%%=() { echo hijacked26; }' 'BASH_FUNC_evil26%%=() { echo evil26; }' \
+    GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0= GIT_TERMINAL_PROMPT=0 GH_CONFIG_DIR="$GHD26" \
+    FLEET_REX_HOOK=/tmp/hook26 REX_BLOCK=block:26 HTTPS_PROXY=http://proxy26:3128 \
+    -- "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw26.out" 2>"$WORK/pw26.err" || rc=$?
+[[ $rc -eq 0 && "$(cat "$PR22/key-sha" 2>/dev/null)" == "$CANARY_SHA22" ]] || fail "26 F7: pi-worker launch with the hazards -> exit $rc: $(cat "$WORK/pw26.err")"
+for v in NPM_TOKEN TWINE_PASSWORD GH_ENTERPRISE_TOKEN LINEAR_TOKEN openai_api_key DATABASE_URL PGPASSWORD NETRC SUPABASE_URL STRIPE_LIVE \
+         MY_PRIVATE_THING SESSION_COOKIE SSH_AUTH_SOCK GIT_ASKPASS PROMPT_COMMAND CDPATH GLOBIGNORE; do
+    if grep -q "^$v=" "$PR22/env"; then fail "26 F7: $v reached pi"; fi
+done
+if grep -q '^BASH_FUNC_' "$PR22/env"; then fail "26 F7: an exported function reached pi: $(grep '^BASH_FUNC_' "$PR22/env")"; fi
+for kv in GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0= GIT_TERMINAL_PROMPT=0 "GH_CONFIG_DIR=$GHD26" \
+          FLEET_REX_HOOK=/tmp/hook26 REX_BLOCK=block:26 HTTPS_PROXY=http://proxy26:3128; do
+    grep -qxF -- "$kv" "$PR22/env" || fail "26 F7: pi lost $kv"
+done
+if grep -q hijacked26 "$WORK/pw26.out" "$WORK/pw26.err"; then fail "26 F7: an exported die() replaced the script's own"; fi
+PW26BAD=(--client selftest --slug pw26bad --worktree "$PWT22" --provider openrouter --model "$T1_MODEL22" --upstream fireworks --key fleet-openrouter-internal)
+for bad in 'OPENAI_API_KEY[0]=x26' $'NL\nNAME26=x'; do
+    pi22_reset
+    rc=0; pw22 "$bad" -- "${PW26BAD[@]}" -- "$PW_PROMPT" >"$WORK/pw26.out" 2>"$WORK/pw26.err" || rc=$?
+    [[ $rc -eq 2 && "$(wc -l < "$WORK/pw26.err" | tr -d ' ')" == 1 ]] && grep -q 'REFUSED: 1 environment variable name(s) are not plain identifiers' "$WORK/pw26.err" \
+        && [[ ! -e "$PR22/argv" && ! -e "$PR22/security-calls" && ! -e "$PH22/.local/state/fleet-pi-worker/selftest/pw26bad" ]] \
+        || fail "26 F7: non-identifier name -> exit $rc, created or ran something: $(cat "$WORK/pw26.err")"
+done
+no_canary22 "F7"
+ok "F7: pi-worker drops credentials by shape (NPM_TOKEN, TWINE_PASSWORD, GH_ENTERPRISE_TOKEN, LINEAR_TOKEN, lower-case openai_api_key, DATABASE_URL, PGPASSWORD, *PRIVATE*, *COOKIE*, SUPABASE_/STRIPE_ …), SSH_AUTH_SOCK, GIT_ASKPASS, PROMPT_COMMAND, CDPATH, GLOBIGNORE and exported functions (its own die() kept); keeps GIT_CONFIG_*, GIT_TERMINAL_PROMPT, GH_CONFIG_DIR, FLEET_REX_HOOK, REX_*, proxies on openrouter; a non-identifier name (OPENAI_API_KEY[0], a newline) refuses with one line before anything is created"
+
+# F2. the limit sentences name git send-pack and the unencrypted ssh key
+for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/README.md"; do
+    [[ -f "$f" ]] || continue     # section 14's nested kit copy has no README.md
+    tr -s ' \n' '  ' < "$f" > "$WORK/doc26"
+    grep -q 'git send-pack' "$WORK/doc26" && grep -q 'unencrypted `~/.ssh` key' "$WORK/doc26" && grep -q 'pushurl' "$WORK/doc26" \
+        || fail "26 F2: $f does not name git send-pack / the unencrypted ssh key / pushurl in its limit sentence"
+done
+ok "F2: the skill and README limit sentences name git send-pack (works over ssh with the unencrypted key) and a worker-set pushurl"
 
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, push restrictions) verified" >&2

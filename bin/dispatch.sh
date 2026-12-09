@@ -33,6 +33,15 @@ if [[ -n "$(git -C "$REPO_ROOT" config --local --get core.worktree 2>/dev/null |
     echo "error: $REPO_ROOT sets core.worktree in .git/config; the worker push block needs extensions.worktreeConfig, which would apply it to every worktree. Move it to .git/config.worktree first." >&2
     exit 1
 fi
+# A remote with an explicit pushurl is not rewritten by pushInsteadOf, so the
+# worktree's push block would not cover it (LYS-786 FOLLOWUP-1 #1): fail
+# closed. Read once, every scope the main checkout sees.
+PUSHURL_REMOTES="$(git -C "$REPO_ROOT" config --get-regexp '^remote\..*\.pushurl$' 2>/dev/null \
+    | sed -E 's/^remote\.(.*)\.pushurl .*$/\1/' | sort -u | paste -sd, - || true)"
+if [[ -n "$PUSHURL_REMOTES" ]]; then
+    echo "error: remote(s) $PUSHURL_REMOTES in $REPO_ROOT set an explicit pushurl, which the worker push block (pushInsteadOf) does not rewrite; remove it (git remote set-url --delete --push <remote> <url>) before dispatching. Nothing was created." >&2
+    exit 1
+fi
 
 mkdir -p "$WT_BASE/${CLIENT}"
 
@@ -120,10 +129,15 @@ cat > "$HOOKS_DIR/fleet-hook-delegate" <<'HOOK' || push_block_fail "could not wr
 #!/bin/sh
 # fleet worker hook delegate (bin/dispatch.sh, LYS-786): core.hooksPath of this
 # worktree points here so pre-push can refuse; every other hook runs the
-# repository's own hook of the same name (shared core.hooksPath, else
-# <common dir>/hooks), resolved at run time.
+# repository's own hook of the same name from the hooks path that applied
+# before the worktree override: core.hooksPath at local, else global, else
+# system scope, else <common dir>/hooks; resolved at run time.
 name=${0##*/}
-orig=$(git config --local --get core.hooksPath 2>/dev/null) || orig=
+orig=
+for scope in --local --global --system; do
+    orig=$(git config "$scope" --type=path --get core.hooksPath 2>/dev/null) || orig=
+    [ -n "$orig" ] && break
+done
 if [ -z "$orig" ]; then
     orig="$(git rev-parse --git-common-dir 2>/dev/null)/hooks" || exit 0
 fi
