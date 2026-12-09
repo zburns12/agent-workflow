@@ -36,10 +36,12 @@
 # nothing sent. Nothing calls retry automatically, and past the bound the task
 # goes to Zach. `prompt` still refuses a blocked worker.
 # Residual risk: retry sends Enter. A permission prompt appearing in the
-# instant between the last check and the key can receive it; the checks make
-# that unlikely, not impossible (a retry only happens once the turn stopped on
-# an API error, with no tool call pending). A human block read right after the
-# key prints `WARNING:` and exits non-zero — check the session then.
+# instant between the last check and the end of the paste-and-Enter can
+# receive it; the checks make that unlikely, not impossible (a retry only
+# happens once the turn stopped on an API error, with no tool call pending).
+# Every check runs before the paste, so a refused retry leaves no text in the
+# worker's input. A human block read right after the key prints `WARNING:`
+# and exits non-zero — check the session then.
 #
 # Exit codes are the contract's: 0 ok, 1 backend failure, 2 usage / bad
 # handle, 3 unsupported by this backend (reason on stderr — fall back to the

@@ -362,9 +362,13 @@ scripts so they cannot drift.
      `REFUSED:` line naming kind and token; nothing is sent. Past the bound,
      or for any `human` / `unknown` block, report the task to Zach.
      Residual risk: a retry sends Enter; if a permission prompt appears in
-     the instant between the last check and the key, that Enter can answer
-     it. The checks make this unlikely, not impossible (a retry only runs
-     once the turn has stopped on an API error, with no tool call pending).
+     the instant between the last check and the end of the paste-and-Enter,
+     that Enter can answer it. The checks make this unlikely, not impossible
+     (a retry only runs once the turn has stopped on an API error, with no
+     tool call pending). Every check runs before the paste, so a refused
+     retry leaves no text in the worker's input. Usage-window limits
+     (hourly / daily / weekly / monthly / 5-hour, plan or upgrade, a wait
+     over 120 s) are never retried.
      If `retry` prints `WARNING:` a prompt appeared during it — check the
      session at once. `prompt` still refuses a blocked worker. Other
      backends answer exit 3.

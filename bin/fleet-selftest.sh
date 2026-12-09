@@ -6508,17 +6508,13 @@ race30() {   # race30 LABEL AT RECORDS WANT-EVENTS
     printf '{"at": %s, "records": %s}\n' "$2" "$3" > "$RS30/flip.json"
     rc=0; fc30 -- retry "$H30" >"$O30/out" 2>"$O30/err" || rc=$?
     [[ $rc -eq 1 && "$(sent30)" == "$4" && "$(retry30 r30)" == 1\ * ]] || fail "30d $1: retry -> exit $rc, $(sent30) events, retry=$(retry30 r30): $(cat "$O30/err")"
-    if [[ "$4" == 1 ]]; then
-        if grep -q '"key"' "$RS30/events"; then fail "30d $1: Enter was pressed"; fi
-        grep -q 'Enter was NOT pressed' "$O30/err" || fail "30d $1: no report: $(cat "$O30/err")"
-    fi
     grep -q 'stays counted' "$O30/err" || fail "30d $1: the counted retry is not reported: $(cat "$O30/err")"
 }
 race30 "flip to working before the send" 2 '[{"state": "working"}]' 0
 race30 "flip to a permission prompt before the send" 2 "$(rec30 blocked permission)" 0
-race30 "flip to a permission prompt after the paste" 3 "$(rec30 blocked permission)" 1
-race30 "flip to ANOTHER transient record after the paste" 3 "$(err30 'class=overloaded API error overloaded_error: 529')" 1
-race30 "the same class, a new record, after the paste" 3 "$(err30 'class=rate-limit API error rate_limit: 429 again')" 1
+race30 "flip to a permission prompt at the final read" 3 "$(rec30 blocked permission)" 0
+race30 "flip to ANOTHER transient record at the final read" 3 "$(err30 'class=overloaded API error overloaded_error: 529')" 0
+race30 "the same class, a new record, at the final read" 3 "$(err30 'class=rate-limit API error rate_limit: 429 again')" 0
 # A prompt read right after the key: WARNING, exit 1, the retry stays counted.
 rmtasks30; task30 r30 dispatched "$OWN30" "$H30"; world30 "$(err30 "$M429")"
 printf '{"at": 4, "records": %s}\n' "$(rec30 blocked permission)" > "$RS30/flip.json"
@@ -6526,7 +6522,7 @@ rc=0; fc30 -- retry "$H30" >"$O30/out" 2>"$O30/err" || rc=$?
 { [[ $rc -eq 1 && "$(sent30)" == 2 && "$(retry30 r30)" == 1\ * ]] && grep -q '"key": "enter"' "$RS30/events" \
     && grep -q '^WARNING: rex retry: a prompt appeared during the retry (kind=human reason=permission)' "$O30/err" \
     && grep -q 'stays counted' "$O30/err"; } || fail "30d: a prompt after the key -> exit $rc, $(sent30) events: $(cat "$O30/err")"
-ok "state flips between check and send (to working, to a permission prompt): no turn sent; after the paste (a prompt, another transient record, the same class in a new record): Enter never pressed, and reported; a prompt read right after the key: WARNING: line, exit 1; the retry stays counted and the failure is reported every time"
+ok "state flips between check and send (to working, to a permission prompt) and at the final read before the paste (a prompt, another transient record, the same class in a new record): no paste and no Enter, nothing left in the input; a prompt read right after the key: WARNING: line, exit 1; the retry stays counted and the failure is reported every time"
 
 # e. Bounds and ownership, all in the ledger.
 rmtasks30; task30 r30 dispatched "$OWN30" "$H30"; world30 "$(err30 "$M429")"
@@ -6606,7 +6602,9 @@ if d == "@object":
 elif d != "@missing":
     ev["error_details"] = d
 ev["last_assistant_message"] = ("y" * 5000 + " HTTP 503") if a == "@long" else a
-print(json.dumps(ev))' "$2" "$3" "$4")"
+if len(sys.argv) > 4 and sys.argv[4]:
+    ev["retry_after"] = int(sys.argv[4])
+print(json.dumps(ev))' "$2" "$3" "$4" "${7:-}")"
     msg="$(python3 -c '
 import ast, base64, sys
 raw = ast.literal_eval(sys.argv[1])
@@ -6630,7 +6628,16 @@ hook30 "overloaded_error 529" overloaded_error '529 Overloaded' 'x' overloaded "
 hook30 "api_timeout" api_timeout 'Request timed out' 'x' network "kind=transient reason=network"
 hook30 "billing type" billing_error '429 credit balance too low' 'x' other "kind=unknown reason=other"
 hook30 "429 with a 5000-char assistant message" rate_limit '429' @long rate-limit "kind=transient reason=rate-limit"
-ok "hook -> blockinfo end to end: the class comes from error + error_details only (a 503 in the assistant's text never makes a 403 or 500 transient), quota / account / credit / moderation / billing and type-status disagreement are class=other, missing or non-string details are other, 503 -> unavailable, 529 -> overloaded, timeout -> network, and the token survives a 5000-char message at the start"
+hook30 "429 weekly limit" rate_limit '429 You have reached your weekly limit' 'x' other "kind=unknown reason=other"
+hook30 "429 daily limit" rate_limit '429 Daily request limit exceeded' 'x' other "kind=unknown reason=other"
+hook30 "429 monthly limit" rate_limit '429 monthly token limit exceeded' 'x' other "kind=unknown reason=other"
+hook30 "429 5-hour window" rate_limit '429 5-hour limit reached, resets at 14:00' 'x' other "kind=unknown reason=other"
+hook30 "429 try again in 3 hours" rate_limit '429 Too Many Requests, try again in 3 hours' 'x' other "kind=unknown reason=other"
+hook30 "429 retry after 300 s in the details" rate_limit '429 Too Many Requests, retry after 300 seconds' 'x' other "kind=unknown reason=other"
+hook30 "429 with a retry_after field of 600" rate_limit '429 Too Many Requests' 'x' other "kind=unknown reason=other" 600
+hook30 "429 plain, retry in 20s" rate_limit '429 rate limit exceeded, retry in 20s' 'x' rate-limit "kind=transient reason=rate-limit"
+hook30 "429 with a retry_after field of 30" rate_limit '429 Too Many Requests' 'x' rate-limit "kind=transient reason=rate-limit" 30
+ok "hook -> blockinfo end to end: the class comes from error + error_details only (a 503 in the assistant's text never makes a 403 or 500 transient), quota / account / credit / moderation / billing and type-status disagreement are class=other, missing or non-string details are other, 503 -> unavailable, 529 -> overloaded, timeout -> network, the token survives a 5000-char message at the start, and usage windows (weekly, daily, monthly, 5-hour, try again in hours, a wait or retry_after over 120 s) are other while a plain 429 with retry in 20s or retry_after 30 stays rate-limit"
 
 # g. The transient list is one line of tokens in the driver; no text patterns
 # remain; the docs name the operations and the residual risk.
@@ -6639,7 +6646,8 @@ ok "hook -> blockinfo end to end: the class comes from error + error_details onl
 for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/README.md" "$KIT_ROOT/drivers/rex.sh" "$KIT_ROOT/bin/fleet-ctl.sh"; do
     [[ -f "$f" ]] || continue     # section 14's nested kit copy has no README.md
     tr -s ' \n#' '   ' < "$f" > "$O30/doc"
-    { grep -q 'blockinfo' "$O30/doc" && grep -q 'retry' "$O30/doc" && grep -q 'unlikely, not impossible' "$O30/doc"; } \
+    { grep -q 'blockinfo' "$O30/doc" && grep -q 'retry' "$O30/doc" && grep -q 'unlikely, not impossible' "$O30/doc" \
+        && grep -q 'end of the paste-and-Enter' "$O30/doc"; } \
         || fail "30g: $f does not document blockinfo / retry and the residual risk"
 done
 ok "the transient list is one token line in drivers/rex.sh, with no text patterns left; the skill, README, driver header and fleet-ctl header document blockinfo, retry and the residual Enter risk"

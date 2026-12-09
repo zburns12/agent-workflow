@@ -68,9 +68,12 @@
 #           retried. Read-only, no launch record needed (like state).
 #   retry   (LYS-794) ONE fixed turn (REX_RETRY_TURN) to a worker whose kind is
 #           `transient` right now: launch record + pid as for prompt, the kind
-#           re-read, the turn pasted, then — as the last thing before the key —
-#           program_status read again, and Enter pressed only if the root
-#           record is still the SAME transient record (same fingerprint). Right
+#           re-read, then — as the last thing before the paste —
+#           program_status read again; only if the root record is still the
+#           SAME transient record (same fingerprint) are the paste and Enter
+#           sent, back to back, with nothing in between that can refuse (a
+#           refused retry leaves no text in the worker's input; a failed paste
+#           sends no Enter). Right
 #           after Enter the kind is read once more; a human block there prints
 #           a `WARNING:` line and exits 1. Refused (one `REFUSED:` line naming
 #           kind and token, exit 1, nothing sent) when anything else holds,
@@ -79,8 +82,8 @@
 #           the ledger; bin/fleet-ctl.sh retry runs check -> ledger -> send.
 #           Never changes route, provider, key or model; takes no caller text.
 #           RESIDUAL RISK, accepted: a retry sends Enter. If a permission prompt
-#           appears in the instant between the last check and the key, that
-#           Enter can answer it. The checks make this unlikely, not impossible
+#           appears in the instant between the last check and the end of the
+#           paste-and-Enter, that Enter can answer it. The checks make this unlikely, not impossible
 #           — and a retry is only attempted when the turn has already stopped
 #           on an API error, when no tool call is pending.
 #   kill    closes the WORKER'S BLOCK by id (`rex block close -s session:<id>
@@ -789,21 +792,21 @@ sys.stdout.write(json.dumps({"session_id": sys.argv[1], "block_id": sys.argv[2],
                              "event": {"type": "paste", "payload": {"text": sys.argv[3]}}}))
 ' "session:$SID" "block:$BID" "$REX_RETRY_TURN" > "$REQ_FILE" || { echo "error: rex retry: could not encode the turn; nothing was sent" >&2; exit 1; }
     PRE_FP="$BI_FP" PRE_REASON="$BI_REASON"
-    rx_in "$REQ_FILE" api call block.event -
-    if [[ $RX_RC -ne 0 ]]; then
-        echo "error: rex retry: the paste failed (exit $RX_RC): ${RX_ERR:-$RX_OUT}" >&2
-        exit 1
-    fi
-    # The last read, the last thing before the key: Enter submits whatever
-    # has focus, so it is pressed only if the root record is still the SAME
-    # transient record (same fingerprint: id, state, app, msg and class).
-    # Residual, accepted (header): a prompt appearing after this read and
-    # before the key would receive the Enter.
+    # The last check, the last thing before the paste: program_status must
+    # still give the SAME transient record (same fingerprint: id, state, app,
+    # msg and class) and no record waiting on a human. After it, paste and
+    # Enter go back to back with nothing that can refuse in between, so a
+    # refused retry never leaves text in the worker's input.
     block_call program_status
     LAST="unread"
     if [[ $RX_RC -eq 0 ]]; then LAST="$(classify_records)" || LAST="unreadable"; fi
     if [[ "$LAST" != "transient $PRE_REASON $PRE_FP" ]]; then
-        echo "error: rex retry: the worker's status changed after the fixed turn was pasted (now: ${LAST%% *}); Enter was NOT pressed. The pasted text may sit in the input box — clear it in the Rex session (ctrl+c in claude)." >&2
+        echo "error: rex retry: the worker's status changed at the last check (now: ${LAST%% *}); nothing was sent." >&2
+        exit 1
+    fi
+    rx_in "$REQ_FILE" api call block.event -
+    if [[ $RX_RC -ne 0 ]]; then
+        echo "error: rex retry: the paste failed (exit $RX_RC): ${RX_ERR:-$RX_OUT}; Enter was not sent." >&2
         exit 1
     fi
     rx send-key -s "session:$SID" -b "block:$BID" enter

@@ -38,7 +38,11 @@
 # the type (e.g. rate_limit with 401 / 403); or details naming quota, credit,
 # billing, payment, subscription, an account limit, usage / spend limits,
 # policy, guardrail, moderation, safety, a refusal, authentication, an API
-# key, permission or forbidden. Never-retry signals win over transient ones.
+# key, permission or forbidden; or a usage / plan window that does not clear
+# in seconds (hourly, daily, weekly, monthly, 5-hour, "limit reached",
+# "limit will reset", "resets at", plan, upgrade, a wait over 120 s in the
+# details or a numeric retry_after / retry-after field over 120). The list
+# is NEVER_RETRY below. Never-retry signals win over transient ones.
 #
 # Where the bytes go. A hook runs WITHOUT a controlling terminal and with its
 # stdout captured by Claude Code (stdout is even read back as context for some
@@ -146,6 +150,14 @@ elif mode == "stop":
         state, msg = "done", clean(last[0] if last else "Turn finished")
 elif mode == "stop-failure":
     import re
+    # The never-retry list, in one place: matched on the details after
+    # lowercasing and turning every run outside a-z 0-9 into one space.
+    NEVER_RETRY = (r"\b(quotas?|credits?|billing|payments?|invoices?|subscriptions?|accounts?|usage limits?|"
+                   r"spend(ing)? limits?|polic(y|ies)|guardrails?|moderat(ion|ed)|content filter(ed)?|safety|"
+                   r"refus(al|als|ed|es)|unauthori[sz]ed|authentication|authori[sz]ation|api key|permissions?|forbidden|"
+                   r"hourly|daily|weekly|monthly|5 hours?|limit reached|limit will reset|resets? at|plans?|upgrade|"
+                   r"(try again|retry) in [0-9]+ ?(h|hrs?|hours?|d|days?))\b")
+    MAX_WAIT = 120
     def error_class(etype, details):
         if not isinstance(etype, str) or not isinstance(details, str):
             return "other"
@@ -153,11 +165,17 @@ elif mode == "stop-failure":
         d = " " + re.sub(r"[^a-z0-9]+", " ", details.lower()) + " "
         if not t or not d.strip():
             return "other"
-        never = (r"\b(quotas?|credits?|billing|payments?|invoices?|subscriptions?|accounts?|usage limits?|"
-                 r"spend(ing)? limits?|polic(y|ies)|guardrails?|moderat(ion|ed)|content filter(ed)?|safety|"
-                 r"refus(al|als|ed|es)|unauthori[sz]ed|authentication|authori[sz]ation|api key|permissions?|forbidden)\b")
-        if re.search(never, d):
+        if re.search(NEVER_RETRY, d):
             return "other"
+        # A wait longer than MAX_WAIT seconds is a usage window, not a blip.
+        for n, unit in re.findall(r"\b(?:retry|try again)(?: after| in)? ([0-9]{1,9}) ?(s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)?\b", d):
+            mult = {"m": 60, "h": 3600, "d": 86400}.get(unit[:1], 1)
+            if int(n) * mult > MAX_WAIT:
+                return "other"
+        for key in ("retry_after", "retry-after"):
+            ra = ev.get(key)
+            if isinstance(ra, (int, float)) and not isinstance(ra, bool) and ra > MAX_WAIT:
+                return "other"
         statuses = set(re.findall(r"\b[45][0-9][0-9]\b", d))
         network = ("connection_error", "api_connection_error", "network_error", "timeout", "api_timeout", "request_timeout")
         if t == "rate_limit":
