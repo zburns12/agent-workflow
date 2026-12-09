@@ -33,6 +33,19 @@
 #      inbox marker or a worker's summary: only the host's answer counts.
 #
 # Both modes, before removing anything:
+#   - Owner (FOLLOWUP-1 #1): for a task with a ledger record (open or not),
+#     the caller — REX_BLOCK when set, else --owner, as fleet-task.sh derives
+#     it — must equal the record's owner=, checked first and explicitly, so a
+#     retry that needs no ledger write is refused for a non-owner too.
+#   - Worker and worktree (FOLLOWUP-1 #2): a recorded handle must read `dead`
+#     from bin/fleet-ctl.sh state (anything else, unknown included, refuses:
+#     kill it first). In the worktree, HEAD must be the branch at the checked
+#     tip; no commit reachable from its HEAD, per-worktree refs, HEAD reflog
+#     or branch reflog may lie outside the default branch and the checked
+#     tip; no tracked change and no untracked file outside .agent/. A normal
+#     close-out refuses on any (one line, up to ten commits / paths);
+#     --discard lists them all with the unmerged commits. Checked before the
+#     ledger moves and again immediately before removal.
 #   - Repo-config check (LYS-786): reports any file in <common git dir>/hooks
 #     changed after the task was created (ledger `created`, else the
 #     worktree's creation), and any core.hooksPath, remote.*.pushurl,
@@ -189,13 +202,13 @@ PY
 [[ $# -ge 3 ]] || usage "missing arguments"
 REPO_ROOT="$1" CLIENT="$2" SLUG="$3"
 shift 3
-DISCARD=0 ACCEPT_CONFIG=0 OWNER_ARGS=()
+DISCARD=0 ACCEPT_CONFIG=0 OWNER_ARGS=() OPT_OWNER=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --discard) DISCARD=1 ;;
         --accept-repo-config) ACCEPT_CONFIG=1 ;;
         --force) echo "REFUSED: --force is gone. To throw away unmerged work, pass --discard (it lists the commits it destroys first). Nothing was removed." >&2; exit 4 ;;
-        --owner) [[ $# -ge 2 && -n "$2" ]] || usage "--owner needs a value"; OWNER_ARGS=(--owner "$2"); shift ;;
+        --owner) [[ $# -ge 2 && -n "$2" ]] || usage "--owner needs a value"; OPT_OWNER="$2" OWNER_ARGS=(--owner "$2"); shift ;;
         *) usage "unknown argument '$(clean "$1")'" ;;
     esac
     shift
@@ -218,7 +231,7 @@ TMPD="$(mktemp -d "${TMPDIR:-/tmp}/closeout.XXXXXX")" || usage "cannot create a 
 trap 'rm -f "${TMPD:?}/show.err" "${TMPD:?}/repo.json" "${TMPD:?}/prs.json"; rmdir "${TMPD:?}" 2>/dev/null || true' EXIT
 
 # ── ledger record (read only here; written only through fleet-task.sh) ──
-REC_PHASE="" REC_DELIVERY="" REC_CREATED="" REC_PR="" REC_BRANCH="" REC_EVIDENCE=()
+REC_PHASE="" REC_DELIVERY="" REC_CREATED="" REC_PR="" REC_BRANCH="" REC_OWNER="" REC_HANDLE="" REC_WORKTREE="" REC_EVIDENCE=()
 LEDGER=none
 rc=0; SHOW="$("$FT" show "$TASK" 2>"$TMPD/show.err")" || rc=$?
 if [[ $rc -eq 0 ]]; then
@@ -229,6 +242,9 @@ if [[ $rc -eq 0 ]]; then
             created=*) REC_CREATED="${line#created=}" ;;
             pr=*) REC_PR="${line#pr=}" ;;
             branch=*) REC_BRANCH="${line#branch=}" ;;
+            owner=*) REC_OWNER="${line#owner=}" ;;
+            handle=*) REC_HANDLE="${line#handle=}" ;;
+            worktree=*) REC_WORKTREE="${line#worktree=}" ;;
             evidence=*) REC_EVIDENCE+=("${line#evidence=}") ;;
         esac
     done <<<"$SHOW"
@@ -247,6 +263,33 @@ else
         refuse "$TASK: the task ledger could not be read (fleet-task.sh show exited $rc: $(clean "$ERR"))."
     fi
 fi
+# ── owner check, explicit and first (FOLLOWUP-1 #1) ──
+# Every path that can remove something passes here, whether or not a ledger
+# write would follow (a retry of a task already at merged writes nothing).
+# The caller id is derived as bin/fleet-task.sh derives it: REX_BLOCK when set
+# (a different --owner is refused), else --owner. fleet-task.sh has no
+# read-only owner check, so this compares with the owner= that `show` printed.
+CALLER=""
+if [[ -n "${REX_BLOCK:-}" ]]; then
+    [[ -z "$OPT_OWNER" || "$OPT_OWNER" == "$REX_BLOCK" ]] \
+        || usage "--owner $(clean "$OPT_OWNER") differs from REX_BLOCK $(clean "$REX_BLOCK"): the owner is the Rex block when REX_BLOCK is set"
+    CALLER="$REX_BLOCK"
+else
+    CALLER="$OPT_OWNER"
+fi
+[[ -z "$CALLER" || "$CALLER" =~ ^[A-Za-z0-9._:@+-]{1,128}$ ]] || usage "caller id '$(clean "$CALLER")' is not a valid owner id"
+if [[ $LEDGER != none ]]; then
+    if [[ "$REC_OWNER" == - || -z "$REC_OWNER" ]]; then
+        refuse "closeout on $TASK: the task has no owner — take it first with: bin/fleet-task.sh own $TASK."
+    fi
+    if [[ -z "$CALLER" ]]; then
+        refuse "no caller identity: REX_BLOCK is not set and no --owner <id> was given."
+    fi
+    if [[ "$CALLER" != "$REC_OWNER" ]]; then
+        refuse "closeout on $TASK: you ($CALLER) are not its owner — the owner is $(clean "$REC_OWNER"). A stale owner is replaced only with: bin/fleet-task.sh takeover $TASK."
+    fi
+fi
+
 if [[ $DISCARD -eq 1 && $LEDGER == open && ( "$REC_DELIVERY" == approved || "$REC_DELIVERY" == delivered ) ]]; then
     refuse "$TASK: --discard on a task whose client delivery is $REC_DELIVERY."
 fi
@@ -254,8 +297,18 @@ fi
 # ── worktree, from git itself (T3 or cmux path) ──
 WT_PATH="$(git -C "$REPO_ROOT" worktree list --porcelain \
     | awk -v b="branch ${BRANCH_REF}" '/^worktree /{wt=substr($0,10)} $0==b{print wt; exit}')"
+FALLBACK="$HOME/code/.worktrees/${CLIENT}/${SLUG}"
 if [[ -z "$WT_PATH" ]]; then
-    FALLBACK="$HOME/code/.worktrees/${CLIENT}/${SLUG}"
+    # Not on the branch (detached, or another branch checked out): find it by
+    # the ledger's recorded path or the convention path, if git lists it, so
+    # the worktree checks below see it (FOLLOWUP-1 #2).
+    LISTED="$(git -C "$REPO_ROOT" worktree list --porcelain | sed -n 's/^worktree //p')"
+    for cand in "$REC_WORKTREE" "$FALLBACK"; do
+        [[ -n "$cand" && "$cand" != - ]] || continue
+        if grep -qxF -- "$cand" <<<"$LISTED"; then WT_PATH="$cand"; break; fi
+    done
+fi
+if [[ -z "$WT_PATH" ]]; then
     if [[ -e "$FALLBACK" ]]; then
         refuse "$TASK: $FALLBACK exists but git does not list it as a worktree on $BRANCH — investigate it by hand."
     fi
@@ -300,8 +353,81 @@ ledger() {   # ledger ARGS... — fleet-task.sh as the caller; any failure stops
     return $lrc
 }
 
+# gw ARGS — read-only git in the worker's worktree: no fsmonitor, no optional index write.
+gw() { GIT_OPTIONAL_LOCKS=0 git -C "$WT_PATH" -c core.fsmonitor=false "$@"; }
+
+# worker_guard — a recorded worker must read dead (FOLLOWUP-1 #2): a running one
+# can change the worktree between the checks and the removal. unknown = running.
+worker_guard() {
+    [[ -n "$REC_HANDLE" && "$REC_HANDLE" != - ]] || return 0
+    local st="" wrc=0
+    st="$("$KIT_ROOT/bin/fleet-ctl.sh" state "$REC_HANDLE" 2>/dev/null </dev/null)" || wrc=$?
+    [[ $wrc -eq 0 ]] || st=unknown
+    if [[ "$st" != dead ]]; then
+        refuse "$TASK: the worker $(clean "$REC_HANDLE") reads $(clean "${st:-unknown}"), not dead — kill it first with: bin/fleet-ctl.sh kill $(clean "$REC_HANDLE")."
+    fi
+}
+
+# wt_guard MODE EXCLUDE... — what the worktree holds, immediately before removal
+# (FOLLOWUP-1 #2). MODE normal refuses; discard (and discard-quiet) only lists.
+# Sets WT_EXTRA (commits reachable from the worktree's HEAD, its per-worktree
+# refs, its HEAD reflog or the branch reflog, and in none of EXCLUDE) and
+# WT_DIRTY (tracked changes and untracked files outside .agent/, "XY path").
+WT_EXTRA="" WT_DIRTY=""
+wt_guard() {
+    local mode="$1" sym head c e cands=() okc=()
+    shift
+    WT_EXTRA="" WT_DIRTY=""
+    [[ -n "$WT_PATH" && -d "$WT_PATH" ]] || return 0
+    sym="$(gw symbolic-ref -q HEAD 2>/dev/null || true)"
+    head="$(gw rev-parse --verify -q 'HEAD^{commit}' 2>/dev/null || true)"
+    if [[ "$sym" != "$BRANCH_REF" || "$head" != "$BRANCH_TIP" ]]; then
+        local what
+        what="the worktree's HEAD is $(clean "${sym:-detached}") at ${head:-?}, not $BRANCH at the checked tip ${BRANCH_TIP:--}"
+        [[ $mode == normal ]] && refuse "$TASK: $what — investigate it (--discard only if Zach discards the work)."
+        [[ $mode == discard ]] && echo "discard: $what (its commits are listed below)"
+    fi
+    while IFS= read -r c; do
+        [[ "$c" =~ ^[0-9a-f]{40}$ ]] && cands+=("$c")
+    done < <( { echo "$head"; echo "$BRANCH_TIP"
+                gw for-each-ref --format='%(objectname)' refs/worktree refs/bisect refs/rewritten
+                gw reflog show --format=%H HEAD; gw reflog show --format=%H "$BRANCH_REF"; } 2>/dev/null | LC_ALL=C sort -u )
+    for c in ${cands[@]+"${cands[@]}"}; do
+        git -C "$REPO_ROOT" cat-file -e "$c^{commit}" 2>/dev/null && okc+=("$c")
+    done
+    if [[ ${#okc[@]} -gt 0 ]]; then
+        WT_EXTRA="$(git -C "$REPO_ROOT" log --format='%H %s' "${okc[@]}" --not "$@" --)" \
+            || refuse "$TASK: could not list the worktree's commits."
+    fi
+    while IFS= read -r -d '' e; do
+        [[ ${#e} -gt 3 ]] || continue
+        case "${e:3}" in .agent/*|.agent) continue ;; esac
+        WT_DIRTY+="${e:0:2} $(clean "${e:3}")"$'\n'
+    done < <(gw status --porcelain=v1 -z --untracked-files=all --no-renames 2>/dev/null || true)
+    WT_DIRTY="${WT_DIRTY%$'\n'}"
+    if [[ $mode == normal ]]; then
+        if [[ -n "$WT_EXTRA" ]]; then
+            refuse "$TASK: the worktree holds $(wc -l <<<"$WT_EXTRA" | tr -d ' ') commit(s) in neither the default branch nor the checked tip: $(cut -c1-12 <<<"$WT_EXTRA" | head -10 | tr '\n' ' ')— investigate (--discard only if Zach discards them)."
+        fi
+        if [[ -n "$WT_DIRTY" ]]; then
+            refuse "$TASK: the worktree has uncommitted changes outside .agent/: $(cut -c4- <<<"$WT_DIRTY" | head -10 | tr '\n' ' ')— investigate (--discard only if Zach discards them)."
+        fi
+    fi
+}
+
 # remove_all — archive, remove the worktree, delete the branch only at the checked tip, prune.
 remove_all() {
+    # Re-checked immediately before removal: the worker, and what the worktree holds.
+    worker_guard
+    if [[ $DISCARD -eq 1 ]]; then
+        if [[ -n "$WT_PATH" && -d "$WT_PATH" ]]; then
+            wt_guard discard-quiet "${NOT_REFS[@]}"
+            [[ "$WT_EXTRA" == "$LOST" && "$WT_DIRTY" == "$DIRTY" ]] \
+                || refuse "$TASK: the worktree changed after its commits and changes were listed — run --discard again."
+        fi
+    else
+        wt_guard normal "refs/remotes/origin/$H_DEFAULT" "$BRANCH_TIP"
+    fi
     if [[ -n "$WT_PATH" && -d "$WT_PATH/.agent" ]]; then
         mkdir -p "$ARCHIVE_DIR"
         cp -R "$WT_PATH/.agent/." "$ARCHIVE_DIR/"
@@ -331,13 +457,23 @@ if [[ $DISCARD -eq 1 ]]; then
     for r in "$DEFAULT_REF" refs/heads/main refs/heads/master; do
         [[ -n "$r" ]] && git -C "$REPO_ROOT" show-ref --verify --quiet "$r" && NOT_REFS+=("$r")
     done
-    LOST=""
-    if [[ -n "$BRANCH_TIP" ]]; then
+    worker_guard
+    LOST="" DIRTY=""
+    if [[ -n "$WT_PATH" && -d "$WT_PATH" ]]; then
+        wt_guard discard "${NOT_REFS[@]}"
+        LOST="$WT_EXTRA" DIRTY="$WT_DIRTY"
+    elif [[ -n "$BRANCH_TIP" ]]; then
         LOST="$(git -C "$REPO_ROOT" log --format='%H %s' "$BRANCH_TIP" --not "${NOT_REFS[@]}" --)"
+    fi
+    if [[ -n "$BRANCH_TIP" || -n "$LOST" ]]; then
         echo "discard: $BRANCH has $(sed '/^$/d' <<<"$LOST" | wc -l | tr -d ' ') commit(s) on neither the default branch nor any remote branch; they are destroyed:"
         [[ -z "$LOST" ]] || clean_lines <<<"$LOST" | sed 's/^/  /'
     else
         echo "discard: no local branch $BRANCH"
+    fi
+    if [[ -n "$DIRTY" ]]; then
+        echo "discard: uncommitted changes outside .agent/ in the worktree; they are destroyed:"
+        while IFS= read -r e; do echo "  uncommitted: ${e:3} (${e:0:2})"; done <<<"$DIRTY"
     fi
     if [[ $LEDGER == open ]]; then
         ledger phase "$TASK" abandoned || refuse "$TASK: the ledger refused to record abandoned (above)."
@@ -427,6 +563,10 @@ elif [[ "$BRANCH_TIP" == "$H_HEAD" ]]; then
 else
     refuse "$TASK: the local branch tip $BRANCH_TIP is not what pull request #$H_NUMBER merged (recorded head $H_HEAD, merge $H_MERGE): the branch has commits the pull request did not contain — use --discard only if Zach discards them."
 fi
+
+# ── the worker and the worktree, before the ledger moves (re-checked before removal) ──
+worker_guard
+wt_guard normal "refs/remotes/origin/$H_DEFAULT" "$BRANCH_TIP"
 
 # ── ledger: evidence and merged, BEFORE removing anything ──
 if [[ $LEDGER == open ]]; then

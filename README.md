@@ -168,7 +168,9 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   "none"), one suggested next action and the Linear issue to check — it
   does not read Linear (LYS-791). Also lists records whose worktree is
   missing, fleet worktrees with no record, and Rex launch records with no
-  live session. Changes nothing.
+  live session. Changes nothing in the ledger, the inbox, any worktree or
+  repository, any Rex or herdr session, or on GitHub; the backend state
+  query it calls may create and remove its own temp file under `$TMPDIR`.
 - `drivers/` — one file per control-plane backend (`t3code.sh`, `cmux.sh`,
   `herdr.sh`, `rex.sh`, `mock.sh`) behind the five-operation fleet driver contract
   defined in `drivers/_contract.sh` (spawn / prompt / state / output / kill,
