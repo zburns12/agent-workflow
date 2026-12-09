@@ -70,7 +70,12 @@ scripts so they cannot drift.
    means an open ledger record already exists for that issue or that
    client/slug — another orchestrator (or you, earlier) owns it. Nothing
    was created; do not relaunch: run `bin/fleet-task.sh show
-   {client}/{slug}` and follow the owner. A launch without `--issue` still
+   {client}/{slug}` and follow the owner. A failed launch never abandons
+   the record: it stays open (`dispatched`) and one stderr `ledger:
+   UNCERTAIN` line says what to do — check what exists (the driver output,
+   `git worktree list`, the backend's session list), kill and close out
+   anything found, then `bin/fleet-task.sh phase {client}/{slug} abandoned`
+   before relaunching. A launch without `--issue` still
    works and prints one `ledger: NOT RECORDED` warning — use it only while
    a procedure has not been synced yet.
 

@@ -19,11 +19,10 @@
 #       --harness H --provider P --model M --branch B
 #       [--approval-event E --approval-by A --approval-time T --approval-scope H]
 #       [--check | --dry-run]
-#   fleet-task.sh launched <task> --handle H --worktree W --branch B --base SHA|-
-#   fleet-task.sh launch-failed <task> --reason R     nothing reported -> abandoned
+#   fleet-task.sh launched <task> --handle H --worktree W --branch B --base SHA|- [--note N]
 #   fleet-task.sh launch-uncertain <task> --reason R [--handle H] [--worktree W] [--branch B]
-#                                  a failed spawn that reported a handle or a
-#                                  worktree: record them, keep it dispatched
+#                                  ANY failed spawn: record what was reported
+#                                  (or nothing), keep it dispatched
 # Every command also takes --owner <id> (see Owner). A task is named
 # {client}/{slug}: client [A-Za-z0-9][A-Za-z0-9_-]{0,63}, slug
 # [A-Za-z0-9][A-Za-z0-9_-]{0,127}.
@@ -71,14 +70,14 @@
 #   merged     -> closed   (only when delivery is not-required or delivered)
 #   closed, abandoned: terminal — no command changes them; the next claim of
 #   the same task moves the record aside and starts a new one.
-# `launch-failed` (the launcher, after a failed spawn whose output reported
-# neither a handle nor a worktree) is the one other way to abandoned:
-# dispatched with no handle -> abandoned, with the reason. A failed spawn that
-# DID report one (FOLLOWUP-1 #1: a worker may be running) is
-# `launch-uncertain`: the reported handle / worktree / branch are recorded, the
-# record stays OPEN in dispatched (so the conflict check keeps refusing new
-# launches of that issue and task), and the owner resolves it by hand — kill
-# the handle, close out the worktree, then `phase <task> abandoned`.
+# Nothing sets abandoned automatically once a driver was invoked (FOLLOWUP-2
+# #1, fail safe: a spawn can fail AFTER a worker started, even with nothing
+# on stdout). After ANY failed spawn or contract violation the launcher runs
+# `launch-uncertain`: the reported handle / worktree / branch, if any, are
+# recorded (`-` and "reported nothing" in the event otherwise), the record
+# stays OPEN in dispatched, so the conflict check keeps refusing new launches
+# of that issue and task, and the owner resolves it by hand — check what
+# exists, kill and close out anything found, then `phase <task> abandoned`.
 #
 # Delivery is a separate field (engineering merge is never client delivery):
 # data class internal starts not-required, any other class starts pending.
@@ -1146,23 +1145,9 @@ def cmd_launched(L, pos, opts):
                 task, rec["phase"], rec["handle"]))
         rec["handle"], rec["worktree"], rec["branch"], rec["base"] = (
             opts["--handle"], opts["--worktree"], opts["--branch"], opts["--base"])
-        return "-", rec["handle"], "worktree %s; branch %s; base %s" % (rec["worktree"], rec["branch"], rec["base"])
+        note = "; " + opts["--note"] if opts.get("--note") else ""
+        return "-", rec["handle"], "worktree %s; branch %s; base %s%s" % (rec["worktree"], rec["branch"], rec["base"], note)
     update(L, task, "launched", opts.get("--owner"), m)
-
-def cmd_launch_failed(L, pos, opts):
-    need(pos, 1, "launch-failed")
-    task = pos[0]
-    reason = opts.get("--reason") or ""
-    if not reason:
-        refuse_usage("launch-failed needs --reason")
-    def m(rec, ev, who):
-        require_owner(rec, who, "launch-failed", task)
-        if rec["phase"] != "dispatched" or rec["handle"] != "-":
-            refuse("launch-failed on %s: the record is %s with handle %s, not a fresh claim. Nothing was changed." % (
-                task, rec["phase"], rec["handle"]))
-        rec["phase"] = "abandoned"
-        return "dispatched", "abandoned", reason
-    update(L, task, "launch-failed", opts.get("--owner"), m)
 
 def cmd_launch_uncertain(L, pos, opts):
     need(pos, 1, "launch-uncertain")
@@ -1170,8 +1155,6 @@ def cmd_launch_uncertain(L, pos, opts):
     reason = opts.get("--reason") or ""
     if not reason:
         refuse_usage("launch-uncertain needs --reason")
-    if not (opts.get("--handle") or opts.get("--worktree")):
-        refuse_usage("launch-uncertain needs a reported --handle or --worktree (with neither, use launch-failed)")
     def m(rec, ev, who):
         require_owner(rec, who, "launch-uncertain", task)
         if rec["phase"] != "dispatched" or rec["handle"] != "-":
@@ -1188,7 +1171,7 @@ def cmd_launch_uncertain(L, pos, opts):
             else:
                 dropped.append("%s (invalid, not stored)" % key)
         return "dispatched", "dispatched", "%s; reported %s; kept OPEN until the owner resolves it" % (
-            reason, "; ".join(kept + dropped))
+            reason, "; ".join(kept + dropped) or "nothing (handle -, worktree -)")
     update(L, task, "launch-uncertain", opts.get("--owner"), m)
 
 def main(argv):
@@ -1202,7 +1185,7 @@ def main(argv):
     names = {
         "list": ((), ()), "show": ((), ()), "phase": ((), ()), "own": ((), ()), "release": ((), ()),
         "takeover": ((), ("--zach-override",)), "delivery": ((), ()), "evidence": ((), ()), "unlock": ((), ()),
-        "launched": (("--handle", "--worktree", "--branch", "--base"), ()), "launch-failed": (("--reason",), ()),
+        "launched": (("--handle", "--worktree", "--branch", "--base", "--note"), ()),
         "launch-uncertain": (("--reason", "--handle", "--worktree", "--branch"), ()),
     }
     if cmd not in names:
@@ -1211,7 +1194,7 @@ def main(argv):
     fn = {
         "list": cmd_list, "show": cmd_show, "phase": cmd_phase, "own": cmd_own, "release": cmd_release,
         "takeover": cmd_takeover, "delivery": cmd_delivery, "evidence": cmd_evidence, "unlock": cmd_unlock,
-        "launched": cmd_launched, "launch-failed": cmd_launch_failed, "launch-uncertain": cmd_launch_uncertain,
+        "launched": cmd_launched, "launch-uncertain": cmd_launch_uncertain,
     }[cmd]
     fn(L, pos, opts)
 

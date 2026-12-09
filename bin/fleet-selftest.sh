@@ -5091,18 +5091,26 @@ rc=0; lw25 e25 T2 -- --issue LYS-9302 --approval-event lin-evt-1 --approval-by z
     || fail "25: approval reference: exit $rc, approval=$(rec25 e25 approval): $(cat "$R25/err")"
 ok "launcher: a bad issue, partial approval, --owner/--approval-* without --issue, a bad approval time, no actor kind, no owner -> exit 2 with nothing created; the four approval values are stored as a reference with no note"
 
-# f. A failed spawn marks the claim abandoned with the reason; a relaunch is a
-# new claim and moves the old record aside.
+# f. FOLLOWUP-2 #1 (fail safe): a spawn that fails with NOTHING on stdout
+# (here: the branch already exists) still leaves the record OPEN in
+# dispatched with a launch-uncertain event — never abandoned automatically —
+# and a second launch for the issue under another slug is refused. After the
+# owner abandons it, a relaunch claims anew and moves the old record aside.
 git -C "$REPO25" branch agent/selftest-f25
 rc=0; lw25 f25 T2 -- --issue LYS-9401 >"$R25/out" 2>"$R25/err" </dev/null || rc=$?
-[[ $rc -ne 0 && "$(rec25 f25 phase)" == abandoned && "$(rec25 f25 handle)" == - ]] \
-    && tail -1 "$T25/selftest/f25.events" | awk -F'\t' '$5 == "launch-failed" && $7 == "abandoned" && $8 ~ /mock.sh spawn exited/ { ok = 1 } END { exit !ok }' \
-    || fail "25: failed spawn -> exit $rc, record $(rec25 f25 phase): $(tail -1 "$T25/selftest/f25.events")"
+[[ $rc -ne 0 && "$(rec25 f25 phase)" == dispatched && "$(rec25 f25 handle)" == - && "$(rec25 f25 worktree)" == - ]] \
+    && ! grep -q '^handle: \|^worktree: ' "$R25/out" \
+    && tail -1 "$T25/selftest/f25.events" | awk -F'\t' '$5 == "launch-uncertain" && $7 == "dispatched" && $8 ~ /mock.sh spawn exited 1; reported nothing \(handle -, worktree -\)/ { ok = 1 } END { exit !ok }' \
+    && [[ "$(grep -c '^ledger: UNCERTAIN' "$R25/err")" == 1 ]] \
+    && grep -q "^ledger: UNCERTAIN — selftest/f25 stays OPEN (dispatched) after the failed spawn: the driver reported no handle or worktree, but a worker may still have started\. Resolve it: check what exists (the driver output above, git -C $REPO25 worktree list, the mock session list), kill and close out anything found (bin/closeout.sh $REPO25 selftest f25), then bin/fleet-task.sh phase selftest/f25 abandoned\.$" "$R25/err" \
+    || fail "25: failed spawn with empty stdout -> exit $rc, record $(rec25 f25 phase): $(tail -1 "$T25/selftest/f25.events"); $(cat "$R25/err")"
+refused25 f25x LYS-9401 "an open ledger record for issue LYS-9401 exists: selftest/f25"
+ft25 -- phase selftest/f25 abandoned >/dev/null || fail "25: owner abandons f25"
 git -C "$REPO25" branch -D -q agent/selftest-f25
 rc=0; lw25 f25 T2 -- --issue LYS-9401 >"$R25/out" 2>"$R25/err" </dev/null || rc=$?
 [[ $rc -eq 0 && "$(rec25 f25 phase)" == dispatched && "$(ls "$T25/selftest/" | grep -c '^f25\..*\.archived$')" == 1 ]] \
-    || fail "25: relaunch after abandoned -> exit $rc: $(cat "$R25/err"); $(ls -A "$T25/selftest")"
-ok "failed spawn -> record abandoned with the driver's exit as reason; a relaunch claims anew and moves the abandoned record aside"
+    || fail "25: relaunch after the owner abandoned -> exit $rc: $(cat "$R25/err"); $(ls -A "$T25/selftest")"
+ok "FOLLOWUP-2 #1: a spawn failing with empty stdout -> record stays dispatched (handle -, worktree -), launch-uncertain 'reported nothing', one UNCERTAIN resolve line; a second launch of the issue under another slug -> exit 6; after the owner abandons it a relaunch claims anew"
 
 # g. Two concurrent claims for one task, and for one issue: exactly one wins.
 conc25() {   # conc25 NAME ISSUE SLUG... — one background claim per slug, at once
@@ -5304,7 +5312,7 @@ for dmg in extra-field empty-value nul cr unknown-key unknown-phase duplicate-ke
     cp "$T25/selftest/dmg25.task" "$R25/dmg25.bad"
     for cmd25 in "list" "show selftest/dmg25" "phase selftest/dmg25 in-review" "own selftest/dmg25" "release selftest/dmg25" \
                  "takeover selftest/dmg25 --zach-override" "delivery selftest/dmg25 pending" "evidence selftest/dmg25 delivery d1 zach" \
-                 "unlock selftest/dmg25" "launch-failed selftest/dmg25 --reason x" \
+                 "unlock selftest/dmg25" "launch-uncertain selftest/dmg25 --reason x" \
                  "launched selftest/dmg25 --handle mock:x --worktree /x --branch b --base -" \
                  "claim --client selftest --slug other25 --issue LYS-9901 --class internal --tier T3 --harness claude --provider anthropic --model m --branch b"; do
         # shellcheck disable=SC2086
@@ -5372,7 +5380,7 @@ rcn=0; env FLEET_BACKEND=mock FLEET_TASK_DIR="$WORK/tasks25-none" FLEET_ROUTING_
 rm -f "$R25/ghost"
 [[ $rc -eq 1 && $rcn -eq 1 ]] && cmp -s "$R25/gout" "$R25/gnout" || fail "25: ghost spawn: exit $rc / $rcn, stdout differs: $(diff "$R25/gout" "$R25/gnout" 2>&1)"
 [[ "$(grep -c '^ledger: UNCERTAIN' "$R25/gerr")" == 1 ]] \
-    && grep -q "^ledger: UNCERTAIN — selftest/g25 stays OPEN (dispatched): the failed spawn reported handle mock:ghost25 and worktree $R25/ghostwt, .*Resolve it: bin/fleet-ctl.sh kill mock:ghost25, then bin/closeout.sh $REPO25 selftest g25, then bin/fleet-task.sh phase selftest/g25 abandoned\.$" "$R25/gerr" \
+    && grep -q "^ledger: UNCERTAIN — selftest/g25 stays OPEN (dispatched) after the failed spawn: the driver reported handle mock:ghost25 and worktree $R25/ghostwt\. Resolve it: check what exists (.*), run bin/fleet-ctl.sh kill mock:ghost25, kill and close out anything found (bin/closeout.sh $REPO25 selftest g25), then bin/fleet-task.sh phase selftest/g25 abandoned\.$" "$R25/gerr" \
     || fail "25: ghost spawn resolve line: $(cat "$R25/gerr")"
 [[ "$(rec25 g25 phase)|$(rec25 g25 handle)|$(rec25 g25 worktree)|$(rec25 g25 branch)" == "dispatched|mock:ghost25|$R25/ghostwt|agent/selftest-ghost" ]] \
     && tail -1 "$T25/selftest/g25.events" | awk -F'\t' '$5 == "launch-uncertain" && $8 ~ /mock.sh spawn exited 1; reported handle mock:ghost25/ { ok = 1 } END { exit !ok }' \
@@ -5434,9 +5442,20 @@ WTB25="$(sed -n 's/^worktree: //p' "$R25/out")"
 git -C "$REPO25" branch side25 main
 git -C "$REPO25" -c user.email=s@local -c user.name=s commit -q --allow-empty -m main-moves
 git -C "$REPO25" rev-parse --short side25 > "$R25/base-at"
+# FOLLOWUP-2 #2: the branch's own reflog wins over a driver base line that
+# names another commit (a fetch after the cut); the event notes the
+# disagreement. The line is only the fallback when there is no reflog.
 rc=0; lw25 bs25b T2 -- --issue LYS-9902 >"$R25/out" 2>/dev/null </dev/null || rc=$?
+[[ $rc -eq 0 && "$(rec25 bs25b base)" == "$(git -C "$REPO25" rev-parse main)" ]] \
+    && grep -F "base disagreement: the driver's base line names $(git -C "$REPO25" rev-parse side25); stored the branch's creation commit from its reflog" "$T25/selftest/bs25b.events" | grep -q $'\tlaunched\t' \
+    || fail "25: base line disagreeing with the reflog: base $(rec25 bs25b base): $(tail -1 "$T25/selftest/bs25b.events")"
+git -C "$REPO25" config core.logAllRefUpdates false
+rc=0; lw25 bs25c T2 -- --issue LYS-9903 >"$R25/out" 2>/dev/null </dev/null || rc=$?
+git -C "$REPO25" config --unset core.logAllRefUpdates
 rm -f "$R25/worker-commits" "$R25/base-at"
-[[ $rc -eq 0 && "$(rec25 bs25b base)" == "$(git -C "$REPO25" rev-parse side25)" ]] || fail "25: base from a 'base: <ref> @ <short sha>' line: $(rec25 bs25b base)"
-ok "FOLLOWUP-1 #4: base = the branch's creation commit (reflog), not the worker's HEAD; a driver 'base: <ref> @ <short sha>' line wins and is expanded to the full SHA"
+[[ $rc -eq 0 && "$(rec25 bs25c base)" == "$(git -C "$REPO25" rev-parse side25)" ]] \
+    && tail -1 "$T25/selftest/bs25c.events" | grep -q "base from the driver's base line (the branch reflog could not be read)" \
+    || fail "25: base fallback without a reflog: $(rec25 bs25c base): $(tail -1 "$T25/selftest/bs25c.events")"
+ok "FOLLOWUP-1 #4 / FOLLOWUP-2 #2: base = the branch's creation commit from its reflog, not the worker's HEAD; a disagreeing driver 'base: <ref> @ <short sha>' line is noted in the event, not stored; without a reflog the line is the fallback, expanded to the full SHA"
 
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, task ledger) verified" >&2
