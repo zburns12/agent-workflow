@@ -61,8 +61,15 @@ because Pi runs in Rex. Launch from a Rex terminal with
 anything). Its profile is committed in `pi/orchestrator/` and materialized
 at `${FLEET_PI_HOME:-~/.local/state/fleet-pi-orchestrator}` (auth, Linear
 OAuth, sessions); the global Pi profile in `~/.pi/agent` is not used. The
-OpenRouter key comes from keychain item `fleet-openrouter-key`. Install,
-live checks and rollback (delete that directory):
+OpenRouter key comes from keychain item `fleet-openrouter-key` and from
+nowhere else (LYS-787): an `OPENROUTER_API_KEY` in the launching shell is
+ignored (one line names it), a missing item refuses the launch, and every
+other credential-like variable (`GH_TOKEN`, `GITHUB_TOKEN`, `LINEAR_API_KEY`,
+`SSH_AUTH_SOCK`, other providers' keys …) is removed before Pi starts, names
+printed. The `env -u OPENROUTER_API_KEY` workaround is no longer needed. The
+launcher's `CREDENTIALS` table lists each credential (variable, keychain item,
+enabled or not); adding one is a row. Install, live checks and rollback
+(delete that directory):
 `patches/pi-rex-migration.md`.
 
 **Pi workers (LYS-771).** Tiers whose route harness is `pi` (T0 on LM
