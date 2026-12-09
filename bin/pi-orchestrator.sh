@@ -2,7 +2,16 @@
 # Tracing off FIRST, before any line can expand the key: an inherited
 # SHELLOPTS=xtrace or `bash -x pi-orchestrator.sh` would otherwise print it
 # (PS4 / BASH_XTRACEFD only matter while tracing is on, and it never is).
+# An inherited BASH_ENV is sourced before line 1 and may leave a trap (e.g.
+# `trap 'export GITHUB_TOKEN=…' DEBUG`, which fires before every command, the
+# final `cd` included) or define functions: clear every trap, switch tracing,
+# verbose, functrace and errtrace off again (the bin/pi-worker.sh technique,
+# LYS-787 FOLLOWUP-2), then drop every function defined so far — none is the
+# launcher's yet, so each came from the environment or BASH_ENV.
 set +x
+trap - DEBUG ERR RETURN EXIT HUP INT QUIT PIPE TERM ALRM USR1 USR2
+set +xv +o functrace +o errtrace
+for _f in $(builtin compgen -A function); do builtin unset -f "$_f"; done; unset _f
 #
 # pi-orchestrator.sh — start Pi as the fleet orchestrator (LYS-750 phase A).
 #
@@ -311,7 +320,9 @@ enabled_var() {
 #            shell startup variables that would bring credentials back in the
 #            first bash Pi runs (finding 2): BASH_ENV ENV PROMPT_COMMAND PS4
 #            CDPATH GLOBIGNORE; silent, as before
-#   FUNCS    exported shell functions (BASH_FUNC_<name>%%): unset -f
+#   FUNCS    exported shell functions (BASH_FUNC_<name>%%): one the launcher
+#            defines loses its export attribute (export -n -f, so it still
+#            exists); any other is unset -f
 #   SHELLOPTS / BASHOPTS are readonly in bash: unexported, as bin/pi-worker.sh does
 # KEEP_NAMES: names that match a shape but are needed and hold no secret.
 # Empty: none found in a normal Rex shell (OSC7577_TOKEN, Rex's program-resume
@@ -498,26 +509,23 @@ for j in "${!CRED_VARS[@]}"; do
     KEY=""
 done
 
-# ── scrub the environment, then verify it (before anything is created) ──
-# Names only, never a value. Unset in this shell: Pi inherits the result.
+# ── scrub the environment (names only, never a value; unset in this shell,
+# Pi inherits the result) ──
 [[ ${#IGNORED[@]} -eq 0 ]] || echo "pi-orchestrator: ignored inherited ${IGNORED[*]} (value not used; taken from the keychain item instead)" >&2
 [[ ${#REMOVED[@]} -eq 0 ]] || echo "pi-orchestrator: removed from Pi's environment: ${REMOVED[*]}" >&2
 for v in "${SCRUB[@]+"${SCRUB[@]}"}" "${IGNORED[@]+"${IGNORED[@]}"}" "${REMOVED[@]+"${REMOVED[@]}"}"; do unset "$v" 2>/dev/null || true; done
-for f in "${FUNCS[@]+"${FUNCS[@]}"}"; do unset -f "$f" 2>/dev/null || true; done
+# Never unset a function the launcher defines (the next call would exit 127):
+# drop its export instead. Every inherited function was unset on line 1, so a
+# function that still exists here is the launcher's. Any other is unset.
+for f in "${FUNCS[@]+"${FUNCS[@]}"}"; do
+    if declare -F "$f" >/dev/null; then
+        export -n -f "$f" 2>/dev/null || true
+    else
+        unset -f "$f" 2>/dev/null || true
+    fi
+done
 # SHELLOPTS / BASHOPTS are readonly in bash: drop the export instead.
 export -n SHELLOPTS BASHOPTS 2>/dev/null || true
-# Verify against the real environment: anything not plain, any exported
-# function, or any name that still classifies as non-pass refuses the launch.
-read_env
-LEFT=0
-for v in "${ENV_NAMES[@]+"${ENV_NAMES[@]}"}"; do
-    classify "$v"; [[ "$CLASS" == pass ]] || LEFT=$((LEFT + 1))
-done
-LEFT=$((LEFT + BAD_NAMES + ${#ENV_FUNCS[@]}))
-if [[ $LEFT -ne 0 ]]; then
-    KEYS=()
-    refuse "$LEFT variable(s) the launcher removes are still in the environment after the scrub — start from a clean shell (names and values not shown). Pi was not started; nothing was created."
-fi
 
 # ── materialize the profile (idempotent; auth and sessions untouched) ──
 umask 077
@@ -528,6 +536,22 @@ mv -f "$TMP" "$AGENT_DIR/settings.json"
 TMP="$AGENT_DIR/.mcp.json.tmp.$$"
 cp "$PROFILE/mcp.json" "$TMP"
 mv -f "$TMP" "$AGENT_DIR/mcp.json"
+cd "$ORCH_DIR"
+
+# ── verify, LAST: nothing that can run a command hook (cd, mkdir, the
+# materialize step) happens between here and exec except the export of the
+# keychain values. Anything not plain, any exported function, or any name that
+# still classifies as non-pass refuses the launch.
+read_env
+LEFT=0
+for v in "${ENV_NAMES[@]+"${ENV_NAMES[@]}"}"; do
+    classify "$v"; [[ "$CLASS" == pass ]] || LEFT=$((LEFT + 1))
+done
+LEFT=$((LEFT + BAD_NAMES + ${#ENV_FUNCS[@]}))
+if [[ $LEFT -ne 0 ]]; then
+    KEYS=()
+    refuse "$LEFT variable(s) the launcher removes are still in the environment after the scrub — start from a clean shell (names and values not shown). Pi was not started (only the agent dir's settings.json / mcp.json were written)."
+fi
 
 # The keys go into this shell's environment and Pi inherits them: never an
 # argument of any process (no `env VAR=…`, no --api-key), so `ps` never shows
@@ -538,5 +562,4 @@ for j in "${!CRED_VARS[@]}"; do
     KEYS[$j]=""
 done
 export PI_CODING_AGENT_DIR="$AGENT_DIR"
-cd "$ORCH_DIR"
 exec "$PI_BIN" "${PI_ARGV[@]}"

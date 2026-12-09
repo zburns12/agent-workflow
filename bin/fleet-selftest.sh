@@ -5044,7 +5044,9 @@ fi
 grep -q STRAY27 "$PIREC/env" && fail "27g: a startup variable's value reached pi"
 reset27
 rc=0; pio BASH_ENV="$WORK/bashenv27" $'BASH_FUNC_leak27%%=() {  echo STRAY27\n}' FLEET_PI_HOME="$H27" -- --plan >"$WORK/p27.out" 2>&1 || rc=$?
-[[ $rc -eq 0 ]] && grep -q '^env-scrub: .*BASH_ENV ENV PROMPT_COMMAND PS4 CDPATH GLOBIGNORE.*(set now: BASH_ENV).*(functions now: leak27)' "$WORK/p27.out" \
+# FOLLOWUP-2: inherited functions are dropped on the launcher's first line, so --plan sees none left
+[[ $rc -eq 0 ]] && grep -q '^env-scrub: .*BASH_ENV ENV PROMPT_COMMAND PS4 CDPATH GLOBIGNORE + exported functions.*(set now: BASH_ENV)' "$WORK/p27.out" \
+    && ! grep -q 'functions now' "$WORK/p27.out" \
     || fail "27g: --plan does not report the startup scrub: $(grep '^env-scrub' "$WORK/p27.out")"
 pi_home_same "27g"
 ok "pi-orchestrator: BASH_ENV, ENV, PROMPT_COMMAND, PS4, CDPATH, GLOBIGNORE and an exported function (BASH_FUNC_*) never reach pi; SHELLOPTS unexported; --plan names them"
@@ -5064,5 +5066,29 @@ for bad in 'OPENAI_API_KEY[0]=sk-STRAY27-arr' $'NL27\nOPENAI_API_KEY=sk-STRAY27-
 done
 pi_home_same "27h"
 ok "pi-orchestrator: OPENAI_API_KEY[0], a name with a newline, a non-identifier exported function -> REFUSED (exit 2, one line with the count, no name or value), launch and --plan, nothing read or created"
+
+# i. FOLLOWUP-2 #1: a DEBUG trap installed by BASH_ENV (fires on the final cd) cannot re-export a credential
+printf '%s\n' 'trap '"'"'case "$BASH_COMMAND" in cd\ *) export GITHUB_TOKEN=gh-STRAY27-trap ;; esac'"'"' DEBUG' > "$WORK/bashenv27-trap"
+printf '%s\n' 'trap '"'"'export GITHUB_TOKEN=gh-STRAY27-trap2'"'"' DEBUG RETURN' > "$WORK/bashenv27-trap2"
+for be in "$WORK/bashenv27-trap" "$WORK/bashenv27-trap2"; do
+    reset27
+    rc=0; pio FAKE_SEC_KEY="$KC27" BASH_ENV="$be" FLEET_PI_HOME="$H27" REX_BLOCK=block:0 >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
+    [[ $rc -eq 0 && -s "$PIREC/argv" ]] || fail "27i: launch with a trap-installing BASH_ENV (${be##*/}) -> exit $rc: $(cat "$WORK/p27.err")"
+    grep -q 'STRAY27-trap' "$PIREC/env" && fail "27i: a credential exported by a BASH_ENV DEBUG trap (${be##*/}) reached pi"
+    if grep -q '^GITHUB_TOKEN=' "$PIREC/env"; then fail "27i: GITHUB_TOKEN reached pi (${be##*/})"; fi
+done
+pi_home_same "27i"
+ok "pi-orchestrator: a BASH_ENV that installs a DEBUG/RETURN trap exporting GITHUB_TOKEN (on the final cd, or on every command) -> traps cleared on line 1, launch succeeds, the marker never reaches pi"
+
+# j. FOLLOWUP-2 #2: exported functions named like the launcher's helpers neither break the launch nor reach pi
+reset27
+rc=0; pio FAKE_SEC_KEY="$KC27" $'BASH_FUNC_read_env%%=() {  echo STRAY27-fn\n}' $'BASH_FUNC_classify%%=() {  echo STRAY27-fn\n}' \
+    $'BASH_FUNC_other27%%=() {  echo STRAY27-fn\n}' FLEET_PI_HOME="$H27" REX_BLOCK=block:0 >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
+[[ $rc -eq 0 && -s "$PIREC/argv" ]] || fail "27j: launch with exported read_env / classify functions -> exit $rc: $(cat "$WORK/p27.err")"
+grep -q '^BASH_FUNC_' "$PIREC/env" && fail "27j: an exported function reached pi: $(grep '^BASH_FUNC_' "$PIREC/env")"
+grep -q STRAY27 "$PIREC/env" && fail "27j: an inherited function body reached pi"
+grep -qx "OPENROUTER_API_KEY=$KC27" "$PIREC/env" || fail "27j: pi did not get the keychain value"
+pi_home_same "27j"
+ok "pi-orchestrator: caller-exported functions named read_env and classify (+ another) -> launch succeeds, no BASH_FUNC_* reaches pi"
 
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection) verified" >&2
