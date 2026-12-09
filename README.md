@@ -145,6 +145,16 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   GitHub App, for the orchestrator's push and draft PR; private key from
   keychain item `fleet-github-app-key`, IDs from `fleet-gh-token.conf`;
   built and stub-tested, NOT live until the App exists, LYS-796)
+- `bin/fleet-task.sh` — the shared task ledger (LYS-789): one private
+  `key=value` record per dispatched task under
+  `${FLEET_TASK_DIR:-~/.local/state/fleet-tasks}`, claimed by
+  `launch-worker.sh --issue LYS-n` (a second open claim for the issue or
+  the client/slug is refused) and changed only through `list` / `show` /
+  `phase` / `own` / `release` / `takeover` / `delivery` / `evidence` /
+  `unlock`, with one owner (the orchestrator's Rex block), a phase table,
+  a separate delivery field, an append-only event log, and atomic,
+  lock-protected writes. No worker state and no approvals are stored;
+  the header is the reference.
 - `drivers/` — one file per control-plane backend (`t3code.sh`, `cmux.sh`,
   `herdr.sh`, `rex.sh`, `mock.sh`) behind the five-operation fleet driver contract
   defined in `drivers/_contract.sh` (spawn / prompt / state / output / kill,

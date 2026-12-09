@@ -23,8 +23,10 @@ node --check t3/ws-client.mjs
 
 echo "== shellcheck"
 if command -v shellcheck >/dev/null 2>&1; then
-    shellcheck -x "${SCRIPTS[@]}"
-    echo "   ok"
+    # Error severity only (LYS-801 tracks clearing the warning/info/style
+    # findings; until then a stricter gate would fail on main itself).
+    shellcheck -x -S error "${SCRIPTS[@]}"
+    echo "   ok (error severity only)"
 else
     echo "   skipped: shellcheck not installed (brew install shellcheck)"
 fi

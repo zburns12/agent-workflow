@@ -50,10 +50,34 @@ scripts so they cannot drift.
 3. **Launch the worker** — run:
 
    ```
+   FLEET_ACTOR_KIND=engineering-agent FLEET_ACTOR_HARNESS=<claude|pi> \
    ~/code/agent-workflow/bin/launch-worker.sh \
        --client <client-slug> --task-slug <task-slug> \
-       --tier <T2|T3|X> --spec ~/code/agent-workflow/orchestrator/specs/{client}--{slug}.md
+       --tier <T2|T3|X> --spec ~/code/agent-workflow/orchestrator/specs/{client}--{slug}.md \
+       --issue <LYS-n>
    ```
+
+   `--issue` claims the task in the shared task ledger (LYS-789,
+   `bin/fleet-task.sh`, `${FLEET_TASK_DIR:-~/.local/state/fleet-tasks}`)
+   after the data-class gate allows the launch and before the driver runs.
+   The owner is your Rex block (`REX_BLOCK`); outside Rex pass
+   `--owner <id>`. `FLEET_ACTOR_KIND` is required with `--issue` (declared,
+   not proven). If the task carries an execution-approval reference, pass
+   all four of `--approval-event <linear-event-id> --approval-by <approver>
+   --approval-time <YYYY-MM-DDTHH:MM:SSZ> --approval-scope <scope-hash>`;
+   without them one `note:` says none is recorded (a reference, never an
+   approval; nothing is refused for it). **Exit 6 with one `REFUSED:` line**
+   means an open ledger record already exists for that issue or that
+   client/slug — another orchestrator (or you, earlier) owns it. Nothing
+   was created; do not relaunch: run `bin/fleet-task.sh show
+   {client}/{slug}` and follow the owner. A failed launch never abandons
+   the record: it stays open (`dispatched`) and one stderr `ledger:
+   UNCERTAIN` line says what to do — check what exists (the driver output,
+   `git worktree list`, the backend's session list), kill and close out
+   anything found, then `bin/fleet-task.sh phase {client}/{slug} abandoned`
+   before relaunching. A launch without `--issue` still
+   works and prints one `ledger: NOT RECORDED` warning — use it only while
+   a procedure has not been synced yet.
 
    The script resolves repo / tier / model / branch, then launches through
    a backend driver (`drivers/{backend}.sh`; contract in
@@ -324,10 +348,19 @@ scripts so they cannot drift.
    The worker's instructions (retry-once on gate failure, hard stop, write
    SUMMARY.md) are already inside the spec — do not repeat them in chat.
 
-4. **Record** — comment on the Linear issue: dispatched, tier/model,
-   control plane, handle, thread ID or workspace name, branch, worktree
-   path (the one the script printed — never computed). Move
-   issue to In Progress. Update your own in-flight list.
+4. **Record** — the launcher already wrote the ledger record (handle,
+   worktree, branch, base SHA; the last stdout line is `ledger: ...`).
+   Check it with `bin/fleet-task.sh show {client}/{slug}`. Comment on the
+   Linear issue: dispatched, tier/model, control plane, handle, thread ID
+   or workspace name, branch, worktree path (the one the script printed —
+   never computed). Move issue to In Progress. From here, every
+   orchestration fact goes through `bin/fleet-task.sh` (same commands from
+   Claude Code and Pi): `phase <task> verifying|follow-up|in-review|merged|
+   closed|abandoned`, `delivery <task> pending|approved|delivered`,
+   `evidence <task> pr <url>` (and `merge`, `delivery`,
+   `execution-approval` references), `list` for open tasks. Worker state
+   is never in the ledger — `bin/fleet-ctl.sh state <handle>`.
+   `orchestrator/in-flight.md` is optional notes, not the record.
 
 ## Verify procedure (when a worker finishes)
 

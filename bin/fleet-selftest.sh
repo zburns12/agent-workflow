@@ -5160,6 +5160,571 @@ done
 pi_home_same "27l"
 ok "pi-orchestrator: REDIS_URL, HTTPS_PROXY and QUERY_URL (password + query) with a URL password, and APP_DSN, removed and named (launch and --plan); passwords reach neither pi nor any output; HOMEPAGE_URL, NO_PROXY and a URL with a port and an @ in its query pass"
 
+echo "== 25. task ledger (LYS-789: bin/fleet-task.sh and launch-worker.sh --issue; mock + rex-stub drivers, temp FLEET_TASK_DIR, stub rex for liveness, never the real ledger)" >&2
+# Sandbox kit with a recorder mock driver (argv, then the real mock driver) and
+# tripwires for t3code / cmux / herdr. Every ledger lives under $WORK; the
+# owner ids are fake Rex block ids; liveness asks a stub rex (FLEET_REX_BIN).
+SB25="$WORK/kit25" R25="$WORK/rec25" REPO25="$WORK/repo25" T25="$WORK/tasks25" LOG25="$WORK/log25/decisions.log"
+mkdir -p "$SB25/bin" "$SB25/drivers" "$SB25/t3" "$SB25/routing" "$R25"
+cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-task.sh" "$SB25/bin/"
+cp "$KIT_ROOT/drivers/_contract.sh" "$SB25/drivers/"
+cp "$KIT_ROOT/drivers/mock.sh" "$SB25/drivers/mock-real.sh"
+cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB25/t3/"
+cp "$KIT_ROOT/routing/routes.tsv" "$SB25/routing/"
+policy_kit "$SB25"
+# FOLLOWUP-1: $R25/ghost makes the spawn fail AFTER reporting a handle and a
+# worktree; $R25/worker-commits makes the "worker" commit in its worktree
+# before the launcher reads the base; $R25/base-at adds `base: main @ <sha>`.
+cat > "$SB25/drivers/mock.sh" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$@" > "$R25/argv"
+if [[ -e "$R25/ghost" ]]; then
+    echo "handle: mock:ghost25"; echo "worktree: $R25/ghostwt"; echo "branch: agent/selftest-ghost"
+    echo "error: selftest ghost spawn (a worker may be left)" >&2; exit 1
+fi
+out="\$("\$(dirname "\$0")/mock-real.sh" "\$@")"; rc=\$?
+printf '%s\n' "\$out"
+[[ \$rc -eq 0 && -e "$R25/base-at" ]] && echo "base: main @ \$(cat "$R25/base-at")"
+if [[ \$rc -eq 0 && -e "$R25/worker-commits" ]]; then
+    git -C "\$(sed -n 's/^worktree: //p' <<<"\$out")" -c user.email=w@local -c user.name=worker commit -q --allow-empty -m worker-commit
+fi
+exit \$rc
+EOF
+for real in t3code cmux herdr rex; do
+    printf '#!/usr/bin/env bash\necho "SELFTEST TRIPWIRE: drivers/%s.sh (ledger sandbox)" >&2\ntouch "%s/TRIPPED"\nexit 99\n' \
+        "$real" "$WORK" > "$SB25/drivers/$real.sh"
+done
+chmod +x "$SB25"/bin/*.sh "$SB25"/drivers/*.sh
+make_scratch_repo "$REPO25"
+L25="$SB25/bin/launch-worker.sh" FT25="$SB25/bin/fleet-task.sh"
+OWN25="block:11111111-1111-4111-8111-111111111111" OTH25="block:22222222-2222-4222-8222-222222222222"
+# Stub rex for takeover liveness: `block ls -s <block> --json` lists the block
+# when it is a line of $REX25/live, exits 1 when $REX25/unknown exists, else
+# exits 3 "not found" like the real CLI. Every argv is logged.
+REX25="$WORK/rex25"; mkdir -p "$REX25"; : > "$REX25/live"
+cat > "$REX25/rex" <<'PYREX'
+#!/usr/bin/env python3
+import json, os, sys
+D = os.environ["REX25_DIR"]
+with open(os.path.join(D, "calls"), "a") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\n")
+a = sys.argv[1:]
+if a[:1] != ["--autostart=false"] or a[1:4] != ["block", "ls", "-s"] or a[5:] != ["--json"]:
+    sys.stderr.write("stub rex: unsupported %s\n" % a); sys.exit(2)
+if os.path.exists(os.path.join(D, "unknown")):
+    sys.stderr.write("Error: connection refused\n"); sys.exit(1)
+live = open(os.path.join(D, "live")).read().split()
+if a[4] in live:
+    print(json.dumps({"blocks": [{"block_id": a[4], "placement": "placed"}]})); sys.exit(0)
+sys.stderr.write('Error: session target "%s" not found: no open block has ID "%s"\n' % (a[4], a[4])); sys.exit(3)
+PYREX
+chmod +x "$REX25/rex"
+# ft25 [ENV=VAL...] -- ARGS — fleet-task.sh as the owner, an engineering agent.
+ft25() {
+    local envs=()
+    while [[ "$1" != -- ]]; do envs+=("$1"); shift; done; shift
+    env FLEET_TASK_DIR="$T25" FLEET_ACTOR_KIND=engineering-agent FLEET_ACTOR_HARNESS=claude REX_BLOCK="$OWN25" \
+        FLEET_REX_BIN="$REX25/rex" REX25_DIR="$REX25" FLEET_TASK_LOCK_WAIT=0 ${envs[@]+"${envs[@]}"} "$FT25" "$@"
+}
+# lw25 SLUG TIER [ENV=VAL...] -- [launcher args] — the kit25 launcher on mock.
+lw25() {
+    local slug="$1" t="$2" envs=(); shift 2
+    while [[ "$1" != -- ]]; do envs+=("$1"); shift; done; shift
+    env FLEET_BACKEND=mock FLEET_TASK_DIR="$T25" FLEET_ROUTING_LOG="$LOG25" FLEET_ACTOR_KIND=engineering-agent \
+        FLEET_ACTOR_HARNESS=claude REX_BLOCK="$OWN25" ${envs[@]+"${envs[@]}"} \
+        "$L25" --client selftest --task-slug "$slug" --tier "$t" --spec "$SPEC" --repo "$REPO25" "$@"
+}
+rec25() { sed -n "s/^$2=//p" "$T25/selftest/$1.task"; }
+mode25() { stat -f %Lp "$1" 2>/dev/null || stat -c %a "$1"; }
+launched25() { if [[ -f "$LOG25" ]]; then awk -F'\t' '$2 == "launched"' "$LOG25" | wc -l | tr -d ' '; else echo 0; fi; }
+state25() { git -C "$REPO25" for-each-ref --format='%(refname)'; git -C "$REPO25" worktree list --porcelain; find "$FLEET_MOCK_DIR" 2>/dev/null || true; launched25; }
+# mkrec25 SLUG PHASE DELIVERY OWNER [ISSUE] — a valid fixture record (written by the test, as a kit script would).
+mkrec25() {
+    mkdir -p "$T25/selftest"; chmod 700 "$T25" "$T25/selftest"
+    printf '%s\n' client=selftest "slug=$1" "issue=${5:-LYS-$((RANDOM + 20000))}" class=internal tier=T3 harness=claude \
+        provider=anthropic model=claude-opus-5-5 handle=mock:fixture worktree=/tmp/fixture "branch=agent/selftest-$1" \
+        base=0123456789abcdef0123456789abcdef01234567 "phase=$2" "delivery=$3" "owner=$4" created=2026-12-08T10:00:00Z \
+        updated=2026-12-08T10:00:00Z pr=- approval=- > "$T25/selftest/$1.task"
+    chmod 600 "$T25/selftest/$1.task"
+}
+evlines25() { if [[ -f "$T25/selftest/$1.events" ]]; then wc -l < "$T25/selftest/$1.events" | tr -d ' '; else echo 0; fi; }
+
+# a. A launch with --issue claims, then completes the record; the driver argv is
+# the one without --issue; the ledger is private; claim + launched events.
+rm -f "$R25/argv"
+rc=0; lw25 t25a T2 -- --issue LYS-9001 >"$R25/out" 2>"$R25/err" </dev/null || rc=$?
+[[ $rc -eq 0 ]] || fail "25: launch with --issue exited $rc: $(cat "$R25/out" "$R25/err")"
+printf '%s\n' spawn --repo "$REPO25" --branch agent/selftest-t25a --base "" --agent claudeAgent --model claude-sonnet-5-5 \
+    --spec "$SPEC" --client selftest --slug t25a --tier T2 | cmp -s - "$R25/argv" || fail "25: --issue changed the driver argv: $(cat "$R25/argv")"
+H25="$(sed -n 's/^handle: //p' "$R25/out")" W25="$(sed -n 's/^worktree: //p' "$R25/out")"
+[[ "$(rec25 t25a issue)|$(rec25 t25a phase)|$(rec25 t25a delivery)|$(rec25 t25a owner)|$(rec25 t25a handle)|$(rec25 t25a worktree)|$(rec25 t25a branch)|$(rec25 t25a base)|$(rec25 t25a class)|$(rec25 t25a approval)" \
+    == "LYS-9001|dispatched|not-required|$OWN25|$H25|$W25|agent/selftest-t25a|$(git -C "$REPO25" rev-parse main)|internal|-" ]] \
+    || fail "25: completed record: $(cat "$T25/selftest/t25a.task")"
+[[ "$(tail -1 "$R25/out")" == "ledger: selftest/t25a launched: - -> $H25" ]] || fail "25: launch stdout last line: $(tail -1 "$R25/out")"
+grep -q '^note: no execution-approval reference is recorded for selftest/t25a' "$R25/err" && ! grep -q 'NOT RECORDED' "$R25/err" \
+    || fail "25: launch stderr: $(cat "$R25/err")"
+[[ "$(mode25 "$T25")$(mode25 "$T25/selftest")$(mode25 "$T25/selftest/t25a.task")$(mode25 "$T25/selftest/t25a.events")" == 700700600600 ]] \
+    || fail "25: ledger modes are not 700/700/600/600"
+awk -F'\t' 'NF != 8 { bad = 1 } END { exit bad }' "$T25/selftest/t25a.events" \
+    && [[ "$(cut -f2,3,4,5,6,7 "$T25/selftest/t25a.events" | tr '\t' '|')" == "engineering-agent|claude|$OWN25|claim|-|dispatched"$'\n'"engineering-agent|claude|$OWN25|launched|-|$H25" ]] \
+    || fail "25: event lines: $(cat "$T25/selftest/t25a.events")"
+ok "launch --issue: driver argv unchanged, record claimed then completed (handle, worktree, branch, base SHA, owner REX_BLOCK, delivery not-required for internal), one approval note, 700/600, claim + launched events of 8 fields"
+
+# b. A second launch for the same issue, or the same client and slug, is
+# refused with one REFUSED: line and exit 6: nothing created anywhere.
+refused25() {   # refused25 SLUG ISSUE WANT
+    local before; before="$(state25)"; rm -f "$R25/argv"
+    rc=0; lw25 "$1" T2 -- --issue "$2" >"$R25/out" 2>"$R25/err" </dev/null || rc=$?
+    [[ $rc -eq 6 && ! -s "$R25/out" && "$(wc -l < "$R25/err" | tr -d ' ')" == 1 && ! -e "$R25/argv" ]] \
+        && grep -q "^REFUSED: launch of selftest/$1 (issue $2): .*$3.* Nothing was created" "$R25/err" \
+        || fail "25: second launch $1 $2 -> exit $rc (want 6, one REFUSED line, driver not run): $(cat "$R25/out" "$R25/err")"
+    [[ "$before" == "$(state25)" ]] || fail "25: refused launch $1 created a branch, worktree, mock state or launched line"
+}
+refused25 t25b LYS-9001 "an open ledger record for issue LYS-9001 exists: selftest/t25a"
+[[ ! -e "$T25/selftest/t25b.task" ]] || fail "25: the refused launch left a record"
+refused25 t25a LYS-9002 "an open ledger record for selftest/t25a exists (issue LYS-9001"
+[[ "$(evlines25 t25a)" == 2 && "$(rec25 t25a issue)" == LYS-9001 ]] || fail "25: a refused launch touched the open record"
+ok "second launch: same --issue (other slug) and same client/slug (other issue) -> exit 6, one REFUSED: line, no driver, no branch/worktree/mock state/launched line, no record"
+
+# The same on the rex backend against the section-17 stub: the second launch
+# creates no Rex session (no \`new\` call).
+cp "$KIT_ROOT/bin/fleet-task.sh" "$SB8/bin/"
+RS25="$WORK/rexstub25"; T25R="$WORK/tasks25rex"; mkdir -p "$RS25"
+rl25() {
+    env HOME="$RHOME" RSTUB_DIR="$RS25" REX_PIN_FILE="$SB8/drivers/rex.env" FLEET_REX_BIN="$RBIN/rex" \
+        FLEET_REX_SERVER="$RSOCK" FLEET_REX_CONFIRM_SECS=3 FLEET_REX_STATE_DIR="$WORK/rex-state" REX_BLOCK="$OWN25" \
+        FLEET_BACKEND=rex FLEET_TASK_DIR="$T25R" FLEET_ROUTING_LOG="$LOG25" FLEET_ACTOR_KIND=engineering-agent \
+        "$SB8/bin/launch-worker.sh" --client selftest --task-slug "$1" --tier T2 --spec "$SPEC" --repo "$RREPO" --issue "$2"
+}
+news25() { grep -c '^\["--autostart=false", "-S", "[^"]*", "new"' "$RS25/calls" 2>/dev/null || true; }
+rc=0; rl25 r25a LYS-9101 >"$R25/rout" 2>"$R25/rerr" </dev/null || rc=$?
+[[ $rc -eq 0 && "$(news25)" == 1 ]] && [[ "$(sed -n 's/^handle=//p' "$T25R/selftest/r25a.task")" == "$(sed -n 's/^handle: //p' "$R25/rout")" ]] \
+    && sed -n 's/^handle=//p' "$T25R/selftest/r25a.task" | grep -q '^rex:' || fail "25: rex launch with --issue -> exit $rc: $(cat "$R25/rerr")"
+for second25 in "r25b LYS-9101" "r25a LYS-9102"; do
+    read -r s25 i25 <<<"$second25"
+    before="$(git -C "$RREPO" for-each-ref --format='%(refname)'; git -C "$RREPO" worktree list --porcelain; launched25)"
+    rc=0; rl25 "$s25" "$i25" >"$R25/rout" 2>"$R25/rerr" </dev/null || rc=$?
+    [[ $rc -eq 6 && "$(news25)" == 1 && "$(wc -l < "$R25/rerr" | tr -d ' ')" == 1 ]] && grep -q '^REFUSED: launch of' "$R25/rerr" \
+        && [[ "$before" == "$(git -C "$RREPO" for-each-ref --format='%(refname)'; git -C "$RREPO" worktree list --porcelain; launched25)" ]] \
+        || fail "25: second rex launch $second25 -> exit $rc, rex new calls $(news25): $(cat "$R25/rerr")"
+done
+ok "rex stub: a launch with --issue records the rex: handle; a second launch for the same issue or the same task -> exit 6 with no Rex session, branch, worktree or launched line"
+
+# c. The data-class gate runs first: a denied launch claims nothing (the ledger
+# directory is not even created); --plan writes nothing and says what the claim would do.
+T25D="$WORK/tasks25-denied"
+rc=0; env FLEET_TASK_DIR="$T25D" FLEET_BACKEND=mock FLEET_ROUTING_LOG="$LOG25" FLEET_ACTOR_KIND=human REX_BLOCK="$OWN25" \
+    "$L25" --client nobody --task-slug d25 --tier T2 --spec "$SPEC" --repo "$REPO25" --issue LYS-9201 >"$R25/out" 2>"$R25/err" </dev/null || rc=$?
+[[ $rc -eq 5 && ! -e "$T25D" ]] && grep -q '^DENIED: client nobody' "$R25/err" || fail "25: denied launch with --issue -> exit $rc, ledger $(ls -A "$T25D" 2>&1): $(cat "$R25/err")"
+rc=0; env FLEET_TASK_DIR="$T25D" FLEET_BACKEND=mock FLEET_ACTOR_KIND=human REX_BLOCK="$OWN25" \
+    "$L25" --client selftest --task-slug p25 --tier T2 --spec "$SPEC" --repo "$REPO25" --issue LYS-9202 --plan >"$R25/out" 2>"$R25/err" || rc=$?
+[[ $rc -eq 0 && ! -e "$T25D" ]] && [[ "$(grep '^ledger' "$R25/out")" == "ledger: would claim selftest/p25 (issue LYS-9202, phase dispatched, delivery not-required, owner $OWN25)"$'\n'"ledger-approval: no execution-approval reference would be recorded (not refused on that ground)" ]] \
+    || fail "25: --plan with --issue: exit $rc: $(cat "$R25/out" "$R25/err")"
+before="$(state25; ls -lR "$T25")"
+rc=0; lw25 t25a T2 -- --issue LYS-9203 --plan >"$R25/out" 2>/dev/null || rc=$?
+[[ $rc -eq 0 && "$before" == "$(state25; ls -lR "$T25")" ]] && grep -q '^ledger: would REFUSE the claim of selftest/t25a: an open ledger record for selftest/t25a exists' "$R25/out" \
+    || fail "25: --plan for an open task: exit $rc: $(cat "$R25/out")"
+ok "gate first: a denied --issue launch exits 5 and creates no ledger; --plan prints what the claim would do (claim / REFUSE) and writes nothing"
+
+# d. Without --issue: T2/T3/X pass the base commit's argv and print the ONE warning; nothing in the ledger.
+for t in T2 T3 X; do
+    read -r a25 m25 <<<"$(pin20 "$t")"
+    rm -f "$R25/argv"
+    rc=0; env FLEET_BACKEND=mock FLEET_TASK_DIR="$WORK/tasks25-none" FLEET_ROUTING_LOG="$LOG25" \
+        "$L25" --client selftest --task-slug "n25-$t" --tier "$t" --spec "$SPEC" --repo "$REPO25" >"$R25/out" 2>"$R25/err" </dev/null || rc=$?
+    printf '%s\n' spawn --repo "$REPO25" --branch "agent/selftest-n25-$t" --base "" --agent "$a25" --model "$m25" \
+        --spec "$SPEC" --client selftest --slug "n25-$t" --tier "$t" | cmp -s - "$R25/argv" \
+        && [[ $rc -eq 0 && "$(grep -c '^ledger: NOT RECORDED — task selftest/n25-'"$t"' is not in the task ledger (no --issue LYS-n)' "$R25/err")" == 1 ]] \
+        && ! grep -q '^ledger' "$R25/out" && [[ ! -e "$WORK/tasks25-none" ]] || fail "25: $t without --issue: exit $rc, argv $(cat "$R25/argv"): $(cat "$R25/err")"
+done
+ok "without --issue: T2/T3/X driver argv as on the base commit, exactly one 'ledger: NOT RECORDED' warning, no ledger written"
+
+# e. Launcher argument checks before anything happens; approval reference stored.
+for bad25 in "--issue lys-1" "--issue LYS-0" "--issue LYS-1 --approval-event e1" "--owner someone" "--approval-by z" \
+             "--issue LYS-1 --approval-event e1 --approval-by z --approval-time yesterday --approval-scope h"; do
+    before="$(state25)"
+    # shellcheck disable=SC2086
+    rc=0; lw25 e25 T2 -- $bad25 >"$R25/out" 2>"$R25/err" </dev/null || rc=$?
+    [[ $rc -eq 2 && ! -s "$R25/out" && "$before" == "$(state25)" && ! -e "$T25/selftest/e25.task" ]] \
+        || fail "25: launcher '$bad25' -> exit $rc (want 2, nothing created): $(cat "$R25/err")"
+done
+rc=0; lw25 e25 T2 FLEET_ACTOR_KIND= -- --issue LYS-9301 >"$R25/out" 2>"$R25/err" </dev/null || rc=$?
+[[ $rc -eq 2 && ! -e "$T25/selftest/e25.task" ]] && grep -q 'no actor kind' "$R25/err" || fail "25: launch without FLEET_ACTOR_KIND -> exit $rc: $(cat "$R25/err")"
+rc=0; lw25 e25 T2 REX_BLOCK= -- --issue LYS-9301 >"$R25/out" 2>"$R25/err" </dev/null || rc=$?
+[[ $rc -eq 2 && ! -e "$T25/selftest/e25.task" ]] && grep -q 'no caller identity' "$R25/err" || fail "25: launch without an owner -> exit $rc: $(cat "$R25/err")"
+rc=0; lw25 e25 T2 -- --issue LYS-9302 --approval-event lin-evt-1 --approval-by zach --approval-time 2026-12-08T09:00:00Z \
+    --approval-scope sha256-abc123 >"$R25/out" 2>"$R25/err" </dev/null || rc=$?
+[[ $rc -eq 0 && "$(rec25 e25 approval)" == "lin-evt-1 zach 2026-12-08T09:00:00Z sha256-abc123" ]] && ! grep -q 'execution-approval' "$R25/err" \
+    || fail "25: approval reference: exit $rc, approval=$(rec25 e25 approval): $(cat "$R25/err")"
+ok "launcher: a bad issue, partial approval, --owner/--approval-* without --issue, a bad approval time, no actor kind, no owner -> exit 2 with nothing created; the four approval values are stored as a reference with no note"
+
+# f. FOLLOWUP-2 #1 (fail safe): a spawn that fails with NOTHING on stdout
+# (here: the branch already exists) still leaves the record OPEN in
+# dispatched with a launch-uncertain event — never abandoned automatically —
+# and a second launch for the issue under another slug is refused. After the
+# owner abandons it, a relaunch claims anew and moves the old record aside.
+git -C "$REPO25" branch agent/selftest-f25
+rc=0; lw25 f25 T2 -- --issue LYS-9401 >"$R25/out" 2>"$R25/err" </dev/null || rc=$?
+[[ $rc -ne 0 && "$(rec25 f25 phase)" == dispatched && "$(rec25 f25 handle)" == - && "$(rec25 f25 worktree)" == - ]] \
+    && ! grep -q '^handle: \|^worktree: ' "$R25/out" \
+    && tail -1 "$T25/selftest/f25.events" | awk -F'\t' '$5 == "launch-uncertain" && $7 == "dispatched" && $8 ~ /mock.sh spawn exited 1; reported nothing \(handle -, worktree -\)/ { ok = 1 } END { exit !ok }' \
+    && [[ "$(grep -c '^ledger: UNCERTAIN' "$R25/err")" == 1 ]] \
+    && grep -q "^ledger: UNCERTAIN — selftest/f25 stays OPEN (dispatched) after the failed spawn: the driver reported no handle or worktree, but a worker may still have started\. Resolve it: check what exists (the driver output above, git -C $REPO25 worktree list, the mock session list), kill and close out anything found (bin/closeout.sh $REPO25 selftest f25), then bin/fleet-task.sh phase selftest/f25 abandoned\.$" "$R25/err" \
+    || fail "25: failed spawn with empty stdout -> exit $rc, record $(rec25 f25 phase): $(tail -1 "$T25/selftest/f25.events"); $(cat "$R25/err")"
+refused25 f25x LYS-9401 "an open ledger record for issue LYS-9401 exists: selftest/f25"
+ft25 -- phase selftest/f25 abandoned >/dev/null || fail "25: owner abandons f25"
+git -C "$REPO25" branch -D -q agent/selftest-f25
+rc=0; lw25 f25 T2 -- --issue LYS-9401 >"$R25/out" 2>"$R25/err" </dev/null || rc=$?
+[[ $rc -eq 0 && "$(rec25 f25 phase)" == dispatched && "$(ls "$T25/selftest/" | grep -c '^f25\..*\.archived$')" == 1 ]] \
+    || fail "25: relaunch after the owner abandoned -> exit $rc: $(cat "$R25/err"); $(ls -A "$T25/selftest")"
+ok "FOLLOWUP-2 #1: a spawn failing with empty stdout -> record stays dispatched (handle -, worktree -), launch-uncertain 'reported nothing', one UNCERTAIN resolve line; a second launch of the issue under another slug -> exit 6; after the owner abandons it a relaunch claims anew"
+
+# g. Two concurrent claims for one task, and for one issue: exactly one wins.
+conc25() {   # conc25 NAME ISSUE SLUG... — one background claim per slug, at once
+    local name="$1" issue="$2" pids=() i=0 s wins=0; shift 2
+    for s in "$@"; do
+        i=$((i + 1))
+        ( rc=0; ft25 FLEET_TASK_LOCK_WAIT=10 -- claim --client selftest --slug "$s" --issue "$issue" --class internal --tier T3 \
+            --harness claude --provider anthropic --model m --branch "agent/selftest-$s" >/dev/null 2>"$R25/conc-$i.err" || rc=$?
+          echo "$rc" > "$R25/conc-$i.rc" ) &
+        pids+=($!)
+    done
+    for i in "${pids[@]}"; do wait "$i"; done
+    for ((i = 1; i <= $#; i++)); do
+        case "$(cat "$R25/conc-$i.rc")" in
+            0) wins=$((wins + 1)) ;;
+            4) grep -q '^REFUSED: ' "$R25/conc-$i.err" || fail "25: $name: a losing claim said: $(cat "$R25/conc-$i.err")" ;;
+            *) fail "25: $name: claim exit $(cat "$R25/conc-$i.rc"): $(cat "$R25/conc-$i.err")" ;;
+        esac
+    done
+    [[ $wins -eq 1 ]] || fail "25: $name: $wins concurrent claims succeeded, want exactly 1"
+}
+conc25 "one task" LYS-9501 c25 c25 c25 c25 c25 c25 c25 c25
+[[ "$(ls "$T25/selftest" | grep -c '^c25\.task$')" == 1 && "$(grep -c $'\tclaim\t' "$T25/selftest/c25.events")" == 1 ]] || fail "25: one task: records/claims"
+conc25 "one issue" LYS-9502 i25a i25b i25c i25d i25e i25f
+[[ "$(cat "$T25"/selftest/i25?.task | grep -c '^issue=LYS-9502$')" == 1 ]] || fail "25: one issue: not exactly one record"
+ok "real concurrency: 8 simultaneous claims of one task and 6 of one issue under six slugs -> exactly one succeeds each, the rest REFUSED"
+
+# h. Crash safety: killed holding the lock, and killed between the temp write
+# and the rename -> the old record, intact; the leftover lock is REPORTED with
+# the task name and never broken; unlock clears it only when the holder is gone.
+mkrec25 k25 dispatched not-required "$OWN25"
+cp "$T25/selftest/k25.task" "$R25/k25.orig"
+for kp25 in holding-lock update-after-tmp; do
+    rc=0; ft25 FLEET_TASK_SELFTEST_KILLPOINT="$kp25" -- phase selftest/k25 verifying >/dev/null 2>&1 || rc=$?
+    [[ $rc -eq 137 ]] && cmp -s "$R25/k25.orig" "$T25/selftest/k25.task" && [[ -f "$T25/selftest/k25.lock" ]] \
+        || fail "25: killed at $kp25 -> exit $rc; record changed or no lock left"
+    ft25 -- show selftest/k25 >"$R25/out" 2>&1 && grep -q '^phase=dispatched$' "$R25/out" && grep -q '^lock: LEFTOVER — holder pid [0-9]* .* is gone' "$R25/out" \
+        || fail "25: show after the kill at $kp25: $(cat "$R25/out")"
+    rc=0; ft25 FLEET_TASK_LOCK_WAIT=1 -- phase selftest/k25 verifying >/dev/null 2>"$R25/err" || rc=$?
+    [[ $rc -eq 4 && "$(wc -l < "$R25/err" | tr -d ' ')" == 1 && -f "$T25/selftest/k25.lock" ]] && cmp -s "$R25/k25.orig" "$T25/selftest/k25.task" \
+        && grep -q '^REFUSED: selftest/k25: LEFTOVER the lock .*k25.lock of task selftest/k25 — its holder pid .* is gone.*not broken automatically.*unlock selftest/k25' "$R25/err" \
+        || fail "25: leftover lock after $kp25 -> exit $rc: $(cat "$R25/err")"
+    ft25 -- unlock selftest/k25 >"$R25/out" 2>&1 && [[ ! -e "$T25/selftest/k25.lock" ]] && grep -q '^ledger: selftest/k25 unlocked: task lock' "$R25/out" \
+        && tail -1 "$T25/selftest/k25.events" | grep -q $'\tunlock\tlocked\t-\ttask lock (pid' || fail "25: unlock after $kp25: $(cat "$R25/out")"
+done
+ft25 -- phase selftest/k25 verifying >/dev/null 2>&1 && [[ "$(rec25 k25 phase)" == verifying ]] || fail "25: phase after unlock"
+rc=0; ft25 FLEET_TASK_SELFTEST_KILLPOINT=claim-after-tmp -- claim --client selftest --slug kc25 --issue LYS-9601 --class internal \
+    --tier T3 --harness claude --provider anthropic --model m --branch agent/selftest-kc25 >/dev/null 2>&1 || rc=$?
+[[ $rc -eq 137 && ! -e "$T25/selftest/kc25.task" && -f "$T25/.claims.lock" ]] || fail "25: claim killed after the temp write -> exit $rc"
+rc=0; ft25 -- list >/dev/null 2>&1 || rc=$?
+[[ $rc -eq 0 ]] || fail "25: list after a killed claim"
+rc=0; ft25 -- claim --client selftest --slug kc25b --issue LYS-9602 --class internal --tier T3 --harness claude --provider anthropic \
+    --model m --branch agent/selftest-kc25b >/dev/null 2>"$R25/err" || rc=$?
+[[ $rc -eq 4 && -f "$T25/.claims.lock" ]] && grep -q 'LEFTOVER the claim lock .* of task selftest/kc25 .*unlock selftest/kc25' "$R25/err" \
+    || fail "25: claim behind a leftover claim lock -> exit $rc: $(cat "$R25/err")"
+ft25 -- unlock selftest/kc25 >/dev/null 2>&1 && [[ ! -e "$T25/.claims.lock" && ! -e "$T25/selftest/kc25.lock" ]] || fail "25: unlock of the killed claim"
+ft25 -- claim --client selftest --slug kc25 --issue LYS-9601 --class internal --tier T3 --harness claude --provider anthropic \
+    --model m --branch agent/selftest-kc25 >/dev/null 2>&1 && [[ "$(rec25 kc25 phase)" == dispatched ]] || fail "25: claim after unlock"
+# A LIVE holder is never broken: a running process's pid and start time.
+sleep 30 & SPID25=$!
+printf 'pid=%s\nstart=%s\ntask=selftest/k25\n' "$SPID25" "$(LC_ALL=C ps -o lstart= -p "$SPID25" | awk '{ $1 = $1; gsub(/ /, "_"); print }')" > "$T25/selftest/k25.lock"
+chmod 600 "$T25/selftest/k25.lock"; cp "$T25/selftest/k25.task" "$R25/k25.orig"
+rc=0; ft25 -- phase selftest/k25 in-review >/dev/null 2>"$R25/err" || rc=$?
+rc2=0; ft25 -- unlock selftest/k25 >/dev/null 2>"$R25/err2" || rc2=$?
+[[ $rc -eq 4 && $rc2 -eq 4 && -f "$T25/selftest/k25.lock" ]] && cmp -s "$R25/k25.orig" "$T25/selftest/k25.task" \
+    && grep -q "held by pid $SPID25 .* still running" "$R25/err" && grep -q 'still running' "$R25/err2" \
+    || fail "25: live lock holder -> phase $rc, unlock $rc2: $(cat "$R25/err" "$R25/err2")"
+# The same pid with another start time is a different process: the lock is leftover.
+sed -i.bak 's/^start=.*/start=Mon_Jan__1_00:00:00_2001/' "$T25/selftest/k25.lock" && rm -f "$T25/selftest/k25.lock.bak"
+rc=0; ft25 -- phase selftest/k25 in-review >/dev/null 2>"$R25/err" || rc=$?
+[[ $rc -eq 4 ]] && grep -q 'LEFTOVER' "$R25/err" || fail "25: reused pid -> exit $rc: $(cat "$R25/err")"
+kill "$SPID25" 2>/dev/null; wait "$SPID25" 2>/dev/null || true
+ft25 -- unlock selftest/k25 >/dev/null 2>&1 && [[ ! -e "$T25/selftest/k25.lock" ]] || fail "25: unlock of a reused-pid lock"
+ok "crash safety: SIGKILL holding the lock and between temp write and rename leave the old record byte-identical; the leftover lock is reported by show and refused with the task name, never broken; unlock clears it (event line); a killed claim leaves no record and a leftover claim lock that unlock <task> clears; a live holder is never broken, a reused pid is"
+
+# i. Ownership: a non-owner's phase, delivery, evidence and release are refused, naming the owner.
+mkrec25 o25 in-review pending "$OWN25"
+cp "$T25/selftest/o25.task" "$R25/o25.orig"
+for cmd25 in "phase selftest/o25 merged" "delivery selftest/o25 approved" "evidence selftest/o25 pr https://github.com/x/y/pull/1" \
+             "release selftest/o25" "own selftest/o25"; do
+    # shellcheck disable=SC2086
+    rc=0; ft25 REX_BLOCK="$OTH25" -- $cmd25 >/dev/null 2>"$R25/err" || rc=$?
+    [[ $rc -eq 4 && "$(wc -l < "$R25/err" | tr -d ' ')" == 1 && "$(evlines25 o25)" == 0 ]] && cmp -s "$R25/o25.orig" "$T25/selftest/o25.task" \
+        && grep -q "^REFUSED: .*$OWN25" "$R25/err" || fail "25: non-owner '$cmd25' -> exit $rc: $(cat "$R25/err")"
+done
+rc=0; ft25 REX_BLOCK= -- phase selftest/o25 merged >/dev/null 2>"$R25/err" || rc=$?
+[[ $rc -eq 4 ]] && grep -q 'no caller identity' "$R25/err" || fail "25: no caller identity -> exit $rc"
+rc=0; ft25 -- phase selftest/o25 merged --owner "$OTH25" >/dev/null 2>"$R25/err" || rc=$?
+[[ $rc -eq 2 ]] && grep -q 'differs from REX_BLOCK' "$R25/err" || fail "25: --owner differing from REX_BLOCK -> exit $rc: $(cat "$R25/err")"
+ft25 -- release selftest/o25 >/dev/null && [[ "$(rec25 o25 owner)" == - ]] || fail "25: owner release"
+rc=0; ft25 -- phase selftest/o25 merged >/dev/null 2>"$R25/err" || rc=$?
+[[ $rc -eq 4 ]] && grep -q 'has no owner' "$R25/err" || fail "25: phase on an unowned task -> exit $rc"
+ft25 REX_BLOCK= -- own selftest/o25 --owner pi-orchestrator-7 >/dev/null && [[ "$(rec25 o25 owner)" == pi-orchestrator-7 ]] \
+    && ft25 REX_BLOCK= -- phase selftest/o25 merged --owner pi-orchestrator-7 >/dev/null && [[ "$(rec25 o25 phase)" == merged ]] \
+    || fail "25: own with --owner, then phase as that owner"
+ok "ownership: non-owner phase / delivery / evidence / release / own of an owned task -> REFUSED naming the owner, record and events untouched; no identity refused; --owner must match REX_BLOCK; release then own (--owner) hands the task over"
+
+# j. takeover: refused while the owner's block is listed, refused when liveness
+# is unknown, allowed when the block is gone, allowed with --zach-override.
+mkrec25 tk25 verifying not-required "$OWN25"
+echo "$OWN25" > "$REX25/live"; : > "$REX25/calls"
+cp "$T25/selftest/tk25.task" "$R25/tk25.orig"
+tk25() { rc=0; ft25 REX_BLOCK="$OTH25" "$@" -- takeover selftest/tk25 >/dev/null 2>"$R25/err" || rc=$?; }
+tk25
+[[ $rc -eq 4 ]] && grep -q "owner $OWN25 is still alive" "$R25/err" && cmp -s "$R25/tk25.orig" "$T25/selftest/tk25.task" || fail "25: takeover of a live owner -> exit $rc: $(cat "$R25/err")"
+touch "$REX25/unknown"; tk25; rm -f "$REX25/unknown"
+[[ $rc -eq 4 ]] && grep -q 'cannot be shown to be gone (rex block ls exited 1' "$R25/err" || fail "25: takeover, rex fails -> exit $rc: $(cat "$R25/err")"
+tk25 FLEET_REX_BIN="$WORK/no-rex-here/rex"
+[[ $rc -eq 4 ]] && grep -q 'no usable rex CLI' "$R25/err" || fail "25: takeover without rex -> exit $rc: $(cat "$R25/err")"
+tk25 FLEET_REX_SERVER=forge
+[[ $rc -eq 4 ]] && grep -q 'not a unix:// socket' "$R25/err" || fail "25: takeover with a remote server -> exit $rc: $(cat "$R25/err")"
+cmp -s "$R25/tk25.orig" "$T25/selftest/tk25.task" && [[ "$(evlines25 tk25)" == 0 ]] || fail "25: a refused takeover changed the task"
+: > "$REX25/live"; tk25
+[[ $rc -eq 0 && "$(rec25 tk25 owner)" == "$OTH25" ]] \
+    && tail -1 "$T25/selftest/tk25.events" | awk -F'\t' -v p="$OWN25" -v n="$OTH25" '$5 == "takeover" && $6 == p && $7 == n && index($8, "previous owner " p "; owner block gone") { ok = 1 } END { exit !ok }' \
+    || fail "25: takeover of a gone owner -> exit $rc: $(tail -1 "$T25/selftest/tk25.events")"
+echo "$OTH25" > "$REX25/live"
+rc=0; ft25 REX_BLOCK="$OWN25" -- takeover selftest/tk25 --zach-override >/dev/null 2>"$R25/err" || rc=$?
+[[ $rc -eq 0 && "$(rec25 tk25 owner)" == "$OWN25" ]] \
+    && tail -1 "$T25/selftest/tk25.events" | awk -F'\t' -v p="$OTH25" '$5 == "takeover" && $6 == p && $8 == "previous owner " p "; zach-override" { ok = 1 } END { exit !ok }' \
+    || fail "25: --zach-override over a live owner -> exit $rc: $(cat "$R25/err")"
+mkrec25 tk25b verifying not-required owner-not-a-block
+rc=0; ft25 -- takeover selftest/tk25b >/dev/null 2>"$R25/err" || rc=$?
+[[ $rc -eq 4 ]] && grep -q 'is not a Rex block id' "$R25/err" || fail "25: takeover of a non-block owner -> exit $rc"
+mkrec25 tk25c verifying not-required -
+rc=0; ft25 -- takeover selftest/tk25c >/dev/null 2>"$R25/err" || rc=$?
+[[ $rc -eq 4 ]] && grep -q 'has no owner' "$R25/err" || fail "25: takeover of an unowned task -> exit $rc"
+! grep -v '^\["--autostart=false", "block", "ls", "-s", "block:[0-9a-f-]*", "--json"\]$' "$REX25/calls" | grep -q . \
+    || fail "25: liveness made a rex call other than a read-only block ls: $(cat "$REX25/calls")"
+ok "takeover: live owner block -> refused; rex failing, no rex CLI, a remote server, a non-block owner -> refused (unknown); block gone -> allowed; --zach-override -> allowed; each allowed takeover's event names the previous owner and the reason; rex is only asked 'block ls'"
+
+# k. Every disallowed phase transition is refused; merged -> closed needs delivery not-required or delivered.
+allowed25() {
+    case "$1" in
+        dispatched) echo "verifying abandoned" ;; verifying) echo "follow-up in-review abandoned" ;;
+        follow-up) echo "verifying abandoned" ;; in-review) echo "follow-up merged abandoned" ;;
+        merged) echo "closed" ;; *) echo "" ;;
+    esac
+}
+n25=0
+for from25 in dispatched verifying follow-up in-review merged closed abandoned; do
+    for to25 in dispatched verifying follow-up in-review merged closed abandoned; do
+        n25=$((n25 + 1)); mkrec25 "x25-$n25" "$from25" not-required "$OWN25"
+        rc=0; ft25 -- phase "selftest/x25-$n25" "$to25" >/dev/null 2>"$R25/err" || rc=$?
+        if [[ " $(allowed25 "$from25") " == *" $to25 "* ]]; then
+            [[ $rc -eq 0 && "$(rec25 "x25-$n25" phase)" == "$to25" ]] || fail "25: allowed $from25 -> $to25 refused: $(cat "$R25/err")"
+        else
+            [[ $rc -eq 4 && "$(rec25 "x25-$n25" phase)" == "$from25" && "$(evlines25 "x25-$n25")" == 0 ]] || fail "25: $from25 -> $to25 not refused (exit $rc)"
+        fi
+    done
+done
+for d25 in pending approved; do
+    mkrec25 "cl25-$d25" merged "$d25" "$OWN25"
+    rc=0; ft25 -- phase "selftest/cl25-$d25" closed >/dev/null 2>"$R25/err" || rc=$?
+    [[ $rc -eq 4 && "$(rec25 "cl25-$d25" phase)" == merged ]] && grep -q "cannot close: delivery is $d25" "$R25/err" || fail "25: merged -> closed with delivery $d25 -> exit $rc"
+done
+mkrec25 cl25-d merged approved "$OWN25"
+ft25 -- delivery selftest/cl25-d delivered >/dev/null && ft25 -- phase selftest/cl25-d closed >/dev/null && [[ "$(rec25 cl25-d phase)" == closed ]] || fail "25: delivered -> closed"
+mkrec25 dl25 verifying not-required "$OWN25"
+rc=0; ft25 -- delivery selftest/dl25 delivered >/dev/null 2>&1 || rc=$?
+[[ $rc -eq 4 ]] && ft25 -- delivery selftest/dl25 pending >/dev/null && ft25 -- delivery selftest/dl25 approved >/dev/null || fail "25: delivery transitions"
+ok "phases: all 49 (from, to) pairs -> exactly the header's table allowed, every other refused with the record untouched; merged -> closed refused with delivery pending or approved, allowed once delivered; delivery not-required -> delivered refused"
+
+# l. Evidence references are stored, validated, and never approvals.
+mkrec25 ev25 in-review pending "$OWN25"
+ft25 -- evidence selftest/ev25 pr https://github.com/zburns12/agent-workflow/pull/20 >/dev/null \
+    && ft25 -- evidence selftest/ev25 merge 0123456789abcdef0123456789abcdef01234567 zburns12 2026-12-08T12:00:00Z >/dev/null \
+    && ft25 -- evidence selftest/ev25 delivery lin-comment-9 zach >/dev/null \
+    && ft25 -- evidence selftest/ev25 execution-approval lin-evt-2 zach 2026-12-08T11:00:00Z sha256-def >/dev/null || fail "25: evidence stored"
+[[ "$(rec25 ev25 pr)|$(rec25 ev25 approval)|$(sed -n 's/^evidence=//p' "$T25/selftest/ev25.task" | tr '\n' '|')" \
+    == "https://github.com/zburns12/agent-workflow/pull/20|lin-evt-2 zach 2026-12-08T11:00:00Z sha256-def|merge 0123456789abcdef0123456789abcdef01234567 zburns12 2026-12-08T12:00:00Z|delivery lin-comment-9 zach|" ]] \
+    && [[ "$(rec25 ev25 delivery)" == pending ]] || fail "25: evidence fields: $(cat "$T25/selftest/ev25.task")"
+for bad25 in "pr http://x/y" "merge abc zburns12 2026-12-08T12:00:00Z" "merge 0123456 zburns12" "delivery lin-1" "approval x y z w" \
+             "execution-approval e z noon h" "merge 0123456 a 2026-12-08T12:00:00Z extra"; do
+    # shellcheck disable=SC2086
+    rc=0; ft25 -- evidence selftest/ev25 $bad25 >/dev/null 2>&1 || rc=$?
+    [[ $rc -eq 2 ]] || fail "25: evidence '$bad25' -> exit $rc (want 2)"
+done
+ok "evidence: pr, merge, delivery and execution-approval references stored and validated (bad URL, commit, time, field count refused); recording delivery evidence does not change delivery"
+
+# m. A damaged record is refused by every command with one line naming the
+# file, and nothing is rewritten.
+mkrec25 dmg25 verifying not-required "$OWN25"
+cp "$T25/selftest/dmg25.task" "$R25/dmg25.good"
+damage25() {   # damage25 NAME — rewrite the record with one kind of damage
+    case "$1" in
+        extra-field)   sed 's/^phase=verifying$/phase=verifying extra/' "$R25/dmg25.good" ;;
+        empty-value)   sed 's/^model=.*/model=/' "$R25/dmg25.good" ;;
+        nul)           LC_ALL=C sed 's/^tier=T3$/tier=T3@/' "$R25/dmg25.good" | LC_ALL=C tr '@' '\000' ;;
+        cr)            LC_ALL=C sed 's/^tier=T3$/tier=T3@/' "$R25/dmg25.good" | LC_ALL=C tr '@' '\r' ;;
+        unknown-key)   cat "$R25/dmg25.good"; echo "state=working" ;;
+        unknown-phase) sed 's/^phase=verifying$/phase=done/' "$R25/dmg25.good" ;;
+        duplicate-key) cat "$R25/dmg25.good"; echo "owner=$OTH25" ;;
+        no-newline)    printf '%s' "$(cat "$R25/dmg25.good")" ;;
+    esac > "$T25/selftest/dmg25.task"
+}
+for dmg in extra-field empty-value nul cr unknown-key unknown-phase duplicate-key no-newline; do
+    damage25 "$dmg"
+    cp "$T25/selftest/dmg25.task" "$R25/dmg25.bad"
+    for cmd25 in "list" "show selftest/dmg25" "phase selftest/dmg25 in-review" "own selftest/dmg25" "release selftest/dmg25" \
+                 "takeover selftest/dmg25 --zach-override" "delivery selftest/dmg25 pending" "evidence selftest/dmg25 delivery d1 zach" \
+                 "unlock selftest/dmg25" "launch-uncertain selftest/dmg25 --reason x" \
+                 "launched selftest/dmg25 --handle mock:x --worktree /x --branch b --base -" \
+                 "claim --client selftest --slug other25 --issue LYS-9901 --class internal --tier T3 --harness claude --provider anthropic --model m --branch b"; do
+        # shellcheck disable=SC2086
+        rc=0; ft25 -- $cmd25 >/dev/null 2>"$R25/err" || rc=$?
+        [[ $rc -eq 2 && "$(wc -l < "$R25/err" | tr -d ' ')" == 1 ]] && grep -qF "damaged record $T25/selftest/dmg25.task (" "$R25/err" \
+            && cmp -s "$R25/dmg25.bad" "$T25/selftest/dmg25.task" && [[ "$(evlines25 dmg25)" == 0 && ! -e "$T25/selftest/other25.task" ]] \
+            || fail "25: damaged ($dmg) record, '$cmd25' -> exit $rc: $(cat "$R25/err")"
+    done
+    before="$(state25)"
+    rc=0; lw25 dl25b T2 -- --issue LYS-9902 >/dev/null 2>"$R25/err" </dev/null || rc=$?
+    [[ $rc -eq 2 && "$before" == "$(state25)" ]] && grep -qF "damaged record $T25/selftest/dmg25.task" "$R25/err" || fail "25: launch beside a damaged ($dmg) record -> exit $rc"
+done
+cp "$R25/dmg25.good" "$T25/selftest/dmg25.task"
+ok "damaged record (extra field, empty value, NUL, CR, unknown key, unknown phase, repeated key, no final newline): every command -> exit 2, one line naming the file, record and event log untouched; a launch with --issue beside it -> exit 2, nothing created"
+
+# n. Permissions: a ledger directory, client directory or record wider than 700 / 600 is refused.
+chmod 755 "$T25"
+rc=0; ft25 -- list >/dev/null 2>"$R25/err" || rc=$?
+chmod 700 "$T25"
+[[ $rc -eq 2 ]] && grep -q "the ledger directory $T25 has mode 0755, wider than 0700" "$R25/err" || fail "25: 755 ledger dir -> exit $rc: $(cat "$R25/err")"
+chmod 644 "$T25/selftest/dmg25.task"
+rc=0; ft25 -- show selftest/dmg25 >/dev/null 2>"$R25/err" || rc=$?
+rc2=0; ft25 -- phase selftest/dmg25 in-review >/dev/null 2>/dev/null || rc2=$?
+chmod 600 "$T25/selftest/dmg25.task"
+[[ $rc -eq 2 && $rc2 -eq 2 && "$(rec25 dmg25 phase)" == verifying ]] && grep -q 'has mode 0644, wider than 0600' "$R25/err" || fail "25: 644 record -> show $rc, phase $rc2: $(cat "$R25/err")"
+ln -s "$T25/selftest/dmg25.task" "$T25/selftest/lnk25.task"
+rc=0; ft25 -- show selftest/lnk25 >/dev/null 2>"$R25/err" || rc=$?
+rm -f "$T25/selftest/lnk25.task"
+[[ $rc -eq 2 ]] && grep -q 'is a symlink' "$R25/err" || fail "25: symlinked record -> exit $rc: $(cat "$R25/err")"
+ok "permissions: a 755 ledger directory, a 644 record and a symlinked record are refused (exit 2, nothing changed)"
+
+# o. An event without an actor kind is refused; a bad kind or harness too.
+mkrec25 ak25 verifying not-required "$OWN25"
+for env25 in FLEET_ACTOR_KIND= FLEET_ACTOR_KIND=robot FLEET_ACTOR_HARNESS=codex; do
+    for cmd25 in "phase selftest/ak25 in-review" "release selftest/ak25" "unlock selftest/ak25"; do
+        # shellcheck disable=SC2086
+        rc=0; ft25 "$env25" -- $cmd25 >/dev/null 2>"$R25/err" || rc=$?
+        [[ $rc -eq 4 && "$(evlines25 ak25)" == 0 && "$(rec25 ak25 phase)|$(rec25 ak25 owner)" == "verifying|$OWN25" ]] \
+            && grep -q '^REFUSED: .*FLEET_ACTOR_' "$R25/err" || fail "25: $env25 '$cmd25' -> exit $rc: $(cat "$R25/err")"
+    done
+done
+rc=0; ft25 FLEET_ACTOR_KIND= -- claim --client selftest --slug ak25b --issue LYS-9951 --class internal --tier T3 --harness claude \
+    --provider anthropic --model m --branch b >/dev/null 2>&1 || rc=$?
+[[ $rc -eq 4 && ! -e "$T25/selftest/ak25b.task" ]] || fail "25: claim without an actor kind -> exit $rc"
+ft25 FLEET_ACTOR_KIND=human FLEET_ACTOR_HARNESS= -- phase selftest/ak25 in-review >/dev/null \
+    && tail -1 "$T25/selftest/ak25.events" | awk -F'\t' '$2 == "human" && $3 == "-" { ok = 1 } END { exit !ok }' || fail "25: human actor with no harness"
+ok "actor kind: missing, unknown kind or unknown harness -> REFUSED, nothing changed (phase, release, unlock, claim); a human with no harness is logged as human / -"
+
+# p. list and show: open tasks only; worker state is never stored.
+ft25 -- list >"$R25/out" 2>/dev/null || fail "25: list"
+[[ "$(head -1 "$R25/out")" == $'# task\tissue\tphase\tdelivery\towner\thandle' ]] && grep -q $'^selftest/t25a\tLYS-9001\tdispatched\tnot-required\t' "$R25/out" \
+    && ! grep -q '^selftest/cl25-d	' "$R25/out" && ! grep -q '^selftest/x25-[0-9]*	[^	]*	abandoned' "$R25/out" || fail "25: list: $(head -3 "$R25/out")"
+ft25 -- show selftest/t25a >"$R25/out" && grep -qx "worker-state: not stored — bin/fleet-ctl.sh state $H25" "$R25/out" || fail "25: show worker-state line"
+! grep -qE '^(state|status|worker)=' "$T25"/selftest/*.task || fail "25: a record stores worker state"
+ok "list shows only open tasks (closed / abandoned hidden); show points at fleet-ctl.sh for worker state, which no record stores"
+
+# q. FOLLOWUP-1 #1: a failed spawn that reported a handle / worktree keeps the
+# record OPEN (launch-uncertain) with what was reported, prints one line on how
+# to resolve it, and new launches of the issue stay refused; the launcher's
+# exit code and stdout are those of the same failure without --issue.
+touch "$R25/ghost"
+rc=0; lw25 g25 T2 -- --issue LYS-9701 >"$R25/gout" 2>"$R25/gerr" </dev/null || rc=$?
+rcn=0; env FLEET_BACKEND=mock FLEET_TASK_DIR="$WORK/tasks25-none" FLEET_ROUTING_LOG="$LOG25" \
+    "$L25" --client selftest --task-slug g25n --tier T2 --spec "$SPEC" --repo "$REPO25" >"$R25/gnout" 2>/dev/null </dev/null || rcn=$?
+rm -f "$R25/ghost"
+[[ $rc -eq 1 && $rcn -eq 1 ]] && cmp -s "$R25/gout" "$R25/gnout" || fail "25: ghost spawn: exit $rc / $rcn, stdout differs: $(diff "$R25/gout" "$R25/gnout" 2>&1)"
+[[ "$(grep -c '^ledger: UNCERTAIN' "$R25/gerr")" == 1 ]] \
+    && grep -q "^ledger: UNCERTAIN — selftest/g25 stays OPEN (dispatched) after the failed spawn: the driver reported handle mock:ghost25 and worktree $R25/ghostwt\. Resolve it: check what exists (.*), run bin/fleet-ctl.sh kill mock:ghost25, kill and close out anything found (bin/closeout.sh $REPO25 selftest g25), then bin/fleet-task.sh phase selftest/g25 abandoned\.$" "$R25/gerr" \
+    || fail "25: ghost spawn resolve line: $(cat "$R25/gerr")"
+[[ "$(rec25 g25 phase)|$(rec25 g25 handle)|$(rec25 g25 worktree)|$(rec25 g25 branch)" == "dispatched|mock:ghost25|$R25/ghostwt|agent/selftest-ghost" ]] \
+    && tail -1 "$T25/selftest/g25.events" | awk -F'\t' '$5 == "launch-uncertain" && $8 ~ /mock.sh spawn exited 1; reported handle mock:ghost25/ { ok = 1 } END { exit !ok }' \
+    || fail "25: ghost spawn record: $(cat "$T25/selftest/g25.task"; tail -1 "$T25/selftest/g25.events")"
+refused25 g25b LYS-9701 "an open ledger record for issue LYS-9701 exists: selftest/g25"
+ft25 -- phase selftest/g25 abandoned >/dev/null || fail "25: owner abandons the uncertain record"
+rc=0; lw25 g25b T2 -- --issue LYS-9701 >/dev/null 2>&1 </dev/null || rc=$?
+[[ $rc -eq 0 ]] || fail "25: relaunch of the issue after the owner resolved it -> exit $rc"
+ok "FOLLOWUP-1 #1: a failed spawn that reported handle+worktree -> record kept dispatched with them, launch-uncertain event, one resolve line (kill, closeout, phase abandoned), exit code and stdout as without --issue; the issue stays refused until the owner abandons it"
+
+# FOLLOWUP-1 #2: two unlockers and a writer, interleaved. Unlock A has
+# identified the stale lock and is paused; unlock B and writer C start; A then
+# removes the stale lock. C's live lock must survive both unlockers.
+wait_file25() { local i; for ((i = 0; i < 400; i++)); do [[ -e "$1" ]] && return 0; sleep 0.05; done; return 1; }
+mkrec25 u25 verifying not-required "$OWN25"
+( exit 0 ) & DEAD25=$!; wait "$DEAD25" || true
+printf 'pid=%s\nstart=Mon_Jan__1_00:00:00_2001\ntask=selftest/u25\n' "$DEAD25" > "$T25/selftest/u25.lock"; chmod 600 "$T25/selftest/u25.lock"
+P25="$WORK/pause25"; mkdir -p "$P25"
+( rc=0; ft25 FLEET_TASK_SELFTEST_PAUSE="unlock-inspected:$P25" -- unlock selftest/u25 >"$R25/uA.out" 2>&1 || rc=$?; echo "$rc" > "$R25/uA.rc" ) & UA25=$!
+wait_file25 "$P25/unlock-inspected.paused" || fail "25: unlock A never reached its pause point"
+( rc=0; ft25 -- unlock selftest/u25 >"$R25/uB.out" 2>&1 || rc=$?; echo "$rc" > "$R25/uB.rc" ) & UB25=$!
+( rc=0; ft25 FLEET_TASK_LOCK_WAIT=30 FLEET_TASK_SELFTEST_PAUSE="holding-lock:$P25" -- phase selftest/u25 in-review >"$R25/uC.out" 2>&1 || rc=$?
+  echo "$rc" > "$R25/uC.rc" ) & UC25=$!
+sleep 1
+touch "$P25/unlock-inspected.go"
+wait "$UA25"
+wait_file25 "$P25/holding-lock.paused" || fail "25: writer C never took the lock: $(cat "$R25"/uA.out "$R25"/uC.out 2>/dev/null)"
+wait "$UB25"
+[[ -f "$T25/selftest/u25.lock" ]] && [[ "$(sed -n 's/^pid=//p' "$T25/selftest/u25.lock")" == "$(cat "$P25/holding-lock.paused")" ]] \
+    || fail "25: an unlock removed writer C's live lock (A: $(cat "$R25/uA.out"); B: $(cat "$R25/uB.out"))"
+touch "$P25/holding-lock.go"
+wait "$UC25"
+[[ "$(cat "$R25/uA.rc")" == 0 && "$(cat "$R25/uC.rc")" == 0 && " 0 4 " == *" $(cat "$R25/uB.rc") "* && "$(rec25 u25 phase)" == in-review && ! -e "$T25/selftest/u25.lock" ]] \
+    || fail "25: interleaved unlock: A $(cat "$R25/uA.rc"), B $(cat "$R25/uB.rc"), C $(cat "$R25/uC.rc"): $(cat "$R25/uA.out" "$R25/uB.out" "$R25/uC.out")"
+ok "FOLLOWUP-1 #2: unlock A paused between identifying the stale lock and removing it, unlock B and writer C started meanwhile -> C's live lock survives both unlockers (gate), A clears the stale lock, C's update lands"
+
+# FOLLOWUP-1 #3: archive names never collide or overwrite.
+mkrec25 ar25 closed not-required "$OWN25"
+printf 'an older archive\n' > "$T25/selftest/ar25.20261208T100000Z.archived"; chmod 600 "$T25/selftest/ar25.20261208T100000Z.archived"
+cp "$T25/selftest/ar25.task" "$R25/ar25.closed1"
+claim25() { ft25 -- claim --client selftest --slug ar25 --issue "$1" --class internal --tier T3 --harness claude --provider anthropic --model m --branch agent/selftest-ar25; }
+claim25 LYS-9801 >/dev/null 2>"$R25/err" || fail "25: claim behind a same-second archive: $(cat "$R25/err")"
+[[ "$(cat "$T25/selftest/ar25.20261208T100000Z.archived")" == "an older archive" ]] && cmp -s "$R25/ar25.closed1" "$T25/selftest/ar25.20261208T100000Z.1.archived" \
+    || fail "25: first collision: $(ls "$T25/selftest" | grep ar25)"
+mkrec25 ar25 abandoned not-required "$OWN25"
+cp "$T25/selftest/ar25.task" "$R25/ar25.closed2"
+claim25 LYS-9802 >/dev/null 2>"$R25/err" || fail "25: third claim in the same second: $(cat "$R25/err")"
+cmp -s "$R25/ar25.closed1" "$T25/selftest/ar25.20261208T100000Z.1.archived" && cmp -s "$R25/ar25.closed2" "$T25/selftest/ar25.20261208T100000Z.2.archived" \
+    && [[ "$(rec25 ar25 issue)" == LYS-9802 ]] || fail "25: second collision: $(ls "$T25/selftest" | grep ar25)"
+ok "FOLLOWUP-1 #3: terminal records created in the same second archive as .archived, .1.archived, .2.archived; no claim is blocked and no archive is overwritten"
+
+# FOLLOWUP-1 #4: the recorded base is the commit the worktree was cut from,
+# even when the worker has committed before the launcher reads it.
+touch "$R25/worker-commits"
+rc=0; lw25 bs25 T2 -- --issue LYS-9901 >"$R25/out" 2>/dev/null </dev/null || rc=$?
+WTB25="$(sed -n 's/^worktree: //p' "$R25/out")"
+[[ $rc -eq 0 && "$(rec25 bs25 base)" == "$(git -C "$REPO25" rev-parse main)" && "$(git -C "$WTB25" rev-parse HEAD)" != "$(git -C "$REPO25" rev-parse main)" ]] \
+    || fail "25: base after a worker commit: exit $rc, base $(rec25 bs25 base), main $(git -C "$REPO25" rev-parse main)"
+git -C "$REPO25" branch side25 main
+git -C "$REPO25" -c user.email=s@local -c user.name=s commit -q --allow-empty -m main-moves
+git -C "$REPO25" rev-parse --short side25 > "$R25/base-at"
+# FOLLOWUP-2 #2: the branch's own reflog wins over a driver base line that
+# names another commit (a fetch after the cut); the event notes the
+# disagreement. The line is only the fallback when there is no reflog.
+rc=0; lw25 bs25b T2 -- --issue LYS-9902 >"$R25/out" 2>/dev/null </dev/null || rc=$?
+[[ $rc -eq 0 && "$(rec25 bs25b base)" == "$(git -C "$REPO25" rev-parse main)" ]] \
+    && grep -F "base disagreement: the driver's base line names $(git -C "$REPO25" rev-parse side25); stored the branch's creation commit from its reflog" "$T25/selftest/bs25b.events" | grep -q $'\tlaunched\t' \
+    || fail "25: base line disagreeing with the reflog: base $(rec25 bs25b base): $(tail -1 "$T25/selftest/bs25b.events")"
+git -C "$REPO25" config core.logAllRefUpdates false
+rc=0; lw25 bs25c T2 -- --issue LYS-9903 >"$R25/out" 2>/dev/null </dev/null || rc=$?
+git -C "$REPO25" config --unset core.logAllRefUpdates
+rm -f "$R25/worker-commits" "$R25/base-at"
+[[ $rc -eq 0 && "$(rec25 bs25c base)" == "$(git -C "$REPO25" rev-parse side25)" ]] \
+    && tail -1 "$T25/selftest/bs25c.events" | grep -q "base from the driver's base line (the branch reflog could not be read)" \
+    || fail "25: base fallback without a reflog: $(rec25 bs25c base): $(tail -1 "$T25/selftest/bs25c.events")"
+ok "FOLLOWUP-1 #4 / FOLLOWUP-2 #2: base = the branch's creation commit from its reflog, not the worker's HEAD; a disagreeing driver 'base: <ref> @ <short sha>' line is noted in the event, not stored; without a reflog the line is the fallback, expanded to the full SHA"
+
 echo "== 26. worker push restrictions and credentials (LYS-786: dispatch.sh push block, the drivers' credential block, the orchestrator's push, the Pi key out of the environment, bin/fleet-gh-token.sh with fakes; local bare repos only)" >&2
 # Every push goes to a local bare repo or to a URL that git must refuse before
 # connecting. No real remote, keychain, GitHub API, rex, herdr or pi.
@@ -5752,4 +6317,4 @@ for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/README.md"; do
 done
 ok "F2: the skill and README limit sentences name git send-pack (works over ssh with the unencrypted key) and a worker-set pushurl"
 
-echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection, push restrictions) verified" >&2
+echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection, task ledger, push restrictions) verified" >&2
