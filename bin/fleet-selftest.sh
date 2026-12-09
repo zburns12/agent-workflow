@@ -7248,7 +7248,7 @@ wait
 EOF
 chmod +x "$SB28N/bin/fleet-ctl.sh"
 for k in 1 2 3 4; do mkrec28 "t28n$k" dispatched "$OWN28" "mock:n28-$k" "LYS-285$k"; done
-rm -f "$WORK/n28.calls"
+: > "$WORK/n28.calls"   # exists even when the budget is spent before the first query (loaded machine)
 SECONDS=0
 KIT28="$SB28N" wd28 30 0 -- --max-wait 1 --interval 1
 expect28 "fleet-event timeout"
@@ -7256,7 +7256,7 @@ N28="$(wc -l < "$WORK/n28.calls" | tr -d ' ')"
 (( N28 <= 2 )) || fail "28: --max-wait 1 with four hung tasks started $N28 state queries (want at most 2: the budget is spent after the first)"
 (( SECONDS < 20 )) || fail "28: --max-wait 1 with four hung tasks took ${SECONDS}s"
 : > "$IN28/selftest--t28n4.finished"
-rm -f "$WORK/n28.calls"
+: > "$WORK/n28.calls"   # exists even when the budget is spent before the first query (loaded machine)
 KIT28="$SB28N" wd28 30 0 -- --max-wait 1 --interval 1
 expect28 "fleet-event selftest/t28n4 state=unknown marker=finished issue=LYS-2854"
 N28="$(wc -l < "$WORK/n28.calls" | tr -d ' ')"
