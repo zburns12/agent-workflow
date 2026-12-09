@@ -36,7 +36,21 @@
 # no diff, prompt or file is sent to codex. Then Zach's own review of the diff
 # is the independent review. A policy table error exits 1. A log path that
 # exists but is not a readable regular file, or a damaged line naming this
-# worktree, is also a refusal (exit 5).
+# worktree, is also a refusal (exit 5). A log holding a NUL byte anywhere, even
+# on a line that does not name this worktree, is refused as a whole (exit 5):
+# `read` cannot see past a NUL, so such a log cannot be checked line by line.
+# Every audit decision, allowed and refused, is logged (LYS-790): one `audit`
+# line in the same decision log, in the launcher's 14-field format (client,
+# class, class source, tier X, harness codex, provider openai, model,
+# allowed|denied, reason, worktree; never diff text, spec text or a secret).
+# An allowed line is written before codex sees the prompt; if it cannot be
+# written the audit stops (exit 1) and nothing is sent. An `allowed` line
+# records the policy decision, not that the audit completed. A refusal creates
+# the log if it is absent (dir 700, file 600, as for the launcher). A refusal
+# that cannot be logged still exits 5 and adds one `note:` line saying so,
+# except when the log is not a readable regular file: then the append is tried
+# quietly and stderr stays the single DENIED: line. The reader skips
+# well-formed `audit` lines; they never supply a class.
 # Residual: a caller who points FLEET_ROUTING_LOG elsewhere on purpose reaches the
 # --data-class-only path; it is never silent (a `note:` line names the log used).
 #
@@ -92,6 +106,15 @@ if ! codex doctor >"$OUT_DIR/doctor.log" 2>&1; then
     exit 1
 fi
 
+# Model: override with CODEX_AUDIT_MODEL. gpt-5.5 was hardcoded here until
+# 2026-10-15 and the ChatGPT-backed account rejected it ("not supported when
+# using Codex with a ChatGPT account"), so every Tier-A verify silently had no
+# audit at all — the script exited 1, but nothing re-ran it. gpt-6-astra is the
+# account default (~/.codex/config.toml) and found real defects on LYS-576 and
+# LYS-577; gpt-6.1-sol and gpt-5.6-sol are also accepted. Verified with a
+# one-line `codex exec --model <m>` probe; re-probe before changing the default.
+CODEX_AUDIT_MODEL="${CODEX_AUDIT_MODEL:-gpt-6-astra}"
+
 # ── Data-class gate (LYS-770) ────────────────────────────────────────────────
 # Nothing below this block runs unless the worktree's class may go to OpenAI.
 POLICY="$KIT_ROOT/bin/fleet-policy.sh"
@@ -102,33 +125,91 @@ source "$POLICY"
 WT_REAL="$(cd "$WORKTREE" && pwd -P)"
 REC_CLIENT="" REC_CLASS=""
 ROUTING_LOG="$(fleet_policy_log_path 2>/dev/null)" || ROUTING_LOG=""
+# Every decision is one decision-log line (LYS-790), in the launcher's 14-field
+# format: time, kind `audit`, client, slug `-`, class, class source, tier `X`,
+# harness `codex`, provider `openai`, key `-`, model, allowed|denied, reason,
+# worktree. Only known classes and fixed words go in the class and source
+# fields, so the reader below always recognises its own lines.
+audit_log() {   # audit_log CLASS DECISION REASON — 0, or 2 if not appended
+    local class="$1" source="-"
+    fleet_policy_rank "$class" >/dev/null || class="-"
+    if [[ -n "$DATA_CLASS" ]]; then source="--data-class"; elif [[ -n "$REC_CLASS" ]]; then source="launch record"; fi
+    fleet_policy_log audit "${REC_CLIENT:--}" - "$class" "$source" X codex openai - "$CODEX_AUDIT_MODEL" \
+        "$2" "$3" "$WT_REAL"
+}
+# audit_deny REASON — log a refusal; a refusal that cannot be logged is still
+# a refusal, with one line saying so. The caller prints DENIED: and exits 5.
+audit_deny() {
+    audit_log "${FP_CLASS_LOG:-$DATA_CLASS}" denied "$1" 2>/dev/null \
+        || echo "note: this refusal could not be written to the decision log ${ROUTING_LOG:-(no log path)}." >&2
+}
 # A log path that exists but is not a readable regular file is refused, the
 # same rule the launcher's writer applies: a device, FIFO, directory, symlink
 # or unreadable file must never read as "no record".
 if [[ -n "$ROUTING_LOG" ]] && [[ -e "$ROUTING_LOG" || -L "$ROUTING_LOG" ]] \
     && ! [[ -f "$ROUTING_LOG" && ! -L "$ROUTING_LOG" && -r "$ROUTING_LOG" ]]; then
     echo "DENIED: codex-audit: the decision log $ROUTING_LOG exists but is not a readable regular file. Nothing was sent to codex." >&2
+    # the log is the problem: try the append quietly, stderr stays one line
+    audit_log "$DATA_CLASS" denied "the decision log is not a readable regular file" 2>/dev/null || true
     exit 5
+fi
+# A NUL byte hides the rest of its line from `read`, so the raw-line checks
+# below could not see it. Counted on the file's bytes, not through `read`; a
+# count that cannot be taken refuses the same way.
+if [[ -n "$ROUTING_LOG" && -f "$ROUTING_LOG" ]]; then
+    # NUL bytes counted in ONE read of the file: an append by a concurrent
+    # launcher between two reads can neither fake nor hide a difference.
+    rec_nuls="$(set -o pipefail; LC_ALL=C tr -cd '\000' < "$ROUTING_LOG" 2>/dev/null | LC_ALL=C wc -c)" || rec_nuls=""
+    rec_nuls="${rec_nuls//[[:space:]]/}"
+    if ! [[ "$rec_nuls" =~ ^[0-9]+$ && "$rec_nuls" == 0 ]]; then
+        echo "DENIED: codex-audit: the decision log $ROUTING_LOG contains a NUL byte (or could not be checked for one). Nothing was sent to codex." >&2
+        # the log is the problem: try the append quietly, stderr stays one line
+        audit_log "$DATA_CLASS" denied "the decision log contains a NUL byte" 2>/dev/null || true
+        exit 5
+    fi
 fi
 if [[ -n "$ROUTING_LOG" && -f "$ROUTING_LOG" ]]; then
     # The most recent well-formed `launched` line for this worktree wins. The
     # last line is read even without a final newline. A line that mentions this
     # worktree's real path but is not a well-formed `launched` record (14
     # fields, a known class, allowed, an absolute worktree) is a refusal, not a
-    # line to skip. Fields are only compared; the worktree field is resolved in
-    # a subshell when it differs textually (a symlinked parent), never executed.
+    # line to skip. A well-formed `audit` line (this script's own, see
+    # audit_log) is skipped and never supplies a class. Fields are only
+    # compared; the worktree field is resolved in a subshell when it differs
+    # textually (a symlinked parent), never executed.
     REC_LINENO=0
     while IFS= read -r rec_line || [[ -n "$rec_line" ]]; do
         REC_LINENO=$((REC_LINENO + 1))
         rec_ok=0
         IFS=$'\t' read -r -a REC_F <<<"$rec_line"
-        if [[ ${#REC_F[@]} -eq 14 && "${REC_F[1]}" == launched && "${REC_F[11]}" == allowed && "${REC_F[13]}" == /* ]] \
+        # `read -a` collapses adjacent tabs and drops edge ones, so the raw
+        # line must hold exactly 13 tabs, no empty field and no CR before
+        # either record kind can count as well-formed.
+        rec_tabs="${rec_line//[!$'\t']/}"
+        rec_raw=0
+        if [[ ${#rec_tabs} -eq 13 && "$rec_line" != $'\t'* && "$rec_line" != *$'\t' \
+            && "$rec_line" != *$'\t\t'* && "$rec_line" != *$'\r'* ]]; then
+            rec_raw=1
+        fi
+        if [[ $rec_raw == 1 && ${#REC_F[@]} -eq 14 && "${REC_F[1]}" == launched && "${REC_F[11]}" == allowed && "${REC_F[13]}" == /* ]] \
             && fleet_policy_rank "${REC_F[4]}" >/dev/null; then
             rec_ok=1
         fi
         if [[ $rec_ok == 0 ]]; then
+            if [[ $rec_raw == 1 && ${#REC_F[@]} -eq 14 && "${REC_F[1]}" == audit \
+                && "${REC_F[0]}" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ \
+                && "${REC_F[3]}" == - && "${REC_F[6]}" == X && "${REC_F[7]}" == codex \
+                && "${REC_F[8]}" == openai && "${REC_F[9]}" == - && "${REC_F[13]}" == /* ]] \
+                && { [[ "${REC_F[5]}" == "launch record" || "${REC_F[5]}" == --data-class || "${REC_F[5]}" == - ]]; } \
+                && { { [[ "${REC_F[11]}" == allowed && "${REC_F[12]}" == - ]] && fleet_policy_rank "${REC_F[4]}" >/dev/null; } \
+                     || { [[ "${REC_F[11]}" == denied && "${REC_F[12]}" != - ]] \
+                          && { [[ "${REC_F[4]}" == - ]] || fleet_policy_rank "${REC_F[4]}" >/dev/null; }; }; }; then
+                continue
+            fi
             if [[ "$rec_line" == *"$WT_REAL"* ]]; then
                 echo "DENIED: codex-audit: line $REC_LINENO of the decision log $ROUTING_LOG names $WT_REAL but is not a well-formed 'launched' record. Nothing was sent to codex." >&2
+                REC_CLIENT="" REC_CLASS=""
+                audit_deny "line $REC_LINENO of the decision log is not a well-formed record"
                 exit 5
             fi
             continue
@@ -142,6 +223,7 @@ if [[ -n "$ROUTING_LOG" && -f "$ROUTING_LOG" ]]; then
 fi
 if [[ -z "$DATA_CLASS" && -z "$REC_CLASS" ]]; then
     echo "DENIED: codex-audit: no data class for $WT_REAL — no 'launched' record for it in $ROUTING_LOG; pass --data-class <internal|client-confidential|restricted>. Nothing was sent to codex." >&2
+    audit_deny "no data class"
     exit 5
 fi
 POLICY_RC=0
@@ -157,8 +239,12 @@ else
 fi
 case "$POLICY_RC" in
     0) [[ -n "$REC_CLASS" ]] \
-           || echo "note: no launch record for $WT_REAL in ${ROUTING_LOG:-(no log path)}; class $DATA_CLASS is taken from --data-class and is not verified." >&2 ;;
+           || echo "note: no launch record for $WT_REAL in ${ROUTING_LOG:-(no log path)}; class $DATA_CLASS is taken from --data-class and is not verified." >&2
+       audit_log "$FP_CLASS" allowed - || {
+           echo "error: the audit decision could not be written to the decision log ${ROUTING_LOG:-(no log path)} — nothing was sent to codex" >&2; exit 1; } ;;
     5) echo "DENIED: codex-audit for $WT_REAL: class $FP_CLASS, provider openai: $FP_REASON. Nothing was sent to codex; Zach's own review of the diff is the independent review." >&2
+       FP_CLASS_LOG="$FP_CLASS"
+       audit_deny "$FP_REASON"
        exit 5 ;;
     *) echo "error: the data-class policy could not decide — nothing was sent to codex" >&2; exit 1 ;;
 esac
@@ -222,15 +308,6 @@ EOF
 # ── Run ──────────────────────────────────────────────────────────────────────
 VERDICT="$OUT_DIR/verdict.json"
 echo "codex-audit: auditing $DIFF_FILES changed file(s) against $BASE_REF with ${CODEX_AUDIT_MODEL:-gpt-6-astra} …" >&2
-
-# Model: override with CODEX_AUDIT_MODEL. gpt-5.5 was hardcoded here until
-# 2026-10-15 and the ChatGPT-backed account rejected it ("not supported when
-# using Codex with a ChatGPT account"), so every Tier-A verify silently had no
-# audit at all — the script exited 1, but nothing re-ran it. gpt-6-astra is the
-# account default (~/.codex/config.toml) and found real defects on LYS-576 and
-# LYS-577; gpt-6.1-sol and gpt-5.6-sol are also accepted. Verified with a
-# one-line `codex exec --model <m>` probe; re-probe before changing the default.
-CODEX_AUDIT_MODEL="${CODEX_AUDIT_MODEL:-gpt-6-astra}"
 
 codex exec \
     --model "$CODEX_AUDIT_MODEL" \

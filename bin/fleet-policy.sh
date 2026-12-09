@@ -289,9 +289,12 @@ fleet_policy_log_path() {
 
 # fleet_policy_log FIELD... — append one tab-separated line: UTC time, then
 # every FIELD with control characters replaced (so no value can add a field or
-# a line). Creates the directory (700) and file (600). 0, or 2 with one error.
+# a line). Creates the directory (700) and file (600). If the file is not empty
+# and its last byte is not a newline, the same append writes a newline first,
+# so a new line is never glued onto an unterminated one; if that byte cannot be
+# read, nothing is appended. 0, or 2 with one error.
 fleet_policy_log() {
-    local log dir f out
+    local log dir f out sep="" last
     log="$(fleet_policy_log_path 2>/dev/null)" || { fp_err "no decision log path (HOME and FLEET_ROUTING_LOG are unset)"; return 2; }
     dir="$(dirname "$log")"
     if [[ ! -d "$dir" ]]; then
@@ -302,7 +305,14 @@ fleet_policy_log() {
     fi
     out="$(date -u +%Y-%m-%dT%H:%M:%SZ)" || { fp_err "could not read the clock"; return 2; }
     for f in "$@"; do out="$out"$'\t'"$(fp_clean "$f")"; done
-    (umask 077 && printf '%s\n' "$out" >> "$log") 2>/dev/null \
+    if [[ -s "$log" ]]; then
+        last="$(set -o pipefail; tail -c 1 -- "$log" 2>/dev/null | od -An -tu1 2>/dev/null)" \
+            || { fp_err "cannot read the last byte of the decision log $(fp_clean "$log")"; return 2; }
+        last="${last//[[:space:]]/}"
+        [[ -n "$last" ]] || { fp_err "cannot read the last byte of the decision log $(fp_clean "$log")"; return 2; }
+        [[ "$last" == 10 ]] || sep=$'\n'
+    fi
+    (umask 077 && printf '%s%s\n' "$sep" "$out" >> "$log") 2>/dev/null \
         || { fp_err "cannot append to the decision log $(fp_clean "$log")"; return 2; }
     return 0
 }
