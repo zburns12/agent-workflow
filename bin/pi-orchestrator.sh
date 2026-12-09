@@ -351,7 +351,9 @@ cred_shape() {
     return $rc
 }
 # classify NAME — sets CLASS to pass | ignored | scrub | unexport | removed.
-URL_PASSWORD_RE='://[^/@[:space:]]*:[^/@[:space:]]+@'
+# userinfo only: the classes stop at the end of the authority (/ ? #), so a
+# port colon and an @ in a query or fragment are not a password (FOLLOWUP-5).
+URL_PASSWORD_RE='://[^/?#@[:space:]]*:[^/?#@[:space:]]+@'
 classify() {
     local k val
     CLASS=pass

@@ -2732,7 +2732,7 @@ rc=0; pio OPENROUTER_API_KEY=sk-env-wins FAKE_SEC_KEY=sk-not-this PI_CMUX_ROLE=w
 grep -qE '^(PI_CMUX_|CMUX_|PI_CODING_AGENT_SESSION_DIR=)' "$PIREC/env" && fail "pi inherited a scrubbed variable: $(grep -E '^(PI_CMUX_|CMUX_|PI_CODING_AGENT_SESSION_DIR=)' "$PIREC/env")"
 grep -qx 'REX_BLOCK=block:0000' "$PIREC/env" && grep -qx 'REX_SESSION=session:1111' "$PIREC/env" && grep -qx 'REX_SERVER=unix:///tmp/rex.sock' "$PIREC/env" \
     || fail "REX_BLOCK / REX_SESSION / REX_SERVER did not pass through untouched"
-grep -qx 'OPENROUTER_API_KEY=sk-not-this' "$PIREC/env" && ! grep -q 'sk-env-wins' "$PIREC/env" || fail "an OPENROUTER_API_KEY in the environment was not replaced by the keychain value (LYS-787)"
+{ grep -qx 'OPENROUTER_API_KEY=sk-not-this' "$PIREC/env" && ! grep -q 'sk-env-wins' "$PIREC/env"; } || fail "an OPENROUTER_API_KEY in the environment was not replaced by the keychain value (LYS-787)"
 grep -q 'not in a Rex terminal' "$WORK/pio-scrub.err" && fail "Rex warning printed inside a Rex terminal"
 pi_home_same "scrub"
 ok "pi-orchestrator env: PI_CMUX_ROLE/AGENT_ID, every CMUX_*, PI_CODING_AGENT_SESSION_DIR scrubbed; REX_* untouched; no warning in Rex; keychain key wins, env key ignored (LYS-787)"
@@ -2846,8 +2846,9 @@ pio_refused "F4 --api-key" -- -- --api-key sk-x
 pio_refused "F4 --plan --session <path>" -- --plan -- --session "$PH/.pi/agent/sessions/x.jsonl"
 for pass in "--continue" "--resume" "--session-id orch-1" "--session 0a1b2c" "--session=0a1b2c" "--fork 0a1b2c"; do
     pi_reset
+    rc=0
     # shellcheck disable=SC2086
-    rc=0; pio FAKE_SEC_KEY=k REX_BLOCK=block:0 -- -- $pass >/dev/null 2>"$WORK/pio-f4.err" || rc=$?
+    pio FAKE_SEC_KEY=k REX_BLOCK=block:0 -- -- $pass >/dev/null 2>"$WORK/pio-f4.err" || rc=$?
     [[ $rc -eq 0 && "$(tail -n 1 "$PIREC/argv")" == "${pass##* }" ]] || fail "F4: '$pass' did not pass through (exit $rc): $(cat "$WORK/pio-f4.err")"
 done
 pi_home_same "F4"
@@ -4928,7 +4929,7 @@ for n in $STRAYNAMES27; do
     grep -q "^pi-orchestrator: removed from Pi's environment:.* $n\( \|$\)" "$WORK/p27.err" || fail "27a: removal of $n not printed: $(cat "$WORK/p27.err")"
 done
 grep -q STRAY27 "$PIREC/env" && fail "27a: a stray credential value reached pi"
-[[ "$(grep -c 'ignored inherited' "$WORK/p27.err")" == 1 ]] && grep -qx "pi-orchestrator: ignored inherited OPENROUTER_API_KEY (value not used; taken from the keychain item instead)" "$WORK/p27.err" \
+{ [[ "$(grep -c 'ignored inherited' "$WORK/p27.err")" == 1 ]] && grep -qx "pi-orchestrator: ignored inherited OPENROUTER_API_KEY (value not used; taken from the keychain item instead)" "$WORK/p27.err"; } \
     || fail "27a: not exactly one line saying the inherited OPENROUTER_API_KEY was ignored: $(cat "$WORK/p27.err")"
 [[ "$(cat "$PIREC/security-calls")" == "find-generic-password -s fleet-openrouter-key -w" ]] \
     || fail "27a: keychain reads are not exactly one read of fleet-openrouter-key: $(cat "$PIREC/security-calls")"
@@ -4939,16 +4940,17 @@ ok "pi-orchestrator credentials: inherited OPENROUTER_API_KEY ignored (one line,
 # b. inherited key + keychain item missing: refused, nothing created, the inherited key is not a fallback
 reset27
 rc=0; pio OPENROUTER_API_KEY="$INH27" "${STRAY27[@]}" FLEET_PI_HOME="$H27" REX_BLOCK=block:0 >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
-[[ $rc -eq 1 && "$(wc -l < "$WORK/p27.err" | tr -d ' ')" == 1 ]] && grep -q 'keychain item fleet-openrouter-key is missing or empty.*security add-generic-password .*-s fleet-openrouter-key' "$WORK/p27.err" \
+{ [[ $rc -eq 1 && "$(wc -l < "$WORK/p27.err" | tr -d ' ')" == 1 ]] && grep -q 'keychain item fleet-openrouter-key is missing or empty.*security add-generic-password .*-s fleet-openrouter-key' "$WORK/p27.err"; } \
     || fail "27b: inherited key + missing item -> exit $rc (want 1, one line naming the item): $(cat "$WORK/p27.err")"
 [[ ! -e "$PIREC/argv" && ! -e "$H27" ]] || fail "27b: pi ran or the agent dir was created"
 no_marker27 "b" "$WORK/p27.out" "$WORK/p27.err" "$PIREC/security-calls"
 FAKE_SEC_EMPTY27="$WORK/pibin27"; mkdir -p "$FAKE_SEC_EMPTY27"
+# shellcheck disable=SC2016  # single quotes on purpose: the text is written to a file literally
 printf '#!/bin/sh\necho "$*" >> "$PIREC/security-calls"\nprintf "\\n"\nexit 0\n' > "$FAKE_SEC_EMPTY27/security"; chmod +x "$FAKE_SEC_EMPTY27/security"
 reset27
 rc=0; env -i HOME="$PH" PATH="$FAKE_SEC_EMPTY27:$WORK/pibin:/usr/bin:/bin" TMPDIR="$WORK" PIREC="$PIREC" FLEET_PI_EXTENSIONS="$WORK/piext" \
     OPENROUTER_API_KEY="$INH27" FLEET_PI_HOME="$H27" REX_BLOCK=block:0 "$PIO" >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
-[[ $rc -eq 1 && ! -e "$PIREC/argv" && ! -e "$H27" ]] && grep -q 'is missing or empty' "$WORK/p27.err" \
+{ [[ $rc -eq 1 && ! -e "$PIREC/argv" && ! -e "$H27" ]] && grep -q 'is missing or empty' "$WORK/p27.err"; } \
     || fail "27b: an EMPTY keychain item with an inherited key -> exit $rc, not refused before anything was created: $(cat "$WORK/p27.err")"
 no_marker27 "b empty" "$WORK/p27.out" "$WORK/p27.err"
 pi_home_same "27b"
@@ -4958,9 +4960,9 @@ ok "pi-orchestrator credentials: inherited key + missing or empty keychain item 
 reset27
 rc=0; pio OPENROUTER_API_KEY="$INH27" FAKE_SEC_KEY="$KC27" "${STRAY27[@]}" FLEET_PI_HOME="$H27" -- --plan >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
 [[ $rc -eq 0 ]] || fail "27c: --plan -> exit $rc: $(cat "$WORK/p27.err")"
-grep -q '^key: macOS keychain item fleet-openrouter-key -> OPENROUTER_API_KEY (openrouter; enabled' "$WORK/p27.out" \
+{ grep -q '^key: macOS keychain item fleet-openrouter-key -> OPENROUTER_API_KEY (openrouter; enabled' "$WORK/p27.out" \
     && grep -q '^key: macOS keychain item fleet-linear-engineering -> LINEAR_API_KEY (linear-engineering; disabled: .*LYS-796' "$WORK/p27.out" \
-    && grep -q '^env-ignored: OPENROUTER_API_KEY ' "$WORK/p27.out" || fail "27c: --plan lacks the two rows or the ignored name: $(cat "$WORK/p27.out")"
+    && grep -q '^env-ignored: OPENROUTER_API_KEY ' "$WORK/p27.out"; } || fail "27c: --plan lacks the two rows or the ignored name: $(cat "$WORK/p27.out")"
 for n in $STRAYNAMES27; do
     grep '^env-removed:' "$WORK/p27.out" | tr ' ' '\n' | grep -x "$n" >/dev/null || fail "27c: --plan does not name $n as removed: $(grep '^env-removed' "$WORK/p27.out")"
 done
@@ -4968,8 +4970,8 @@ done
 no_marker27 "c" "$WORK/p27.out" "$WORK/p27.err" "$PIREC/env-argv"
 reset27
 rc=0; pio FLEET_PI_HOME="$H27" -- --plan >"$WORK/p27.out" 2>&1 || rc=$?
-[[ $rc -eq 0 && ! -e "$PIREC/security-calls" ]] && grep -qx 'env-ignored: none (inherited values never used; the keychain item is)' "$WORK/p27.out" \
-    && grep -q '^env-removed: none ' "$WORK/p27.out" || fail "27c: clean --plan -> exit $rc: $(grep '^env-' "$WORK/p27.out")"
+{ [[ $rc -eq 0 && ! -e "$PIREC/security-calls" ]] && grep -qx 'env-ignored: none (inherited values never used; the keychain item is)' "$WORK/p27.out" \
+    && grep -q '^env-removed: none ' "$WORK/p27.out"; } || fail "27c: clean --plan -> exit $rc: $(grep '^env-' "$WORK/p27.out")"
 pi_home_same "27c"
 ok "pi-orchestrator credentials --plan: both rows with item and state (openrouter enabled, linear-engineering disabled LYS-796), ignored and removed names; no security call, nothing created, no value printed"
 
@@ -4994,13 +4996,13 @@ grep -q 'fleet-extra27-item' "$P27" || fail "27e fixture: row not added"
 reset27
 rc=0; env -i HOME="$PH" PATH="$WORK/pibin:/usr/bin:/bin" TMPDIR="$WORK" PIREC="$PIREC" FLEET_PI_EXTENSIONS="$WORK/piext" \
     FAKE_SEC_KEY="$KC27" FLEET_EXTRA27_TOKEN="$INH27" FLEET_PI_HOME="$H27" REX_BLOCK=block:0 "$P27" >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
-[[ $rc -eq 0 ]] && grep -qx "FLEET_EXTRA27_TOKEN=$KC27" "$PIREC/env" && grep -q 'find-generic-password -s fleet-extra27-item -w' "$PIREC/security-calls" \
-    && grep -q 'ignored inherited .*FLEET_EXTRA27_TOKEN' "$WORK/p27.err" || fail "27e: an added row was not read from its item and exported (exit $rc): $(cat "$WORK/p27.err")"
+{ [[ $rc -eq 0 ]] && grep -qx "FLEET_EXTRA27_TOKEN=$KC27" "$PIREC/env" && grep -q 'find-generic-password -s fleet-extra27-item -w' "$PIREC/security-calls" \
+    && grep -q 'ignored inherited .*FLEET_EXTRA27_TOKEN' "$WORK/p27.err"; } || fail "27e: an added row was not read from its item and exported (exit $rc): $(cat "$WORK/p27.err")"
 sed 's/^    "openrouter|OPENROUTER_API_KEY|fleet-openrouter-key|enabled"$/    "openrouter||fleet-openrouter-key|enabled"/' "$PIO" > "$P27"
 reset27
 rc=0; env -i HOME="$PH" PATH="$WORK/pibin:/usr/bin:/bin" TMPDIR="$WORK" PIREC="$PIREC" FLEET_PI_EXTENSIONS="$WORK/piext" \
     FAKE_SEC_KEY="$KC27" FLEET_PI_HOME="$H27" "$P27" --plan >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
-[[ $rc -eq 1 && ! -e "$H27" && ! -e "$PIREC/security-calls" ]] && grep -q 'malformed' "$WORK/p27.err" || fail "27e: a row with an empty field -> exit $rc: $(cat "$WORK/p27.err")"
+{ [[ $rc -eq 1 && ! -e "$H27" && ! -e "$PIREC/security-calls" ]] && grep -q 'malformed' "$WORK/p27.err"; } || fail "27e: a row with an empty field -> exit $rc: $(cat "$WORK/p27.err")"
 rm -f "$P27" "$WORK/pibin/env"
 pi_home_same "27e"
 ok "pi-orchestrator credentials: an added enabled row is read from its item, exported and its inherited value ignored with no new logic; a row with an empty field fails closed (exit 1, nothing read or created)"
@@ -5019,7 +5021,7 @@ for kv in "${SHAPE27[@]}"; do
     grep "^pi-orchestrator: removed from Pi's environment:" "$WORK/p27.err" | tr ' ' '\n' | grep -x "$n" >/dev/null || fail "27f: removal of $n not printed: $(cat "$WORK/p27.err")"
 done
 grep -q STRAY27 "$PIREC/env" && fail "27f: a credential value reached pi: $(grep -c STRAY27 "$PIREC/env") line(s)"
-grep -qx 'LANG=en_US.UTF-8' "$PIREC/env" && grep -qx 'EDITOR=vi' "$PIREC/env" && grep -qx 'REX_BLOCK=block:0' "$PIREC/env" || fail "27f: a harmless variable (LANG, EDITOR, REX_BLOCK) was removed"
+{ grep -qx 'LANG=en_US.UTF-8' "$PIREC/env" && grep -qx 'EDITOR=vi' "$PIREC/env" && grep -qx 'REX_BLOCK=block:0' "$PIREC/env"; } || fail "27f: a harmless variable (LANG, EDITOR, REX_BLOCK) was removed"
 no_marker27 "f" "$WORK/p27.out" "$WORK/p27.err" "$PIREC/argv"
 reset27
 rc=0; pio "${SHAPE27[@]}" FLEET_PI_HOME="$H27" -- --plan >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
@@ -5045,8 +5047,8 @@ grep -q STRAY27 "$PIREC/env" && fail "27g: a startup variable's value reached pi
 reset27
 rc=0; pio BASH_ENV="$WORK/bashenv27" $'BASH_FUNC_leak27%%=() {  echo STRAY27\n}' FLEET_PI_HOME="$H27" -- --plan >"$WORK/p27.out" 2>&1 || rc=$?
 # FOLLOWUP-2: inherited functions are dropped on the launcher's first line, so --plan sees none left
-[[ $rc -eq 0 ]] && grep -q '^env-scrub: .*BASH_ENV ENV PROMPT_COMMAND PS4 CDPATH GLOBIGNORE + exported functions.*(set now: BASH_ENV)' "$WORK/p27.out" \
-    && ! grep -q 'functions now' "$WORK/p27.out" \
+{ [[ $rc -eq 0 ]] && grep -q '^env-scrub: .*BASH_ENV ENV PROMPT_COMMAND PS4 CDPATH GLOBIGNORE + exported functions.*(set now: BASH_ENV)' "$WORK/p27.out" \
+    && ! grep -q 'functions now' "$WORK/p27.out"; } \
     || fail "27g: --plan does not report the startup scrub: $(grep '^env-scrub' "$WORK/p27.out")"
 pi_home_same "27g"
 ok "pi-orchestrator: BASH_ENV, ENV, PROMPT_COMMAND, PS4, CDPATH, GLOBIGNORE and an exported function (BASH_FUNC_*) never reach pi; SHELLOPTS unexported; --plan names them"
@@ -5056,8 +5058,8 @@ for bad in 'OPENAI_API_KEY[0]=sk-STRAY27-arr' $'NL27\nOPENAI_API_KEY=sk-STRAY27-
     for plan in "" --plan; do
         reset27
         rc=0; pio FAKE_SEC_KEY="$KC27" "$bad" FLEET_PI_HOME="$H27" REX_BLOCK=block:0 -- $plan >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
-        [[ $rc -eq 2 && "$(wc -l < "$WORK/p27.err" | tr -d ' ')" == 1 ]] \
-            && grep -q 'REFUSED: the environment holds 1 entries whose name is not a plain identifier.*start from a clean shell' "$WORK/p27.err" \
+        { [[ $rc -eq 2 && "$(wc -l < "$WORK/p27.err" | tr -d ' ')" == 1 ]] \
+            && grep -q 'REFUSED: the environment holds 1 entries whose name is not a plain identifier.*start from a clean shell' "$WORK/p27.err"; } \
             || fail "27h: '${bad%%=*}' ${plan:-launch} -> exit $rc (want 2, one line with the count): $(cat "$WORK/p27.err")"
         [[ ! -e "$PIREC/argv" && ! -e "$H27" && ! -e "$PIREC/security-calls" ]] || fail "27h: '${bad%%=*}' ${plan:-launch}: pi ran, the keychain was read or the agent dir was created"
         grep -qE 'OPENAI_API_KEY|OPENAI-API-KEY|NL27' "$WORK/p27.out" "$WORK/p27.err" && fail "27h: the refusal printed a name"
@@ -5068,6 +5070,7 @@ pi_home_same "27h"
 ok "pi-orchestrator: OPENAI_API_KEY[0], a name with a newline, OPENAI-API-KEY -> REFUSED (exit 2, one line with the count, no name or value), launch and --plan, nothing read or created"
 
 # i. FOLLOWUP-2 #1: a DEBUG trap installed by BASH_ENV (fires on the final cd) cannot re-export a credential
+# shellcheck disable=SC2016  # single quotes on purpose: the text is written to a file literally
 printf '%s\n' 'trap '"'"'case "$BASH_COMMAND" in cd\ *) export GITHUB_TOKEN=gh-STRAY27-trap ;; esac'"'"' DEBUG' > "$WORK/bashenv27-trap"
 printf '%s\n' 'trap '"'"'export GITHUB_TOKEN=gh-STRAY27-trap2'"'"' DEBUG RETURN' > "$WORK/bashenv27-trap2"
 for be in "$WORK/bashenv27-trap" "$WORK/bashenv27-trap2"; do
@@ -5102,33 +5105,38 @@ pi_home_same "27k"
 ok "pi-orchestrator: plain variables BASH_FUNC_a (from BASH_FUNC_a=b%%=…) and BASH_FUNC_plain27 are scrubbed; launch succeeds, none reaches pi"
 
 # l. FOLLOWUP-4: a credential inside a connection-URL VALUE is removed whatever the name; *_DSN by name
-URL27=(REDIS_URL=rediss://default:pw-STRAY27-redis@host:6380 HTTPS_PROXY=http://user:pw-STRAY27-proxy@proxy:8080 APP_DSN=dsn-STRAY27-x)
+URL27=(REDIS_URL=rediss://default:pw-STRAY27-redis@host:6380 HTTPS_PROXY=http://user:pw-STRAY27-proxy@proxy:8080 APP_DSN=dsn-STRAY27-x
+    'QUERY_URL=https://user:pw-STRAY27-query@host/p?x=1&y=a@b')
+# FOLLOWUP-5: a port colon and an @ in the query are not userinfo
+PASS27='CONTACT_URL=https://example.com:443?contact=alice@example.com'
+
 for plan in "" --plan; do
     reset27
-    rc=0; pio FAKE_SEC_KEY="$KC27" "${URL27[@]}" HOMEPAGE_URL=https://example.com/x NO_PROXY=localhost \
+    rc=0; pio FAKE_SEC_KEY="$KC27" "${URL27[@]}" HOMEPAGE_URL=https://example.com/x NO_PROXY=localhost "$PASS27" \
         FLEET_PI_HOME="$H27" REX_BLOCK=block:0 -- $plan >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
     [[ $rc -eq 0 ]] || fail "27l ${plan:-launch}: exit $rc: $(cat "$WORK/p27.err")"
     if [[ -z "$plan" ]]; then
         RM27="$(grep "^pi-orchestrator: removed from Pi's environment:" "$WORK/p27.err" || true)"
-        for n in REDIS_URL HTTPS_PROXY APP_DSN; do
+        for n in REDIS_URL HTTPS_PROXY APP_DSN QUERY_URL; do
             if grep -q "^$n=" "$PIREC/env"; then fail "27l: $n reached pi"; fi
         done
-        grep -qx 'HOMEPAGE_URL=https://example.com/x' "$PIREC/env" && grep -qx 'NO_PROXY=localhost' "$PIREC/env" \
+        grep -qxF "$PASS27" "$PIREC/env" || fail "27l: CONTACT_URL (port + @ in the query, no password) was removed"
+        { grep -qx 'HOMEPAGE_URL=https://example.com/x' "$PIREC/env" && grep -qx 'NO_PROXY=localhost' "$PIREC/env"; } \
             || fail "27l: HOMEPAGE_URL (no password) or NO_PROXY was removed"
         if grep -q STRAY27 "$PIREC/env" "$PIREC/argv"; then fail "27l: a URL password reached pi"; fi
     else
         RM27="$(grep '^env-removed:' "$WORK/p27.out" || true)"
         [[ ! -e "$PIREC/argv" && ! -e "$H27" ]] || fail "27l --plan: pi ran or the agent dir was created"
     fi
-    for n in REDIS_URL HTTPS_PROXY APP_DSN; do
+    for n in REDIS_URL HTTPS_PROXY APP_DSN QUERY_URL; do
         printf '%s\n' "$RM27" | tr ' ' '\n' | grep -x "$n" >/dev/null || fail "27l ${plan:-launch}: $n not named as removed: $RM27"
     done
-    for n in HOMEPAGE_URL NO_PROXY; do
+    for n in HOMEPAGE_URL NO_PROXY CONTACT_URL; do
         if printf '%s\n' "$RM27" | tr ' ' '\n' | grep -x "$n" >/dev/null; then fail "27l ${plan:-launch}: $n named as removed"; fi
     done
     no_marker27 "l ${plan:-launch}" "$WORK/p27.out" "$WORK/p27.err"
 done
 pi_home_same "27l"
-ok "pi-orchestrator: REDIS_URL and HTTPS_PROXY with a URL password, and APP_DSN, removed and named (launch and --plan); passwords reach neither pi nor any output; HOMEPAGE_URL (no password) and NO_PROXY pass"
+ok "pi-orchestrator: REDIS_URL, HTTPS_PROXY and QUERY_URL (password + query) with a URL password, and APP_DSN, removed and named (launch and --plan); passwords reach neither pi nor any output; HOMEPAGE_URL, NO_PROXY and a URL with a port and an @ in its query pass"
 
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection) verified" >&2
