@@ -33,11 +33,14 @@
 #           are — the marker is ambiguous: it is ignored for events, left in
 #           place, and one `warn:` line names the two tasks (once per run).
 #   state   `bin/fleet-ctl.sh state <handle>` with a deadline (--state-timeout,
-#           capped by what is left of --max-wait, at least 1 s). Its stdout when
-#           that is exactly working | blocked | done | dead with exit 0, else
-#           `unknown` — a non-zero exit, anything else on stdout, or an expired
-#           deadline (the query's whole process group is killed). Its stderr is
-#           discarded, never read.
+#           capped by what is left of --max-wait). When --max-wait is already
+#           spent the query is skipped (`unknown`) and the pass ends in the
+#           timeout. Its stdout when that is exactly working | blocked | done |
+#           dead with exit 0, else `unknown` — a non-zero exit, anything else on
+#           stdout, or an expired deadline (the query's whole process group gets
+#           TERM, 1 s grace, then KILL). The query runs with TMPDIR inside the
+#           watcher's own private temp directory, emptied after each query and
+#           removed on exit. Its stderr is discarded, never read.
 # A task has an event when it has a marker (whatever the state, `unknown`
 # included) or its state is done | blocked | dead. `unknown` alone never is an
 # event: the watch goes on. --max-wait is checked after every pass.
@@ -152,11 +155,16 @@ fi
 
 TMPD="$(mktemp -d "${TMPDIR:-/tmp}/fleet-watch.XXXXXX")" && [[ -d "$TMPD" ]] || die "cannot create a temporary directory"
 trap 'rm -rf "${TMPD:?}"' EXIT
+# The state queries' TMPDIR: whatever a killed query leaves there (drivers
+# remove their temp files only when their backend call returns) goes with
+# TMPD on every exit path, and is emptied after each query.
+QTMP="$TMPD/q"
+mkdir -m 700 "$QTMP" 2>/dev/null && [[ -d "$QTMP" && ! -L "$QTMP" ]] || die "cannot create $QTMP"
 
 # ── bounded state query ─────────────────────────────────────────────────────
 # Runs ARGV in its own session (so its process group is exactly the query and
-# its children), returns its exit code and stdout; on the deadline kills the
-# whole group and exits 124 with no output. No temporary file.
+# its children), returns its exit code and stdout; on the deadline sends the
+# whole group TERM, waits up to 1 s, then KILL, and exits 124 with no output.
 BOUNDED_PY='
 import os, signal, subprocess, sys
 limit = float(sys.argv[1])
@@ -169,7 +177,15 @@ try:
     out, _ = p.communicate(timeout=limit)
 except subprocess.TimeoutExpired:
     try:
-        os.killpg(p.pid, signal.SIGKILL)
+        os.killpg(p.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    try:
+        p.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(p.pid, signal.SIGKILL)   # stragglers in the group, if any
     except OSError:
         pass
     try:
@@ -182,7 +198,8 @@ sys.exit(p.returncode if p.returncode >= 0 else 125)
 '
 query_state() {   # query_state HANDLE SECS — prints the state word (or unknown)
     local out rc=0
-    out="$(python3 -I -c "$BOUNDED_PY" "$2" "$CTL" state "$1")" || rc=$?
+    out="$(TMPDIR="$QTMP" python3 -I -c "$BOUNDED_PY" "$2" "$CTL" state "$1")" || rc=$?
+    find "$QTMP" -mindepth 1 -delete 2>/dev/null || true
     case "$rc:$out" in
         0:working|0:blocked|0:done|0:dead) printf '%s\n' "$out" ;;
         *) echo unknown ;;
@@ -244,12 +261,16 @@ pass() {
                 marker=none
             done
         fi
-        # 2. the state, bounded by --state-timeout and what is left of --max-wait
-        secs=$STATE_TIMEOUT
+        # 2. the state, bounded by --state-timeout and what is left of
+        # --max-wait; a spent budget skips the query (unknown) — the inbox
+        # above is still read, and the caller goes on to the timeout.
         left=$((MAX_WAIT - (SECONDS - START)))
-        (( left < secs )) && secs=$left
-        (( secs >= 1 )) || secs=1
-        state="$(query_state "${H[i]}" "$secs")"
+        if (( left <= 0 )); then
+            state=unknown
+        else
+            secs=$(( left < STATE_TIMEOUT ? left : STATE_TIMEOUT ))
+            state="$(query_state "${H[i]}" "$secs")"
+        fi
         if [[ "$marker" != none || "$state" == "done" || "$state" == blocked || "$state" == dead ]]; then
             EVENTS+=("fleet-event ${T[i]} state=$state marker=$marker issue=${I[i]}")
         fi

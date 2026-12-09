@@ -6796,6 +6796,66 @@ expect28 "fleet-event acme/api--fix state=working marker=finished issue=LYS-2840
 [[ ! -s "$WORK/w28.err" ]] || fail "28: a closed record still made the marker ambiguous: $(cat "$WORK/w28.err")"
 ok "acme/api--fix vs acme--api/fix (another owner, in-review) -> the shared marker is ignored and left in place, one warn: line naming both (once per run, also when looping); a case-only collision counts; with the other record closed the marker is attributed"
 
+# n. FOLLOWUP-2 #1: a spent --max-wait skips the remaining state queries of the
+# pass (state unknown) instead of running each with a 1 s floor; the inbox is
+# still read for them. The number of queries started does not grow with the
+# number of hung tasks (the wall-clock bound is generous: timers stretch here).
+reset28
+SB28N="$WORK/kit28n"
+rm -rf "${SB28N:?}"; cp -R "$SB28" "$SB28N"
+cat > "$SB28N/bin/fleet-ctl.sh" <<EOF
+#!/usr/bin/env bash
+echo "\$2" >> "$WORK/n28.calls"
+sleep 60 &
+wait
+EOF
+chmod +x "$SB28N/bin/fleet-ctl.sh"
+for k in 1 2 3 4; do mkrec28 "t28n$k" dispatched "$OWN28" "mock:n28-$k" "LYS-285$k"; done
+rm -f "$WORK/n28.calls"
+SECONDS=0
+KIT28="$SB28N" wd28 30 0 -- --max-wait 1 --interval 1
+expect28 "fleet-event timeout"
+N28="$(wc -l < "$WORK/n28.calls" | tr -d ' ')"
+(( N28 <= 2 )) || fail "28: --max-wait 1 with four hung tasks started $N28 state queries (want at most 2: the budget is spent after the first)"
+(( SECONDS < 20 )) || fail "28: --max-wait 1 with four hung tasks took ${SECONDS}s"
+: > "$IN28/selftest--t28n4.finished"
+rm -f "$WORK/n28.calls"
+KIT28="$SB28N" wd28 30 0 -- --max-wait 1 --interval 1
+expect28 "fleet-event selftest/t28n4 state=unknown marker=finished issue=LYS-2854"
+N28="$(wc -l < "$WORK/n28.calls" | tr -d ' ')"
+(( N28 <= 2 )) || fail "28: with a marker on the last hung task, $N28 state queries ran (want at most 2)"
+ok "four tasks with hanging state queries and --max-wait 1 -> 'fleet-event timeout' after at most 2 queries (not one per task); a marker on a task whose query was skipped is still an event (state=unknown)"
+
+# o. FOLLOWUP-2 #2: a killed query's temp files go with the watcher's own temp
+# directory; nothing lands in the caller's real TMPDIR; TERM, then KILL.
+reset28
+SB28O="$WORK/kit28o" CT28="$WORK/ctmp28"
+rm -rf "${SB28O:?}" "${CT28:?}"; cp -R "$SB28" "$SB28O"; mkdir -p "$CT28"
+cat > "$SB28O/bin/fleet-ctl.sh" <<EOF
+#!/usr/bin/env bash
+f="\$(mktemp "\${TMPDIR:-/tmp}/ctl28.XXXXXX")" && echo "\$f" >> "$WORK/o28.list"
+sleep 60 &
+echo \$! >> "$WORK/o28.pids"
+wait
+EOF
+chmod +x "$SB28O/bin/fleet-ctl.sh"
+mkrec28 t28o dispatched "$OWN28" mock:o28 LYS-2860
+rm -f "$WORK/o28.list" "$WORK/o28.pids"
+KIT28="$SB28O" wd28 15 1 TMPDIR="$CT28" -- --once --state-timeout 1
+KIT28="$SB28O" wd28 20 0 TMPDIR="$CT28" -- --max-wait 3 --interval 1 --state-timeout 1
+expect28 "fleet-event timeout"
+sleep 1
+[[ -s "$WORK/o28.list" ]] || fail "28: the fake query created no temp file"
+while IFS= read -r f; do
+    [[ "$f" == "$CT28"/fleet-watch.*/q/ctl28.* ]] || fail "28: a state query's temp file was created outside the watcher's directory: $f"
+    [[ ! -e "$f" ]] || fail "28: a killed query's temp file remains: $f"
+done < "$WORK/o28.list"
+[[ -z "$(ls -A "$CT28")" ]] || fail "28: the caller's TMPDIR is not empty after the watcher: $(ls -A "$CT28")"
+while IFS= read -r p; do
+    if [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null; then fail "28: a killed query's child $p still runs"; fi
+done < "$WORK/o28.pids"
+ok "a hung query's temp file lands in the watcher's private q/ directory and is gone after the watcher exits (--once and looping); the caller's TMPDIR is left empty; the query's children are gone"
+
 # j. The docs name the watcher where the procedures live.
 for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/orchestrator/AGENTS.md" "$KIT_ROOT/README.md"; do
     [[ -f "$f" ]] || continue     # section 14's nested kit copy has no README.md
