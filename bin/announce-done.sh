@@ -9,7 +9,11 @@
 #   2. If running where cmux is available AND the orchestrator registered its
 #      surface (orchestrator/.surface-ref, written at cmux session start via
 #      `cmux identify --json`), ALSO sends a wake-up message into that surface
-#      so a cmux orchestrator doesn't wait for a sweep.
+#      so a cmux orchestrator doesn't wait for a sweep. Only when the ref is a
+#      regular one-line file holding a plain surface ref AND the live cmux
+#      answers `cmux identify --no-caller --surface <ref>` (LYS-792): a stale
+#      .surface-ref, or no cmux running, means no send is attempted at all.
+#      Other orchestrators wake on the marker via bin/fleet-watch.sh.
 #
 #   Usage: announce-done.sh <client-slug>/<task-slug> [status-word]
 #     status-word: finished (default) | gates-failed
@@ -35,9 +39,19 @@ else
     echo "warn: cannot create inbox $INBOX; skipping marker" >&2
 fi
 
-# 2. cmux wake-up (only when cmux is present and the orchestrator registered).
-if command -v cmux >/dev/null 2>&1 && [[ -f "$REG_FILE" ]]; then
-    SURFACE="$(cat "$REG_FILE")"
+# 2. cmux wake-up (only when cmux is present, the orchestrator registered a
+# surface, and that surface is reachable now — a stale ref is skipped).
+SURFACE=""
+if command -v cmux >/dev/null 2>&1 && [[ -f "$REG_FILE" && ! -L "$REG_FILE" ]]; then
+    # One read; $(...) drops only trailing newlines, so a second line fails the match.
+    SURFACE="$(head -c 200 "$REG_FILE" 2>/dev/null)" || SURFACE=""
+    if [[ ! "$SURFACE" =~ ^(surface:[0-9]{1,12}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})$ ]]; then
+        SURFACE=""
+    elif ! cmux identify --no-caller --surface "$SURFACE" </dev/null >/dev/null 2>&1; then
+        SURFACE=""
+    fi
+fi
+if [[ -n "$SURFACE" ]]; then
     cmux send --surface "$SURFACE" "Worker ${TASK_ID}: ${STATUS}. Run the verify procedure for this task.
 " >/dev/null 2>&1 || echo "warn: cmux hand-off send failed; marker is in $INBOX" >&2
 fi
