@@ -5052,7 +5052,7 @@ pi_home_same "27g"
 ok "pi-orchestrator: BASH_ENV, ENV, PROMPT_COMMAND, PS4, CDPATH, GLOBIGNORE and an exported function (BASH_FUNC_*) never reach pi; SHELLOPTS unexported; --plan names them"
 
 # h. FOLLOWUP-1 #3: a name the shell cannot unset refuses the launch before anything exists (launch and --plan)
-for bad in 'OPENAI_API_KEY[0]=sk-STRAY27-arr' $'NL27\nOPENAI_API_KEY=sk-STRAY27-nl' $'BASH_FUNC_a-b%%=() {  echo STRAY27\n}'; do
+for bad in 'OPENAI_API_KEY[0]=sk-STRAY27-arr' $'NL27\nOPENAI_API_KEY=sk-STRAY27-nl' 'OPENAI-API-KEY=sk-STRAY27-dash'; do
     for plan in "" --plan; do
         reset27
         rc=0; pio FAKE_SEC_KEY="$KC27" "$bad" FLEET_PI_HOME="$H27" REX_BLOCK=block:0 -- $plan >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
@@ -5060,12 +5060,12 @@ for bad in 'OPENAI_API_KEY[0]=sk-STRAY27-arr' $'NL27\nOPENAI_API_KEY=sk-STRAY27-
             && grep -q 'REFUSED: the environment holds 1 entries whose name is not a plain identifier.*start from a clean shell' "$WORK/p27.err" \
             || fail "27h: '${bad%%=*}' ${plan:-launch} -> exit $rc (want 2, one line with the count): $(cat "$WORK/p27.err")"
         [[ ! -e "$PIREC/argv" && ! -e "$H27" && ! -e "$PIREC/security-calls" ]] || fail "27h: '${bad%%=*}' ${plan:-launch}: pi ran, the keychain was read or the agent dir was created"
-        grep -qE 'OPENAI_API_KEY|NL27|a-b' "$WORK/p27.out" "$WORK/p27.err" && fail "27h: the refusal printed a name"
+        grep -qE 'OPENAI_API_KEY|OPENAI-API-KEY|NL27' "$WORK/p27.out" "$WORK/p27.err" && fail "27h: the refusal printed a name"
         no_marker27 "h" "$WORK/p27.out" "$WORK/p27.err"
     done
 done
 pi_home_same "27h"
-ok "pi-orchestrator: OPENAI_API_KEY[0], a name with a newline, a non-identifier exported function -> REFUSED (exit 2, one line with the count, no name or value), launch and --plan, nothing read or created"
+ok "pi-orchestrator: OPENAI_API_KEY[0], a name with a newline, OPENAI-API-KEY -> REFUSED (exit 2, one line with the count, no name or value), launch and --plan, nothing read or created"
 
 # i. FOLLOWUP-2 #1: a DEBUG trap installed by BASH_ENV (fires on the final cd) cannot re-export a credential
 printf '%s\n' 'trap '"'"'case "$BASH_COMMAND" in cd\ *) export GITHUB_TOKEN=gh-STRAY27-trap ;; esac'"'"' DEBUG' > "$WORK/bashenv27-trap"
@@ -5083,12 +5083,22 @@ ok "pi-orchestrator: a BASH_ENV that installs a DEBUG/RETURN trap exporting GITH
 # j. FOLLOWUP-2 #2: exported functions named like the launcher's helpers neither break the launch nor reach pi
 reset27
 rc=0; pio FAKE_SEC_KEY="$KC27" $'BASH_FUNC_read_env%%=() {  echo STRAY27-fn\n}' $'BASH_FUNC_classify%%=() {  echo STRAY27-fn\n}' \
-    $'BASH_FUNC_other27%%=() {  echo STRAY27-fn\n}' FLEET_PI_HOME="$H27" REX_BLOCK=block:0 >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
+    $'BASH_FUNC_other27%%=() {  echo STRAY27-fn\n}' $'BASH_FUNC_a-b%%=() {  echo STRAY27-fn\n}' \
+    FLEET_PI_HOME="$H27" REX_BLOCK=block:0 >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
 [[ $rc -eq 0 && -s "$PIREC/argv" ]] || fail "27j: launch with exported read_env / classify functions -> exit $rc: $(cat "$WORK/p27.err")"
 grep -q '^BASH_FUNC_' "$PIREC/env" && fail "27j: an exported function reached pi: $(grep '^BASH_FUNC_' "$PIREC/env")"
 grep -q STRAY27 "$PIREC/env" && fail "27j: an inherited function body reached pi"
 grep -qx "OPENROUTER_API_KEY=$KC27" "$PIREC/env" || fail "27j: pi did not get the keychain value"
 pi_home_same "27j"
-ok "pi-orchestrator: caller-exported functions named read_env and classify (+ another) -> launch succeeds, no BASH_FUNC_* reaches pi"
+ok "pi-orchestrator: caller-exported functions named read_env and classify (+ another, + a-b: dropped on line 1) -> launch succeeds, no BASH_FUNC_* reaches pi"
+
+# k. FOLLOWUP-3: a PLAIN variable named like an exported function (BASH_FUNC_a, from BASH_FUNC_a=b%%=…) is scrubbed
+reset27
+rc=0; pio FAKE_SEC_KEY="$KC27" $'BASH_FUNC_a=b%%=() {  echo STRAY27-plain\n}' BASH_FUNC_plain27=STRAY27-plain2 \
+    FLEET_PI_HOME="$H27" REX_BLOCK=block:0 >"$WORK/p27.out" 2>"$WORK/p27.err" || rc=$?
+[[ $rc -eq 0 && -s "$PIREC/argv" ]] || fail "27k: launch with a plain BASH_FUNC_a variable -> exit $rc: $(cat "$WORK/p27.err")"
+if grep -q '^BASH_FUNC_' "$PIREC/env" || grep -q STRAY27 "$PIREC/env"; then fail "27k: a plain BASH_FUNC_* variable reached pi"; fi
+pi_home_same "27k"
+ok "pi-orchestrator: plain variables BASH_FUNC_a (from BASH_FUNC_a=b%%=…) and BASH_FUNC_plain27 are scrubbed; launch succeeds, none reaches pi"
 
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection) verified" >&2

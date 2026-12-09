@@ -353,6 +353,7 @@ classify() {
     case "$1" in
         PI_CMUX_*|CMUX_*|PI_CODING_AGENT_SESSION_DIR) CLASS=scrub; return 0 ;;
         BASH_ENV|ENV|PROMPT_COMMAND|PS4|CDPATH|GLOBIGNORE) CLASS=scrub; return 0 ;;
+        BASH_FUNC_*) CLASS=scrub; return 0 ;;   # a plain variable named like an exported function
         SHELLOPTS|BASHOPTS) CLASS=unexport; return 0 ;;
     esac
     if cred_shape "$1"; then CLASS=removed; fi
