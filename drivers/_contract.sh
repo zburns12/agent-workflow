@@ -457,8 +457,10 @@ fleet_worker_gh_dir() {
 # worker that unsets them or goes looking for credentials is not stopped
 # (.agent/SUMMARY.md of LYS-786, "Residual risk").
 fleet_worker_cred_env() {
+    # shellcheck disable=SC2034  # both arrays are read by the sourcing driver / t3-bump.sh
     FLEET_WORKER_ENV_UNSET=(-u SSH_AUTH_SOCK -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKEN
                             -u GITHUB_ENTERPRISE_TOKEN -u GIT_ASKPASS -u SSH_ASKPASS)
+    # shellcheck disable=SC2034  # read by the sourcing driver / t3-bump.sh
     FLEET_WORKER_ENV_SET=(GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2
                           GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0=
                           "GIT_CONFIG_KEY_1=url.${FLEET_PUSH_REFUSED_HELPER}::.pushInsteadOf" GIT_CONFIG_VALUE_1=

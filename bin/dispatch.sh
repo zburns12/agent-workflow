@@ -29,6 +29,12 @@ fi
 # Layer 2 (LYS-786) keeps the worker's push settings in per-worktree config,
 # which needs extensions.worktreeConfig. With it on, a core.worktree in the
 # shared config would apply to every worktree: refuse such a repo up front.
+# The hook delegate reads `git config --show-scope` (git 2.26+): refuse an
+# older git at cut time rather than run hooks from the wrong path later.
+if ! git -C "$REPO_ROOT" config --show-scope --list >/dev/null 2>&1; then
+    echo "error: the installed git ($(git --version 2>/dev/null || echo unknown)) lacks 'git config --show-scope'; the worker hook delegate needs git 2.26 or newer. Nothing was created." >&2
+    exit 1
+fi
 # --includes: a core.worktree from a file the repo config includes applies too
 # (FOLLOWUP-2).
 if [[ -n "$(git -C "$REPO_ROOT" config --local --includes --get core.worktree 2>/dev/null || true)" ]]; then
@@ -136,31 +142,26 @@ cat > "$HOOKS_DIR/fleet-hook-delegate" <<'HOOK' || push_block_fail "could not wr
 # fleet worker hook delegate (bin/dispatch.sh, LYS-786): core.hooksPath of this
 # worktree points here so pre-push can refuse; every other hook runs the
 # repository's own hook of the same name, from the hooks path git would use
-# for a commit in the MAIN checkout (FOLLOWUP-3): one unscoped read there, so
-# every scope, include.path and includeIf (hasconfig:remote.*.url included)
-# is evaluated together, and this worktree's config.worktree override is not
-# read. The calling process's repository-local variables (GIT_DIR,
-# GIT_WORK_TREE, GIT_CONFIG_COUNT/PARAMETERS, …) are cleared for that read.
-# A relative path resolves against the main working tree. Nothing set:
-# <common dir>/hooks. Bare main (no checkout): scope by scope (local, global,
-# system, with --includes). Resolved at run time; never delegates to itself.
+# here WITHOUT the fleet override (FOLLOWUP-4). One read in this worktree's
+# own context lists every core.hooksPath with its scope, each include and
+# includeIf (onbranch, gitdir, hasconfig:remote.*.url) evaluated as git does
+# for this worktree; the last value whose scope is neither `worktree` (the
+# fleet override) nor `command` (the worker's GIT_CONFIG_* block) is the one
+# git would have used. None: <common dir>/hooks. Resolved at run time; never
+# delegates to itself. Needs git 2.26+ (--show-scope; dispatch.sh checks).
 name=${0##*/}
 common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || exit 0
-main=$(git worktree list --porcelain 2>/dev/null | sed -n '1s/^worktree //p')
-bare=$(git worktree list --porcelain 2>/dev/null | sed -n '2,/^$/{/^bare$/p;}')
+tab=$(printf '\t')
 orig=
-if [ -n "$main" ] && [ -z "$bare" ] && [ -d "$main" ]; then
-    orig=$(
-        for v in $(git rev-parse --local-env-vars 2>/dev/null); do unset "$v"; done
-        cd "$main" 2>/dev/null && git config --type=path --get core.hooksPath 2>/dev/null
-    ) || orig=
-    case "$orig" in ""|/*|"~/"*) ;; *) orig="$main/$orig" ;; esac
-else
-    for scope in --local --global --system; do
-        orig=$(git config "$scope" --includes --type=path --get core.hooksPath 2>/dev/null) || orig=
-        [ -n "$orig" ] && break
-    done
-fi
+lines=$(git config --show-scope --type=path --get-all core.hooksPath 2>/dev/null) || lines=
+while IFS= read -r line; do
+    case "$line" in
+        "worktree$tab"*|"command$tab"*|"") ;;
+        *"$tab"*) orig=${line#*"$tab"} ;;
+    esac
+done <<EOF
+$lines
+EOF
 [ -n "$orig" ] || orig="$common/hooks"
 case "$orig" in "~/"*) orig="$HOME/${orig#"~/"}" ;; esac
 [ -f "$orig/$name" ] && [ -x "$orig/$name" ] || exit 0

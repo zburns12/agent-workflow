@@ -440,7 +440,7 @@ scrub_drop() {
         *KEY*|*TOKEN*|*SECRET*|*PASSWORD*|*PASSWD*|*PASSPHRASE*|*CREDENTIAL*|*COOKIE*|*PRIVATE*) rc=0 ;;
         GH_*|GITHUB_*|LINEAR_*|AWS_*|AZURE_*|GOOGLE_*|GCP_*|CLOUDFLARE_*|ANTHROPIC_*|OPENAI_*|OPENROUTER_*|HF_*) rc=0 ;;
         NPM_*|PYPI_*|TWINE_*|DOCKER_*|SUPABASE_*|VERCEL_*|RAILWAY_*|STRIPE_*|SENTRY_*|AI_GATEWAY_*) rc=0 ;;
-        SSH_AUTH_SOCK|SSH_ASKPASS|GIT_ASKPASS|NETRC|PGPASSWORD|DATABASE_URL) rc=0 ;;
+        SSH_AUTH_SOCK|SSH_ASKPASS|GIT_ASKPASS|NETRC|DATABASE_URL) rc=0 ;;   # PGPASSWORD: *PASSWORD* above
     esac
     shopt -u nocasematch
     return $rc
@@ -450,6 +450,7 @@ for v in "${ENV_NAMES[@]}"; do
 done
 # Exported functions: drop the export, keep the function.
 while read -r _ fattr fname; do
+    # shellcheck disable=SC2163  # the function NAMED by $fname is unexported, by design
     if [[ "$fattr" == *x* && -n "$fname" ]]; then export -n -f "$fname" 2>/dev/null || true; fi
 done < <(declare -F)
 # SHELLOPTS / BASHOPTS are readonly in bash: drop the export instead.

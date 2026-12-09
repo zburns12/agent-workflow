@@ -3651,7 +3651,7 @@ CRED22_UNSET=(-u SSH_AUTH_SOCK -u GH_TOKEN -u GITHUB_TOKEN -u GH_ENTERPRISE_TOKE
 cred22_set() {
     printf '%s\n' GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=credential.helper GIT_CONFIG_VALUE_0= \
         GIT_CONFIG_KEY_1=url.fleet-worker-push-refused::.pushInsteadOf GIT_CONFIG_VALUE_1= \
-        "$(new_argv22 "$1" | grep -m1 '^GH_CONFIG_DIR=')"
+        "$(grep -m1 '^GH_CONFIG_DIR=' <<<"$(new_argv22 "$1")")"
 }
 no_branch22() {
     if git -C "$RREPO22" show-ref --verify --quiet "refs/heads/agent/selftest-$1" || [[ -e "$RHOME22/code/.worktrees/selftest/$1" ]]; then
@@ -4955,11 +4955,11 @@ ADM26="$(git -C "$WT26" rev-parse --absolute-git-dir)"
 [[ "$ADM26" == "$(cd "$REPO26/.git" && pwd -P)/worktrees/"* || "$ADM26" == "$REPO26/.git/worktrees/"* ]] || fail "26: admin dir $ADM26"
 [[ "$(git -C "$WT26" config --worktree --get core.hooksPath)" == "$ADM26/fleet-hooks" && -x "$ADM26/fleet-hooks/pre-push" ]] \
     || fail "26: worktree hooksPath / pre-push: $(git -C "$WT26" config --worktree --list)"
-[[ "$(git -C "$WT26" config --worktree --get-all url.fleet-worker-push-refused::.pushinsteadof)" == "" ]] \
+{ [[ "$(git -C "$WT26" config --worktree --get-all url.fleet-worker-push-refused::.pushinsteadof)" == "" ]] \
     && git -C "$WT26" config --worktree --get-all url.fleet-worker-push-refused::.pushinsteadof >/dev/null \
-    || fail "26: worktree pushInsteadOf \"\" missing: $(git -C "$WT26" config --worktree --list)"
+    ; } || fail "26: worktree pushInsteadOf \"\" missing: $(git -C "$WT26" config --worktree --list)"
 echo "work 26" > "$WT26/w26.txt"
-g26 "$WT26" add w26.txt && g26 "$WT26" commit -qm "worker commit 26" || fail "26: the worker cannot commit on its branch"
+{ g26 "$WT26" add w26.txt && g26 "$WT26" commit -qm "worker commit 26" ; } || fail "26: the worker cannot commit on its branch"
 [[ "$(cat "$WORK/precommit-ran26" 2>/dev/null)" == ran ]] || fail "26: the repo's own pre-commit hook did not run in the worktree (delegation)"
 rc=0; g26 "$WT26" push >"$WORK/p26.out" 2>&1 || rc=$?; refused26 "git push" "$WORK/p26.out" $rc
 rc=0; g26 "$WT26" push origin HEAD >"$WORK/p26.out" 2>&1 || rc=$?; refused26 "git push origin HEAD" "$WORK/p26.out" $rc
@@ -4972,7 +4972,7 @@ rc=0; g26 "$WT26" push "$ORIGIN26" HEAD:refs/heads/x26 >"$WORK/p26.out" 2>&1 || 
 rc=0; g26 "$WT26" push "file://$ORIGIN26" HEAD:refs/heads/x26 >"$WORK/p26.out" 2>&1 || rc=$?; refused26 "push to a file:// URL" "$WORK/p26.out" $rc
 # A network URL: refused by the rewrite before any connection (.invalid never resolves anyway).
 rc=0; g26 "$WT26" push ssh://git@fleet-selftest.invalid/x.git HEAD >"$WORK/p26.out" 2>&1 || rc=$?; refused26 "push to an ssh URL" "$WORK/p26.out" $rc
-grep -q "remote-fleet-worker-push-refused" "$WORK/p26.out" && ! grep -qi "resolve\|ssh:" "$WORK/p26.out" || fail "26: ssh URL reached ssh: $(cat "$WORK/p26.out")"
+{ grep -q "remote-fleet-worker-push-refused" "$WORK/p26.out" && ! grep -qi "resolve\|ssh:" "$WORK/p26.out" ; } || fail "26: ssh URL reached ssh: $(cat "$WORK/p26.out")"
 # An explicit pushurl (not rewritten by pushInsteadOf): the pre-push hook refuses.
 g26 "$WT26" remote set-url --push worker26 "$ORIGIN26"
 rc=0; g26 "$WT26" push worker26 HEAD >"$WORK/p26.out" 2>&1 || rc=$?; refused26 "push to an explicit pushurl" "$WORK/p26.out" $rc
@@ -5027,6 +5027,7 @@ rc=0; git -C "$REPO26" push origin "refs/heads/$BR26:refs/heads/$BR26" >"$WORK/p
 [[ -z "$(git -C "$REPO26" config --get "branch.$BR26.remote" || true)" ]] || fail "26: the orchestrator's push set an upstream"
 REFS26_BEFORE="$(refs26)"
 rc=0; g26 "$WT26B" push origin HEAD >"$WORK/p26.out" 2>&1 || rc=$?; refused26 "worker push after the orchestrator's push" "$WORK/p26.out" $rc
+# shellcheck disable=SC2016  # literal text / a script body, not an expansion
 grep -qF 'git -C "$REPO" push origin "refs/heads/$BRANCH:refs/heads/$BRANCH"' "$KIT_ROOT/skills/dispatch/SKILL.md" \
     || fail "26: the dispatch skill does not document the orchestrator's push command"
 ok "orchestrator push: git -C <repo> push origin refs/heads/<branch>:refs/heads/<branch> from the main checkout succeeds against the bare origin, sets no upstream, and the worktree still refuses afterwards (the skill documents the command)"
@@ -5039,9 +5040,9 @@ check_env26() {
     for v in $CRED26_UNSET; do
         if grep -q "^$v=" "$2"; then fail "26: $1: $v reached the worker"; fi
     done
-    grep -qx GIT_TERMINAL_PROMPT=0 "$2" && grep -qx GIT_CONFIG_COUNT=2 "$2" && grep -qx GIT_CONFIG_KEY_0=credential.helper "$2" \
+    { grep -qx GIT_TERMINAL_PROMPT=0 "$2" && grep -qx GIT_CONFIG_COUNT=2 "$2" && grep -qx GIT_CONFIG_KEY_0=credential.helper "$2" \
         && grep -qx GIT_CONFIG_VALUE_0= "$2" && grep -qx GIT_CONFIG_KEY_1=url.fleet-worker-push-refused::.pushInsteadOf "$2" \
-        && grep -qx GIT_CONFIG_VALUE_1= "$2" || fail "26: $1: git settings missing: $(grep '^GIT_' "$2" | tr '\n' ' ')"
+        && grep -qx GIT_CONFIG_VALUE_1= "$2" ; } || fail "26: $1: git settings missing: $(grep '^GIT_' "$2" | tr '\n' ' ')"
     gh="$(sed -n 's/^GH_CONFIG_DIR=//p' "$2")"
     [[ "$gh" == /* && -d "$gh" && ! -L "$gh" && -z "$(ls -A "$gh")" && "$(stat -f %Lp "$gh")" == 700 ]] \
         || fail "26: $1: GH_CONFIG_DIR '$gh' is not an empty 0700 directory"
@@ -5147,14 +5148,14 @@ import json, sys
 m = json.load(open(sys.argv[1]))
 assert m["providers"]["openrouter"]["apiKey"] == "!%s find-generic-password -s fleet-openrouter-internal -w" % sys.argv[2], m
 PY
-[[ ! -e "$PR22/env-key-sha" ]] && ! grep -q '^OPENROUTER_API_KEY=' "$PR22/env" || fail "26: OPENROUTER_API_KEY reached pi's environment"
+{ [[ ! -e "$PR22/env-key-sha" ]] && ! grep -q '^OPENROUTER_API_KEY=' "$PR22/env" ; } || fail "26: OPENROUTER_API_KEY reached pi's environment"
 [[ "$(cat "$PR22/key-sha" 2>/dev/null)" == "$CANARY_SHA22" ]] || fail "26: pi cannot resolve the key from models.json's command"
 grep -qF -- "$CANARY22" "$PIAD22/models.json" && fail "26: the key is written in models.json"
 pi22_reset
 rc=0; pw22 OPENROUTER_API_KEY=sk-inherited-26 -- "${PW_T1[@]}" -- "$PW_PROMPT" >/dev/null 2>&1 || rc=$?
 [[ $rc -eq 0 && ! -e "$PR22/env-key-sha" && "$(cat "$PR22/key-sha")" == "$CANARY_SHA22" ]] || fail "26: an inherited OPENROUTER_API_KEY reached pi (exit $rc)"
 pw22 -- --plan "${PW_T1[@]}" -- "$PW_PROMPT" >"$WORK/pw26p.out" 2>/dev/null || true
-grep -q '^env-set: .*(no provider key' "$WORK/pw26p.out" && ! grep -q 'OPENROUTER_API_KEY' "$WORK/pw26p.out" || fail "26: --plan still says the key is exported: $(grep -E '^(env-set|key):' "$WORK/pw26p.out")"
+{ grep -q '^env-set: .*(no provider key' "$WORK/pw26p.out" && ! grep -q 'OPENROUTER_API_KEY' "$WORK/pw26p.out" ; } || fail "26: --plan still says the key is exported: $(grep -E '^(env-set|key):' "$WORK/pw26p.out")"
 no_canary22 "section 26"
 ok "pi T1: OPENROUTER_API_KEY is in no environment (pi's, hence none of its children's, inherited one dropped too); models.json carries apiKey \"!<security> find-generic-password -s <item> -w\" (no key), which resolves to the keychain key; --plan says so"
 
@@ -5248,8 +5249,8 @@ ok "fleet-gh-token.sh: prints only the token from the (fake) API; reads keychain
 tokref26() {   # tokref26 NAME WANT-GREP [setup is done by the caller]
     local rc=0
     tok26 "${TOKENV26[@]+"${TOKENV26[@]}"}" >"$WORK/tok26.out" 2>"$WORK/tok26.err" || rc=$?
-    [[ $rc -eq 1 && ! -s "$WORK/tok26.out" && "$(wc -l < "$WORK/tok26.err" | tr -d ' ')" == 1 ]] && grep -q -- "$2" "$WORK/tok26.err" \
-        || fail "26: token helper refusal '$1' -> exit $rc, out '$(cat "$WORK/tok26.out")', err '$(cat "$WORK/tok26.err")'"
+    { [[ $rc -eq 1 && ! -s "$WORK/tok26.out" && "$(wc -l < "$WORK/tok26.err" | tr -d ' ')" == 1 ]] && grep -q -- "$2" "$WORK/tok26.err" \
+        ; } || fail "26: token helper refusal '$1' -> exit $rc, out '$(cat "$WORK/tok26.out")', err '$(cat "$WORK/tok26.err")'"
 }
 TOKENV26=()
 rm -rf "${TR26:?}"/*; mv "$TS26/fleet-github-app-key" "$TS26/away"
@@ -5273,20 +5274,20 @@ for api in notoken nojson down; do
     if grep -qF -- "$KC26" "$WORK/tok26.err"; then fail "26: API $api refusal printed the key"; fi
 done
 grep -q 'Bad credentials' <(rm -rf "${TR26:?}"/*; echo notoken > "$TR26/api"; tok26 2>&1 >/dev/null || true) || fail "26: API message not relayed"
-grep -q '^app_id=$' "$KIT_ROOT/bin/fleet-gh-token.conf" && grep -q '^installation_id=$' "$KIT_ROOT/bin/fleet-gh-token.conf" \
-    || fail "26: the committed fleet-gh-token.conf should hold empty app_id / installation_id until the App exists (LYS-796)"
+{ grep -q '^app_id=$' "$KIT_ROOT/bin/fleet-gh-token.conf" && grep -q '^installation_id=$' "$KIT_ROOT/bin/fleet-gh-token.conf" \
+    ; } || fail "26: the committed fleet-gh-token.conf should hold empty app_id / installation_id until the App exists (LYS-796)"
 no_key26 "refusals"
 ok "fleet-gh-token.sh refuses with one line, exit 1, nothing on stdout: missing keychain item (openssl/curl never run), missing config / app_id / installation_id, non-numeric id (keychain never read), API without a token / not JSON / unreachable; the committed config is empty until LYS-796"
 
 # i. the documents state the controls and their limit
 for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/orchestrator/AGENTS.md"; do
     tr -s ' \n' '  ' < "$f" > "$WORK/doc26"
-    grep -q 'LYS-786' "$WORK/doc26" && grep -qi 'supervised internal' "$WORK/doc26" && grep -qi 'not pushed' "$WORK/doc26" && grep -qi 'looking for credentials' "$WORK/doc26" \
-        || fail "26: $f does not state the LYS-786 controls, the not-pushed check, Pi's supervised-internal limit and what the controls do not stop"
+    { grep -q 'LYS-786' "$WORK/doc26" && grep -qi 'supervised internal' "$WORK/doc26" && grep -qi 'not pushed' "$WORK/doc26" && grep -qi 'looking for credentials' "$WORK/doc26" \
+        ; } || fail "26: $f does not state the LYS-786 controls, the not-pushed check, Pi's supervised-internal limit and what the controls do not stop"
 done
 # (section 14's nested run uses a kit copy without README.md)
 if [[ -f "$KIT_ROOT/README.md" ]]; then
-    grep -q 'fleet-gh-token.sh' "$KIT_ROOT/README.md" && grep -q 'LYS-786' "$KIT_ROOT/README.md" || fail "26: README lacks the fleet-gh-token.sh entry / worker-restriction text"
+    { grep -q 'fleet-gh-token.sh' "$KIT_ROOT/README.md" && grep -q 'LYS-786' "$KIT_ROOT/README.md" ; } || fail "26: README lacks the fleet-gh-token.sh entry / worker-restriction text"
 fi
 ok "dispatch skill, orchestrator/AGENTS.md and README state the controls, the not-pushed check, the Pi limit and what the controls do not stop"
 
@@ -5299,8 +5300,8 @@ git -C "$REPO26P" fetch -q origin
 git -C "$REPO26P" remote set-head origin --auto >/dev/null
 git -C "$REPO26P" remote set-url --add --push origin "$ORIGIN26"
 rc=0; env HOME="$H26" "$SB26/bin/dispatch.sh" "$REPO26P" selftest pushurl26 >"$WORK/d26p.out" 2>"$WORK/d26p.err" || rc=$?
-[[ $rc -eq 1 && ! -s "$WORK/d26p.out" && "$(wc -l < "$WORK/d26p.err" | tr -d ' ')" == 1 ]] \
-    && grep -q "remote(s) origin .*explicit pushurl" "$WORK/d26p.err" || fail "26 F1: pushurl repo -> exit $rc: $(cat "$WORK/d26p.out" "$WORK/d26p.err")"
+{ [[ $rc -eq 1 && ! -s "$WORK/d26p.out" && "$(wc -l < "$WORK/d26p.err" | tr -d ' ')" == 1 ]] \
+    && grep -q "remote(s) origin .*explicit pushurl" "$WORK/d26p.err" ; } || fail "26 F1: pushurl repo -> exit $rc: $(cat "$WORK/d26p.out" "$WORK/d26p.err")"
 if git -C "$REPO26P" show-ref --verify --quiet refs/heads/agent/selftest-pushurl26 || [[ -e "$H26/code/.worktrees/selftest/pushurl26" ]]; then
     fail "26 F1: the refused cut created a branch or worktree"
 fi
@@ -5313,7 +5314,7 @@ printf '#!/bin/sh\necho "global-hook-26 rejects" >&2\nexit 1\n' > "$WORK/globalh
 chmod +x "$WORK/globalhooks26/pre-commit"
 printf '[core]\n\thooksPath = %s\n' "$WORK/globalhooks26" > "$WORK/gitglobal26"
 rc=0; ( export GIT_CONFIG_GLOBAL="$WORK/gitglobal26"; g26 "$WT26B" commit -q --allow-empty -m "f5" ) >"$WORK/f5.out" 2>&1 || rc=$?
-[[ $rc -ne 0 ]] && grep -q "global-hook-26 rejects" "$WORK/f5.out" || fail "26 F5: a global hooksPath pre-commit that rejects did not reject in the worktree (exit $rc): $(cat "$WORK/f5.out")"
+{ [[ $rc -ne 0 ]] && grep -q "global-hook-26 rejects" "$WORK/f5.out" ; } || fail "26 F5: a global hooksPath pre-commit that rejects did not reject in the worktree (exit $rc): $(cat "$WORK/f5.out")"
 rc=0; ( export GIT_CONFIG_GLOBAL=/dev/null; g26 "$WT26B" commit -q --allow-empty -m "f5 ok" ) >"$WORK/f5.out" 2>&1 || rc=$?
 [[ $rc -eq 0 ]] || fail "26 F5: commit without the global hook failed: $(cat "$WORK/f5.out")"
 ok "F5: the hook delegate resolves core.hooksPath local > global > system > <common>/hooks — a rejecting global pre-commit still rejects a commit in a dispatched worktree"
@@ -5322,8 +5323,8 @@ ok "F5: the hook delegate resolves core.hooksPath local > global > system > <com
 printf '[core]\n\thooksPath = %s\n' "$WORK/globalhooks26" > "$WORK/gitinc26-hooks"
 printf '[include]\n\tpath = %s\n' "$WORK/gitinc26-hooks" > "$WORK/gitglobal26inc"
 rc=0; ( export GIT_CONFIG_GLOBAL="$WORK/gitglobal26inc"; g26 "$WT26B" commit -q --allow-empty -m "g1" ) >"$WORK/g1.out" 2>&1 || rc=$?
-[[ $rc -ne 0 ]] && grep -q "global-hook-26 rejects" "$WORK/g1.out" \
-    || fail "26 G1: a core.hooksPath from a file the global config includes was skipped (exit $rc): $(cat "$WORK/g1.out")"
+{ [[ $rc -ne 0 ]] && grep -q "global-hook-26 rejects" "$WORK/g1.out" \
+    ; } || fail "26 G1: a core.hooksPath from a file the global config includes was skipped (exit $rc): $(cat "$WORK/g1.out")"
 # core.worktree through an include in the repo config: refused like a direct one
 REPO26W="$WORK/scratch-repo-26w"
 make_scratch_repo "$REPO26W"
@@ -5363,7 +5364,38 @@ rc=0; ( export GIT_CONFIG_GLOBAL="$WORK/gitglobal26hc"; export GIT_TERMINAL_PROM
 if [[ $rc -eq 0 ]] || ! grep -q "global-hook-26 rejects" "$WORK/h1.out"; then
     fail "26 H1: under the worker credential env the includeIf hook was skipped (exit $rc): $(cat "$WORK/h1.out")"
 fi
-ok "FOLLOWUP-3: the hook delegate reads core.hooksPath once, unscoped, in the main checkout — a global includeIf hasconfig:remote.*.url matching the repo's origin selects a rejecting pre-commit that rejects a commit in a dispatched worktree; a non-matching pattern does not; the same holds under the worker credential env"
+ok "FOLLOWUP-3: a global includeIf hasconfig:remote.*.url matching the repo's origin selects a rejecting pre-commit that rejects a commit in a dispatched worktree; a non-matching pattern does not; the same holds under the worker credential env"
+
+# FOLLOWUP-4. includeIf "onbranch:agent/**" is evaluated for the WORKER's branch
+# (fails on 7a97382, which read in the main checkout, on main)
+[[ "$(git -C "$WT26B" symbolic-ref --short HEAD)" == agent/selftest-push26b ]] || fail "26 J1: fixture: WT26B is not on agent/selftest-push26b"
+printf '[includeIf "onbranch:agent/**"]\n\tpath = %s\n' "$WORK/gitinc26-hascfg" > "$WORK/gitglobal26ob"
+rc=0; ( export GIT_CONFIG_GLOBAL="$WORK/gitglobal26ob"; g26 "$WT26B" commit -q --allow-empty -m "j1" ) >"$WORK/j1.out" 2>&1 || rc=$?
+if [[ $rc -eq 0 ]] || ! grep -q "global-hook-26 rejects" "$WORK/j1.out"; then
+    fail "26 J1: a core.hooksPath selected by includeIf onbranch:agent/** was skipped on the worker's branch (exit $rc): $(cat "$WORK/j1.out")"
+fi
+printf '[includeIf "onbranch:release/**"]\n\tpath = %s\n' "$WORK/gitinc26-hascfg" > "$WORK/gitglobal26on"
+rc=0; ( export GIT_CONFIG_GLOBAL="$WORK/gitglobal26on"; g26 "$WT26B" commit -q --allow-empty -m "j1 ok" ) >"$WORK/j1.out" 2>&1 || rc=$?
+[[ $rc -eq 0 ]] || fail "26 J1: a non-matching onbranch include still selected the rejecting hook: $(cat "$WORK/j1.out")"
+# the fleet override (worktree scope) and a command-scope hooksPath are both skipped
+rc=0; ( export GIT_CONFIG_GLOBAL="$WORK/gitglobal26ob"; g26 "$WT26B" -c "core.hooksPath=$(git -C "$WT26B" config --worktree --get core.hooksPath)" commit -q --allow-empty -m "j1 cmd" ) >"$WORK/j1.out" 2>&1 || rc=$?
+if [[ $rc -eq 0 ]] || ! grep -q "global-hook-26 rejects" "$WORK/j1.out"; then
+    fail "26 J1: with a command-scope hooksPath naming the fleet hooks, the delegate did not reach the global hook (exit $rc): $(cat "$WORK/j1.out")"
+fi
+ok "FOLLOWUP-4: the hook delegate reads every core.hooksPath with its scope in the worker's own context and takes the last non-worktree, non-command value — a global includeIf onbranch:agent/** selects a rejecting pre-commit for the dispatched agent/ branch; a non-matching branch pattern does not; worktree- and command-scope values (the fleet override) are skipped"
+# a git without --show-scope is refused at cut time, before anything is created
+OLDGIT26="$WORK/oldgit26"; mkdir -p "$OLDGIT26"
+# shellcheck disable=SC2016  # literal text / a script body, not an expansion
+printf '#!/bin/sh\nfor a in "$@"; do [ "$a" = --show-scope ] && { echo "error: unknown option show-scope" >&2; exit 129; }; done\nexec %s "$@"\n' "$(command -v git)" > "$OLDGIT26/git"
+chmod +x "$OLDGIT26/git"
+rc=0; env HOME="$H26" PATH="$OLDGIT26:$PATH" "$SB26/bin/dispatch.sh" "$REPO26" selftest oldgit26 >"$WORK/j2.out" 2>"$WORK/j2.err" || rc=$?
+if [[ $rc -ne 1 || -s "$WORK/j2.out" || "$(wc -l < "$WORK/j2.err" | tr -d ' ')" != 1 ]] || ! grep -q "needs git 2.26 or newer" "$WORK/j2.err"; then
+    fail "26 J2: git without --show-scope -> exit $rc: $(cat "$WORK/j2.out" "$WORK/j2.err")"
+fi
+if git -C "$REPO26" show-ref --verify --quiet refs/heads/agent/selftest-oldgit26 || [[ -e "$H26/code/.worktrees/selftest/oldgit26" ]]; then
+    fail "26 J2: the refused cut created a branch or worktree"
+fi
+ok "FOLLOWUP-4: dispatch.sh refuses, in one line naming git 2.26, a git without config --show-scope, before any branch or worktree"
 
 # F3 / F6. herdr: a driver-owned server without the current credential block is
 # refused; recorded GH_CONFIG_DIRs are removed once their server is gone and
@@ -5379,7 +5411,7 @@ M26="$WORK/herdr-own/fleet-selftest26b.server"
 stop26b() {   # stop the fake server of fleet-selftest26b and wait for it to exit
     local pid; pid="$(sed -n 's/^pid=//p' "$M26" 2>/dev/null)"
     rm -f "$HSTUB/running-fleet-selftest26b"
-    for _ in $(seq 1 50); do [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
+    for _ in $(seq 1 50); do { [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null ; } || break; sleep 0.1; done
 }
 rc=0; h26b f3a >"$WORK/f3.out" 2>"$WORK/f3.err" || rc=$?
 [[ $rc -eq 0 ]] || fail "26 F3: first herdr spawn: $(cat "$WORK/f3.err")"
@@ -5388,10 +5420,10 @@ GHD26A="$(sed -n 's/^ghdir=//p' "$M26")"
 [[ "$GHD26A" == "$WORK/herdr-own/fleet-selftest26b.gh-config."* && -d "$GHD26A" ]] || fail "26 F6: marker ghdir '$GHD26A'"
 sed -i.bak '/^cred=/d' "$M26" && rm -f "$M26.bak"     # a server started before the block
 rc=0; h26b f3b >"$WORK/f3.out" 2>"$WORK/f3.err" || rc=$?
-[[ $rc -eq 1 ]] && grep -q "LAUNCH REFUSED: herdr session 'fleet-selftest26b' runs a server this driver started WITHOUT the current worker credential block" "$WORK/f3.err" \
-    && grep -q 'herdr session stop fleet-selftest26b' "$WORK/f3.err" || fail "26 F3: pre-block server reused (exit $rc): $(cat "$WORK/f3.err")"
-[[ ! -e "$HHOME/code/.worktrees/selftest/f3b" ]] && ! git -C "$HREPO" show-ref --verify --quiet refs/heads/agent/selftest-f3b \
-    || fail "26 F3: the refused launch created a worktree or branch"
+{ [[ $rc -eq 1 ]] && grep -q "LAUNCH REFUSED: herdr session 'fleet-selftest26b' runs a server this driver started WITHOUT the current worker credential block" "$WORK/f3.err" \
+    && grep -q 'herdr session stop fleet-selftest26b' "$WORK/f3.err" ; } || fail "26 F3: pre-block server reused (exit $rc): $(cat "$WORK/f3.err")"
+{ [[ ! -e "$HHOME/code/.worktrees/selftest/f3b" ]] && ! git -C "$HREPO" show-ref --verify --quiet refs/heads/agent/selftest-f3b \
+    ; } || fail "26 F3: the refused launch created a worktree or branch"
 ok "F3: herdr marker records cred=lys786-v1; a driver-owned server whose marker lacks it is REFUSED (herdr session stop guidance), nothing created"
 stop26b
 mkdir "$GHD26A/sub" && : > "$GHD26A/sub/state.yml"       # gh may have written into it
@@ -5405,7 +5437,7 @@ stop26b
 touch "$WORK/herdr-noserver26"
 rc=0; h26b f6b >"$WORK/f6.out" 2>"$WORK/f6.err" || rc=$?
 rm -f "$WORK/herdr-noserver26"
-[[ $rc -eq 1 ]] && grep -q 'did not come up' "$WORK/f6.err" || fail "26 F6: failed start -> exit $rc: $(cat "$WORK/f6.err")"
+{ [[ $rc -eq 1 ]] && grep -q 'did not come up' "$WORK/f6.err" ; } || fail "26 F6: failed start -> exit $rc: $(cat "$WORK/f6.err")"
 [[ -z "$(find "$WORK/herdr-own" -maxdepth 1 -name 'fleet-selftest26b.gh-config.*' -print)" ]] \
     || fail "26 F6: GH_CONFIG_DIRs left after a failed start: $(find "$WORK/herdr-own" -maxdepth 1 -name 'fleet-selftest26b.gh-config.*')"
 # the guard: a recorded ghdir outside the pattern is never removed
@@ -5468,8 +5500,9 @@ ok "F7: pi-worker drops credentials by shape (NPM_TOKEN, TWINE_PASSWORD, GH_ENTE
 for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/README.md"; do
     [[ -f "$f" ]] || continue     # section 14's nested kit copy has no README.md
     tr -s ' \n' '  ' < "$f" > "$WORK/doc26"
-    grep -q 'git send-pack' "$WORK/doc26" && grep -q 'unencrypted `~/.ssh` key' "$WORK/doc26" && grep -q 'pushurl' "$WORK/doc26" \
-        || fail "26 F2: $f does not name git send-pack / the unencrypted ssh key / pushurl in its limit sentence"
+    # shellcheck disable=SC2016  # literal text / a script body, not an expansion
+    { grep -q 'git send-pack' "$WORK/doc26" && grep -q 'unencrypted `~/.ssh` key' "$WORK/doc26" && grep -q 'pushurl' "$WORK/doc26" \
+        ; } || fail "26 F2: $f does not name git send-pack / the unencrypted ssh key / pushurl in its limit sentence"
 done
 ok "F2: the skill and README limit sentences name git send-pack (works over ssh with the unencrypted key) and a worker-set pushurl"
 
