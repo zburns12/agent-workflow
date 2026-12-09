@@ -22,26 +22,37 @@ set +x
 # launch) and leaves everything else (auth.json, mcp-auth.json, sessions/)
 # alone. Rollback = stop using this script and delete that directory.
 #
-# The OpenRouter key is never committed and never copied from the global
-# profile: an OPENROUTER_API_KEY already in the environment wins, otherwise it
-# is read from the macOS keychain item fleet-openrouter-key (the fleet-t3-token
-# pattern of t3/t3.env) and handed to Pi in its environment only: exported in
-# this shell before `exec pi`, never an argument of any process (`ps`-safe).
+# Credentials (LYS-787): keychain only, one table (CREDENTIALS below), one
+# rule. Each enabled row's value is read from its named macOS keychain item and
+# handed to Pi in its environment only: exported in this shell before
+# `exec pi`, never an argument of any process (`ps`-safe), never printed. A
+# value for that variable already in the environment is NEVER used: it is
+# dropped, with one line naming the variable (value not shown). So the old
+# `env -u OPENROUTER_API_KEY bin/pi-orchestrator.sh` workaround is no longer
+# needed. A missing or empty item refuses the launch before anything is
+# created; an inherited value is never a fallback. A disabled row is skipped
+# silently (no keychain read, no refusal). Every other credential-like
+# variable (the bin/pi-worker.sh list + LINEAR_API_KEY, LINEAR_ACCESS_TOKEN,
+# SSH_AUTH_SOCK) is removed from Pi's environment, names printed: no human
+# credential reaches the orchestrator. Adding a credential = adding a row.
 #
 # Usage:
 #   pi-orchestrator.sh [--plan] [-- <extra pi args, e.g. --continue>]
 #
 #   --plan   print everything resolved (agent dir, model, packages in and out,
-#            skills, MCP servers, context files, key source — never the key)
-#            and exit 0 without starting Pi, creating anything, reading the
-#            keychain or touching the network.
+#            skills, MCP servers, context files, each credential row's
+#            keychain item and state, the inherited variables that would be
+#            ignored or removed — never a value) and exit 0 without starting
+#            Pi, creating anything, reading the keychain or touching the
+#            network.
 #
 # Environment:
 #   FLEET_PI_HOME        agent dir (default ~/.local/state/fleet-pi-orchestrator);
 #                        absolute; refused inside ~/.pi or inside this kit
 #   FLEET_PI_EXTENSIONS  dir holding reviewStages/ and lysten-guardrails/
 #                        (default ~/code/pi-extensions); referenced, never copied
-#   OPENROUTER_API_KEY   wins over the keychain item when set
+#   (OPENROUTER_API_KEY and every other credential variable is NOT read from
+#    the environment: see Credentials above)
 #
 # Refuses (exit 2, one line, nothing created; --plan too): a HOME that is not
 # a clean absolute path; an agent dir that is or is inside ~/.pi (so
@@ -54,8 +65,9 @@ set +x
 # PI_CODING_AGENT_DIR; among the extra args --agent-dir, --session-dir,
 # --export, --api-key, and --session / --fork with anything but a bare
 # session ID.
-# Missing key, pi or extension package: exit 1, one line, before Pi starts.
-# Scrubbed from Pi's environment: PI_CMUX_* (pi-cmux worker identity), every
+# Missing keychain item, pi or extension package: exit 1, one line, before Pi
+# starts. Scrubbed from Pi's environment: the credential variables above,
+# PI_CMUX_* (pi-cmux worker identity), every
 # CMUX_* (Rex terminals can carry stale ones; launch-worker.sh checks Rex
 # first for the same reason), PI_CODING_AGENT_SESSION_DIR (sessions stay in
 # the agent dir). REX_BLOCK / REX_SESSION / REX_SERVER pass through untouched
@@ -73,7 +85,16 @@ ORCH_DIR="$KIT_ROOT/orchestrator"
 
 PI_PROVIDER=openrouter
 PI_MODEL=google/gemini-4-carbon
-KEYCHAIN_ITEM=fleet-openrouter-key
+# The credential table (LYS-787). One row per credential:
+#   name|environment variable Pi reads|macOS keychain item|state
+# state is `enabled` or `disabled: <reason>`. An enabled row's variable is set
+# for Pi from its keychain item and from nowhere else; a disabled row is not
+# read, not set, and its variable is removed like any stray credential.
+# Adding a credential later is a row here, not new logic.
+CREDENTIALS=(
+    "openrouter|OPENROUTER_API_KEY|fleet-openrouter-key|enabled"
+    "linear-engineering|LINEAR_API_KEY|fleet-linear-engineering|disabled: the identity does not exist yet (LYS-796)"
+)
 SKILLS=("$KIT_ROOT/skills/spec-writer" "$KIT_ROOT/skills/dispatch")
 APPEND_FILE="$PROFILE/APPEND_SYSTEM.md"
 PACKAGES_IN=(reviewStages lysten-guardrails)
@@ -119,7 +140,7 @@ while [[ $i -lt ${#EXTRA[@]} ]]; do
         --agent-dir|--agent-dir=*|--session-dir|--session-dir=*|--export|--export=*)
             refuse "'$a' among the extra pi args: the agent dir and its sessions are set by this script" ;;
         --api-key|--api-key=*)
-            refuse "'--api-key' among the extra pi args: a key on the command line is visible to ps; use the keychain item or OPENROUTER_API_KEY" ;;
+            refuse "'--api-key' among the extra pi args: a key on the command line is visible to ps; the key comes from the keychain item only" ;;
         --session|--fork)
             v="${EXTRA[$((i + 1))]:-}"
             session_id_ok "$v" || refuse "'$a $(shown "${v:-<missing>}")' among the extra pi args: only a bare session ID is allowed (a path would put sessions outside the agent dir)"
@@ -233,13 +254,58 @@ case "$EXT_DIR" in
     *[\|\&\\\"]*) refuse "FLEET_PI_EXTENSIONS contains one of | & \\ \" — not supported in the rendered settings.json" ;;
 esac
 
-# Variables Pi must not inherit.
-SCRUB=()
+# Parse the credential table, fail closed: exactly four '|'-separated
+# non-empty fields, a variable name, an item name, a known state.
+CRED_NAMES=() CRED_VARS=() CRED_ITEMS=() CRED_ON=() CRED_STATES=()
+for row in "${CREDENTIALS[@]}"; do
+    rest="${row//[^|]/}"
+    [[ ${#rest} -eq 3 ]] || die "internal: credential row '${row%%|*}' does not have four fields"
+    c_name="${row%%|*}"; rest="${row#*|}"
+    c_var="${rest%%|*}"; rest="${rest#*|}"
+    c_item="${rest%%|*}"; c_state="${rest#*|}"
+    [[ -n "$c_name" && -n "$c_item" && -n "$c_state" && "$c_var" =~ ^[A-Z_][A-Z0-9_]*$ && "$c_item" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] \
+        || die "internal: credential row '$c_name' is malformed"
+    case "$c_state" in
+        enabled) CRED_ON+=(1) ;;
+        "disabled: "?*) CRED_ON+=(0) ;;
+        *) die "internal: credential row '$c_name' has state '$c_state' (want enabled or disabled: <reason>)" ;;
+    esac
+    CRED_NAMES+=("$c_name") CRED_VARS+=("$c_var") CRED_ITEMS+=("$c_item") CRED_STATES+=("$c_state")
+done
+# enabled_var NAME — NAME is the variable of an enabled row.
+enabled_var() {
+    local j
+    for j in "${!CRED_VARS[@]}"; do
+        [[ "${CRED_ON[$j]}" == 1 && "${CRED_VARS[$j]}" == "$1" ]] && return 0
+    done
+    return 1
+}
+
+# Variables Pi must not inherit. Values are never read here, only names.
+#   IGNORED  an enabled row's variable set in the environment: dropped; Pi
+#            gets the keychain value instead
+#   REMOVED  every other credential-like variable: the bin/pi-worker.sh list
+#            (provider keys, cloud credentials, GH_TOKEN, GITHUB_TOKEN …)
+#            + LINEAR_API_KEY, LINEAR_ACCESS_TOKEN, SSH_AUTH_SOCK
+#   SCRUB    harness identity variables (silent, as before)
+SCRUB=() IGNORED=() REMOVED=()
 while IFS= read -r v; do
+    if enabled_var "$v"; then IGNORED+=("$v"); continue; fi
     case "$v" in
         PI_CMUX_*|CMUX_*|PI_CODING_AGENT_SESSION_DIR) SCRUB+=("$v") ;;
+        *_API_KEY|*_API_TOKEN|*_AUTH_TOKEN|*_OAUTH_TOKEN|*_SESSION_TOKEN|*_ACCESS_KEY_ID|*_SECRET_ACCESS_KEY) REMOVED+=("$v") ;;
+        AWS_*|ANTHROPIC_*|OPENAI_*|OPENROUTER_*|AZURE_OPENAI_*|CLOUDFLARE_*|GOOGLE_CLOUD_*|GOOGLE_APPLICATION_CREDENTIALS) REMOVED+=("$v") ;;
+        AI_GATEWAY_*|HF_TOKEN|GH_TOKEN|GITHUB_TOKEN|COPILOT_GITHUB_TOKEN) REMOVED+=("$v") ;;
+        LINEAR_API_KEY|LINEAR_ACCESS_TOKEN|SSH_AUTH_SOCK) REMOVED+=("$v") ;;
     esac
 done < <(compgen -e)
+# A disabled row's variable is always a stray credential, whatever its name.
+for j in "${!CRED_VARS[@]}"; do
+    [[ "${CRED_ON[$j]}" == 1 ]] && continue
+    v="${CRED_VARS[$j]}"
+    [[ -n "${!v+x}" ]] || continue
+    case " ${REMOVED[*]+"${REMOVED[*]}"} " in *" $v "*) ;; *) REMOVED+=("$v") ;; esac
+done
 
 IN_REX=""
 [[ -n "${REX_SESSION:-}" ]] && IN_REX="REX_SESSION"
@@ -299,11 +365,15 @@ for name, cfg in json.load(open(sys.argv[1]))["mcpServers"].items():
     echo "skills-discovery: off (--no-skills): only the skills above load"
     while IFS= read -r f; do [[ -n "$f" ]] && echo "context-file: $f"; done < <(context_files)
     echo "append-system-prompt: $APPEND_FILE"
-    if [[ -n "${OPENROUTER_API_KEY:-}" ]]; then
-        echo "key: OPENROUTER_API_KEY from the environment"
-    else
-        echo "key: macOS keychain item $KEYCHAIN_ITEM (read at launch)"
-    fi
+    for j in "${!CRED_VARS[@]}"; do
+        if [[ "${CRED_ON[$j]}" == 1 ]]; then
+            echo "key: macOS keychain item ${CRED_ITEMS[$j]} -> ${CRED_VARS[$j]} (${CRED_NAMES[$j]}; enabled, read at launch; the environment is never used)"
+        else
+            echo "key: macOS keychain item ${CRED_ITEMS[$j]} -> ${CRED_VARS[$j]} (${CRED_NAMES[$j]}; ${CRED_STATES[$j]}; not read, not set)"
+        fi
+    done
+    echo "env-ignored: ${IGNORED[*]:-none} (inherited values never used; the keychain item is)"
+    echo "env-removed: ${REMOVED[*]:-none} (credential-like, not an enabled row)"
     if [[ -n "$IN_REX" ]]; then
         echo "rex: in a Rex terminal ($IN_REX) — launch-worker.sh will select the rex backend"
     else
@@ -325,13 +395,24 @@ for p in "${PACKAGES_IN[@]}"; do
 done
 for s in "${SKILLS[@]}"; do [[ -f "$s/SKILL.md" ]] || die "skill $s/SKILL.md not found. Nothing was created."; done
 
-KEY="${OPENROUTER_API_KEY:-}"
-if [[ -z "$KEY" ]] && command -v security >/dev/null 2>&1; then
-    KEY="$(security find-generic-password -s "$KEYCHAIN_ITEM" -w 2>/dev/null || true)"
-fi
-if [[ -z "$KEY" ]]; then
-    die "no OpenRouter key: OPENROUTER_API_KEY is unset and keychain item $KEYCHAIN_ITEM is missing. Store it once with: security add-generic-password -U -a \"\$USER\" -s $KEYCHAIN_ITEM -w   (paste the key at the prompt). Pi was not started; nothing was created."
-fi
+# Every enabled row's value, from its keychain item only. Command
+# substitution: the value travels through a pipe into this shell, never
+# through an argument list. A disabled row is never read.
+KEYS=()
+for j in "${!CRED_VARS[@]}"; do
+    KEYS+=("")
+    [[ "${CRED_ON[$j]}" == 1 ]] || continue
+    KEY=""
+    if command -v security >/dev/null 2>&1; then
+        KEY="$(security find-generic-password -s "${CRED_ITEMS[$j]}" -w 2>/dev/null)" || KEY=""
+    fi
+    if [[ -z "$KEY" ]]; then
+        KEYS=()
+        die "no ${CRED_NAMES[$j]} key: keychain item ${CRED_ITEMS[$j]} is missing or empty (an inherited ${CRED_VARS[$j]} is never used). Store it once with: security add-generic-password -U -a \"\$USER\" -s ${CRED_ITEMS[$j]} -w   (paste the key at the prompt). Pi was not started; nothing was created."
+    fi
+    KEYS[$j]="$KEY"
+    KEY=""
+done
 
 # ── materialize the profile (idempotent; auth and sessions untouched) ──
 umask 077
@@ -343,12 +424,17 @@ TMP="$AGENT_DIR/.mcp.json.tmp.$$"
 cp "$PROFILE/mcp.json" "$TMP"
 mv -f "$TMP" "$AGENT_DIR/mcp.json"
 
-# The key goes into this shell's environment and Pi inherits it: it is never
-# an argument of any process (no `env VAR=…`, no --api-key), so `ps` never
-# shows it. Scrubbed variables are unset here for the same reason.
-for v in "${SCRUB[@]+"${SCRUB[@]}"}"; do unset "$v"; done
+# The keys go into this shell's environment and Pi inherits them: never an
+# argument of any process (no `env VAR=…`, no --api-key), so `ps` never shows
+# them. Scrubbed variables are unset here for the same reason. Names only.
+[[ ${#IGNORED[@]} -eq 0 ]] || echo "pi-orchestrator: ignored inherited ${IGNORED[*]} (value not used; taken from the keychain item instead)" >&2
+[[ ${#REMOVED[@]} -eq 0 ]] || echo "pi-orchestrator: removed from Pi's environment: ${REMOVED[*]}" >&2
+for v in "${SCRUB[@]+"${SCRUB[@]}"}" "${IGNORED[@]+"${IGNORED[@]}"}" "${REMOVED[@]+"${REMOVED[@]}"}"; do unset "$v"; done
+for j in "${!CRED_VARS[@]}"; do
+    [[ "${CRED_ON[$j]}" == 1 ]] || continue
+    export "${CRED_VARS[$j]}=${KEYS[$j]}"
+    KEYS[$j]=""
+done
 export PI_CODING_AGENT_DIR="$AGENT_DIR"
-export OPENROUTER_API_KEY="$KEY"
-KEY=""
 cd "$ORCH_DIR"
 exec "$PI_BIN" "${PI_ARGV[@]}"
