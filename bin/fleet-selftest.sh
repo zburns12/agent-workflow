@@ -6317,4 +6317,441 @@ for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/README.md"; do
 done
 ok "F2: the skill and README limit sentences name git send-pack (works over ssh with the unencrypted key) and a worker-set pushurl"
 
-echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection, task ledger, push restrictions) verified" >&2
+echo "== 29. reconcile and host-verified close-out (LYS-793: bin/fleet-reconcile.sh, bin/closeout.sh; stub gh, stub rex, local bare repos, temp ledger / inbox / HOME, never the real ones)" >&2
+# Sandbox kit: closeout, reconcile, the ledger, fleet-ctl with the mock driver
+# (tripwires for the rest). gh is a stub that answers from fixture files and
+# logs its argv; rex is a stub for launch-record liveness. HOME is a temp dir
+# (close-out archives under it), the origin is a local bare repo.
+SB29="$WORK/kit29" R29="$WORK/rec29" H29="$WORK/home29" T29="$WORK/tasks29" IN29="$WORK/inbox29" WR29="$WORK/wt29"
+REPO29="$WORK/repo29" ORIGIN29="$WORK/origin29.git" GH29="$WORK/gh29" RX29="$WORK/rex29" RS29="$WORK/rexstate29"
+mkdir -p "$SB29/bin" "$SB29/drivers" "$R29" "$H29" "$IN29" "$WR29/selftest" "$GH29" "$RX29" "$RS29"
+cp "$KIT_ROOT/bin/closeout.sh" "$KIT_ROOT/bin/fleet-reconcile.sh" "$KIT_ROOT/bin/fleet-task.sh" "$KIT_ROOT/bin/fleet-ctl.sh" \
+    "$KIT_ROOT/bin/fleet-agent-identities.txt" "$SB29/bin/"
+cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/mock.sh" "$SB29/drivers/"
+for real in t3code cmux herdr rex; do
+    printf '#!/usr/bin/env bash\necho "SELFTEST TRIPWIRE: drivers/%s.sh (section 29)" >&2\ntouch "%s/TRIPPED"\nexit 99\n' \
+        "$real" "$WORK" > "$SB29/drivers/$real.sh"
+done
+chmod +x "$SB29"/bin/*.sh "$SB29"/drivers/*.sh
+chmod 700 "$RS29"
+make_scratch_repo "$REPO29"
+git clone -q --bare "$REPO29" "$ORIGIN29"
+git -C "$REPO29" remote add origin "$ORIGIN29"
+git -C "$REPO29" fetch -q origin
+git -C "$REPO29" remote set-head origin --auto >/dev/null
+git -C "$REPO29" config extensions.worktreeConfig true   # set by dispatch.sh (LYS-786); not a finding
+OWN29="block:29292929-2929-4929-8929-292929292929" OTH29="block:30303030-3030-4030-8030-303030303030"
+# Stub gh: `repo view R --json defaultBranchRef` and `pr list --repo R --head B
+# ... --json F`; answers from $GH29/pr-<branch with / as _>.json ([] when
+# absent); exits 1 when $GH29/fail exists. Every argv is logged.
+cat > "$GH29/gh" <<'PYGH'
+#!/usr/bin/env python3
+import json, os, sys
+D = os.environ["GH29_DIR"]
+with open(os.path.join(D, "calls"), "a") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\n")
+if os.path.exists(os.path.join(D, "fail")):
+    sys.stderr.write("stub gh: HTTP 502\n"); sys.exit(1)
+a = sys.argv[1:]
+if a[:2] == ["repo", "view"] and a[3:] == ["--json", "defaultBranchRef"]:
+    print(json.dumps({"defaultBranchRef": {"name": "main"}})); sys.exit(0)
+if a[:2] == ["pr", "list"] and a[2] == "--repo" and a[4] == "--head" and "--json" in a:
+    f = os.path.join(D, "pr-" + a[5].replace("/", "_") + ".json")
+    print(open(f).read() if os.path.exists(f) else "[]"); sys.exit(0)
+sys.stderr.write("stub gh: unsupported %s\n" % a); sys.exit(2)
+PYGH
+chmod +x "$GH29/gh"
+# Stub rex: `--autostart=false block ls -s block:<id> --json` lists the block
+# when its id is a line of $RX29/live, else exits 3 "not found".
+cat > "$RX29/rex" <<'PYREX'
+#!/usr/bin/env python3
+import json, os, sys
+D = os.environ["RX29_DIR"]
+with open(os.path.join(D, "calls"), "a") as fh:
+    fh.write(json.dumps(sys.argv[1:]) + "\n")
+a = sys.argv[1:]
+if a[:1] != ["--autostart=false"] or a[1:4] != ["block", "ls", "-s"] or a[5:] != ["--json"]:
+    sys.stderr.write("stub rex: unsupported %s\n" % a); sys.exit(2)
+if a[4] in open(os.path.join(D, "live")).read().split():
+    print(json.dumps({"blocks": [{"block_id": a[4]}]})); sys.exit(0)
+sys.stderr.write('Error: session target "%s" not found\n' % a[4]); sys.exit(3)
+PYREX
+chmod +x "$RX29/rex"; : > "$RX29/live"
+# env29 — the environment every section-29 command runs in.
+ENV29=(HOME="$H29" FLEET_TASK_DIR="$T29" FLEET_INBOX="$IN29" FLEET_WORKTREE_ROOTS="$WR29" FLEET_REX_STATE_DIR="$RS29"
+       FLEET_REX_BIN="$RX29/rex" RX29_DIR="$RX29" FLEET_GH_BIN="$GH29/gh" GH29_DIR="$GH29" FLEET_GH_REPO=selftest/repo29
+       FLEET_ACTOR_KIND=engineering-agent FLEET_ACTOR_HARNESS=claude REX_BLOCK="$OWN29" FLEET_TASK_LOCK_WAIT=0)
+rc29() { env "${ENV29[@]}" "$SB29/bin/fleet-reconcile.sh"; }
+# co29 [ENV=VAL...] -- SLUG [flags] — closeout.sh as the owner.
+co29() {
+    local envs=()
+    while [[ "$1" != -- ]]; do envs+=("$1"); shift; done; shift
+    local slug="$1"; shift
+    env "${ENV29[@]}" ${envs[@]+"${envs[@]}"} "$SB29/bin/closeout.sh" "$REPO29" selftest "$slug" "$@"
+}
+g29() { git -C "$1" -c user.email=s@selftest -c user.name=s "${@:2}"; }
+# wt29 SLUG — a worktree on agent/selftest-SLUG under the fleet convention, with
+# .agent scratch and one worker commit; prints nothing.
+wt29() {
+    g29 "$REPO29" worktree add -q -b "agent/selftest-$1" "$WR29/selftest/$1" main
+    mkdir -p "$WR29/selftest/$1/.agent"; echo "summary $1" > "$WR29/selftest/$1/.agent/SUMMARY.md"
+    echo "work $1" > "$WR29/selftest/$1/$1.txt"
+    g29 "$WR29/selftest/$1" add "$1.txt" && g29 "$WR29/selftest/$1" commit -qm "worker $1"
+}
+tip29() { git -C "$REPO29" rev-parse "agent/selftest-$1"; }
+# rec29 SLUG PHASE DELIVERY CLASS [HANDLE] [WORKTREE] — a valid fixture record, created now.
+rec29() {
+    mkdir -p "$T29/selftest"; chmod 700 "$T29" "$T29/selftest"
+    printf '%s\n' client=selftest "slug=$1" "issue=LYS-$((29000 + ${#1} * 37 + RANDOM % 900))" "class=$4" tier=T3 harness=claude \
+        provider=anthropic model=claude-opus-5-5 "handle=${5:--}" "worktree=${6:-$WR29/selftest/$1}" "branch=agent/selftest-$1" \
+        "base=$(git -C "$REPO29" rev-parse main)" "phase=$2" "delivery=$3" "owner=$OWN29" "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        "updated=$(date -u +%Y-%m-%dT%H:%M:%SZ)" pr=- approval=- > "$T29/selftest/$1.task"
+    chmod 600 "$T29/selftest/$1.task"
+}
+recv29() { sed -n "s/^$2=//p" "$T29/selftest/$1.task"; }
+# pr29 SLUG STATE [DRAFT] [HEAD] [MERGE] [BY] [BASE] — the host's one pull request for the branch.
+pr29() {
+    python3 - "$GH29/pr-agent_selftest-$1.json" "$1" "$2" "${3:-false}" "${4:-}" "${5:-}" "${6:-}" "${7:-main}" <<'PY'
+import json, sys
+f, slug, state, draft, head, merge, by, base = sys.argv[1:9]
+n = 100 + sum(map(ord, slug)) % 800
+p = {"number": n, "state": state, "isDraft": draft == "true", "isCrossRepository": False,
+     "headRefName": "agent/selftest-" + slug, "headRefOid": head or "0" * 40, "baseRefName": base,
+     "url": "https://github.com/selftest/repo29/pull/%d" % n,
+     "mergeCommit": {"oid": merge} if merge else None, "mergedAt": "2026-12-08T12:00:00Z" if merge else None,
+     "mergedBy": {"login": by} if by else None}
+json.dump([p], open(f, "w"))
+PY
+}
+# snap29 — the ledger, inbox, worktrees and the repo's git dir, byte for byte (contents + names + modes).
+snap29() {
+    python3 - "$T29" "$IN29" "$WR29" "$REPO29/.git" "$ORIGIN29" <<'PY'
+import hashlib, os, stat, sys
+for top in sys.argv[1:]:
+    for root, dirs, files in os.walk(top):
+        dirs.sort()
+        for n in sorted(dirs + files):
+            p = os.path.join(root, n)
+            st = os.lstat(p)
+            if stat.S_ISREG(st.st_mode):
+                d = hashlib.sha256(open(p, "rb").read()).hexdigest()
+            elif stat.S_ISLNK(st.st_mode):
+                d = "-> " + os.readlink(p)
+            else:
+                d = "dir"
+            print("%s %o %s" % (os.path.relpath(p, top) if top else p, st.st_mode, d))
+    print("== " + top)
+PY
+}
+# kept29 SLUG — the task's worktree and branch still exist.
+kept29() { [[ -d "$WR29/selftest/$1" ]] && git -C "$REPO29" show-ref --verify --quiet "refs/heads/agent/selftest-$1"; }
+# refused29 NAME SLUG RC OUT PATTERN — refused (exit 4, one REFUSED line matching PATTERN), worktree + branch kept.
+refused29() {
+    [[ $3 -eq 4 ]] || fail "29: $1: expected exit 4, got $3: $(cat "$4")"
+    grep -q "^REFUSED: .*$5" "$4" || fail "29: $1: no REFUSED line matching '$5': $(cat "$4")"
+    kept29 "$2" || fail "29: $1: the worktree or branch was removed"
+}
+# push29 — a commit on main in the main checkout, pushed to the local bare origin (the orchestrator's push).
+push29() { g29 "$REPO29" push -q origin main; }
+
+# a. reconcile: one working task and one in-review task with an open PR; nothing changes.
+wt29 r29a; wt29 r29b
+mkdir -p "$FLEET_MOCK_DIR/m29a" "$FLEET_MOCK_DIR/m29b"; echo working > "$FLEET_MOCK_DIR/m29a/state"; echo "done" > "$FLEET_MOCK_DIR/m29b/state"
+rec29 r29a dispatched not-required internal mock:m29a
+rec29 r29b in-review not-required internal mock:m29b
+g29 "$REPO29" push -q origin agent/selftest-r29b
+pr29 r29b OPEN
+echo "2026-12-08T12:00:00Z selftest/r29b finished" > "$IN29/selftest--r29b.finished"
+# A stat-only change: a plain `git status` would refresh and rewrite the worktree's index.
+touch -t 202001010000 "$WR29/selftest/r29a/r29a.txt"
+snap29 > "$R29/snap.before"
+rc=0; rc29 > "$R29/rc.out" 2> "$R29/rc.err" || rc=$?
+snap29 > "$R29/snap.after"
+[[ $rc -eq 0 ]] || fail "29a: reconcile exited $rc: $(cat "$R29/rc.out" "$R29/rc.err")"
+cmp -s "$R29/snap.before" "$R29/snap.after" || fail "29a: reconcile changed something: $(diff "$R29/snap.before" "$R29/snap.after" | head -20)"
+IA29="$(recv29 r29a issue)" IB29="$(recv29 r29b issue)" NB29="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0]["number"])' "$GH29/pr-agent_selftest-r29b.json")"
+grep -qxF "task selftest/r29a issue=$IA29 phase=dispatched delivery=not-required owner=$OWN29 worker=working worktree=present ahead=1 dirty=no remote=absent marker=none pr=none next=wait check=$IA29" "$R29/rc.out" \
+    || fail "29a: working task line: $(cat "$R29/rc.out")"
+grep -qxF "task selftest/r29b issue=$IB29 phase=in-review delivery=not-required owner=$OWN29 worker=done worktree=present ahead=1 dirty=no remote=present marker=selftest--r29b.finished pr=open#$NB29 next=wait check=$IB29" "$R29/rc.out" \
+    || fail "29a: in-review task line: $(cat "$R29/rc.out")"
+# shellcheck disable=SC2016  # literal text / a script body, not an expansion
+grep -qF 'reconcile: read-only — changes nothing in the ledger, the inbox, any worktree or repository, any Rex or herdr session, or on GitHub (the backend state query may create and remove its own temp file under $TMPDIR) — 2 open ledger record(s). Linear is NOT read' "$R29/rc.out" \
+    || fail "29a: header line (FOLLOWUP-1 #3 wording): $(cat "$R29/rc.out")"
+if grep -q "nothing was changed" "$R29/rc.out"; then fail "29a: the header still claims nothing was changed"; fi
+[[ "$(grep -c '^orphan-worktree:\|^missing-worktree:\|^stale-rex-record:' "$R29/rc.out")" == 0 ]] || fail "29a: unexpected list entries: $(cat "$R29/rc.out")"
+grep -q '"--repo", "selftest/repo29", "--head", "agent/selftest-r29b", "--state", "all", "--limit", "50", "--json"' "$GH29/calls" \
+    || fail "29a: gh was not called with an explicit --repo and --json: $(cat "$GH29/calls")"
+[[ ! -e "$WORK/TRIPPED" ]] || fail "29a: a tripwire driver ran"
+ok "29a: reconcile prints the working task (worker working, 1 ahead, remote absent, pr none -> wait) and the in-review task (marker name, remote present, open PR -> wait) with the issue to check, and changes nothing (ledger, inbox, worktrees, repo git dir, origin byte for byte)"
+
+# b. reconcile reports: no worktree, no record, stale Rex record, merged while in-review, gh failure as unknown.
+rec29 r29c verifying not-required internal - "$WR29/selftest/r29c-gone"
+g29 "$REPO29" worktree add -q -b agent/selftest-orphan29 "$WR29/selftest/orphan29" main
+printf 'block=%s\nserver=local\nlabel=x\nworktree=/tmp/x\ncreated=2026-12-08T10:00:00Z\n' 31313131-3131-4131-8131-313131313131 > "$RS29/aaaaaaaa-0000-4000-8000-000000000001"
+printf 'block=%s\nserver=local\nlabel=y\nworktree=/tmp/y\ncreated=2026-12-08T10:00:00Z\n' 32323232-3232-4232-8232-323232323232 > "$RS29/aaaaaaaa-0000-4000-8000-000000000002"
+echo "block:32323232-3232-4232-8232-323232323232" > "$RX29/live"
+chmod 600 "$RS29"/*
+MB29="$(git -C "$REPO29" rev-parse agent/selftest-r29b)"
+pr29 r29b MERGED false "$MB29" "$MB29" zburns-test
+snap29 > "$R29/snap.before"
+rc=0; rc29 > "$R29/rc.out" 2> "$R29/rc.err" || rc=$?
+snap29 > "$R29/snap.after"
+{ [[ $rc -eq 0 ]] && cmp -s "$R29/snap.before" "$R29/snap.after"; } || fail "29b: reconcile exited $rc or changed something: $(cat "$R29/rc.out")"
+grep -qxF "missing-worktree: selftest/r29c $WR29/selftest/r29c-gone" "$R29/rc.out" || fail "29b: record without worktree: $(cat "$R29/rc.out")"
+grep -q "^task selftest/r29c .* worktree=missing .* next=investigate check=LYS-" "$R29/rc.out" || fail "29b: r29c next action: $(cat "$R29/rc.out")"
+grep -qxF "orphan-worktree: $WR29/selftest/orphan29 (no open ledger record)" "$R29/rc.out" || fail "29b: worktree without record: $(cat "$R29/rc.out")"
+grep -q "^stale-rex-record: aaaaaaaa-0000-4000-8000-000000000001 block 31313131-3131-4131-8131-313131313131 server local .*(rex: not found)$" "$R29/rc.out" \
+    || fail "29b: stale rex record: $(cat "$R29/rc.out")"
+if grep -q "aaaaaaaa-0000-4000-8000-000000000002" "$R29/rc.out"; then fail "29b: a live rex record was listed"; fi
+grep -q "^task selftest/r29b .* pr=merged#$NB29@${MB29:0:12}:by=zburns-test next=close-out check=$IB29$" "$R29/rc.out" \
+    || fail "29b: merged PR while in-review: $(cat "$R29/rc.out")"
+touch "$GH29/fail"; git -C "$REPO29" remote set-url origin "$WORK/no-origin29.git"
+rc=0; rc29 > "$R29/rc.out" 2> "$R29/rc.err" || rc=$?
+rm -f "$GH29/fail"; git -C "$REPO29" remote set-url origin "$ORIGIN29"
+grep -q "^task selftest/r29b .* remote=unknown .* pr=unknown next=investigate check=$IB29$" "$R29/rc.out" \
+    || fail "29b: gh failure / offline: $(cat "$R29/rc.out")"
+if grep -q "pr=none" "$R29/rc.out"; then fail "29b: a gh failure was reported as no pull request: $(cat "$R29/rc.out")"; fi
+ok "29b: reconcile lists a record whose worktree is missing (next investigate), a fleet worktree with no record, a stale Rex launch record (not the live one), a merged PR whose task is in-review (next close-out), and a gh failure / unreachable origin as unknown, never 'no pull request'"
+
+# c. close-out refuses an open, draft, closed-unmerged or missing PR, and a gh failure; --force points to --discard.
+rm -rf "${WR29:?}/selftest/r29c-gone"; rm -f "$T29/selftest/r29c.task"
+for st in "OPEN false:is open, not merged" "OPEN true:is draft, not merged" "CLOSED false:was closed without merging" "none:has no pull request" "fail:pull request state unknown"; do
+    case "${st%%:*}" in
+        none) rm -f "$GH29/pr-agent_selftest-r29a.json" ;;
+        fail) touch "$GH29/fail" ;;
+        *) read -r st1 st2 <<<"${st%%:*}"; pr29 r29a "$st1" "$st2" ;;
+    esac
+    snap29 > "$R29/snap.before"
+    rc=0; co29 -- r29a > "$R29/co.out" 2>&1 || rc=$?
+    rm -f "$GH29/fail"
+    refused29 "PR ${st%%:*}" r29a $rc "$R29/co.out" "${st#*:}"
+    snap29 > "$R29/snap.after"; cmp -s "$R29/snap.before" "$R29/snap.after" || fail "29c: PR ${st%%:*}: something changed"
+done
+rc=0; co29 -- r29a --force > "$R29/co.out" 2>&1 || rc=$?
+refused29 "--force" r29a $rc "$R29/co.out" "--force is gone.*--discard"
+ok "29c: close-out with an open, draft, closed-unmerged or missing PR, or a gh failure, is refused with one line and changes nothing (ledger, worktrees, repo byte for byte); --force is refused with the pointer to --discard"
+
+# d. fake approval file, inbox marker and a ledger hand-edited to merged do not help.
+pr29 r29a OPEN
+echo "APPROVED by Zach" > "$WR29/selftest/r29a/.agent/APPROVED"; echo approved > "$IN29/selftest--r29a.approved"
+sed -i '' 's/^phase=.*/phase=merged/' "$T29/selftest/r29a.task" 2>/dev/null || sed -i 's/^phase=.*/phase=merged/' "$T29/selftest/r29a.task"
+rc=0; co29 -- r29a > "$R29/co.out" 2>&1 || rc=$?
+refused29 "fake approvals" r29a $rc "$R29/co.out" "is open, not merged"
+[[ "$(recv29 r29a phase)" == merged ]] || fail "29d: the ledger was changed"
+ok "29d: an approval file in the worktree, an inbox marker and a ledger record hand-edited to merged do not let close-out proceed (only the host's answer counts)"
+
+# e. merge commit -> closed (internal); evidence recorded; who merged + limit line printed.
+g29 "$REPO29" merge -q --no-ff -m "Merge pull request #1" agent/selftest-r29b
+push29
+ME29="$(git -C "$REPO29" rev-parse main)"
+pr29 r29b MERGED false "$MB29" "$ME29" zburns-test
+echo dead > "$FLEET_MOCK_DIR/m29b/state"   # close-out refuses a worker that is not dead (29j)
+rc=0; co29 -- r29b > "$R29/co.out" 2>&1 || rc=$?
+[[ $rc -eq 0 ]] || fail "29e: merge-commit close-out exited $rc: $(cat "$R29/co.out")"
+grep -qxF "host: selftest/repo29 pull request #$NB29 (https://github.com/selftest/repo29/pull/$NB29) merged by zburns-test at 2026-12-08T12:00:00Z, merge commit $ME29 into main" "$R29/co.out" \
+    || fail "29e: who-merged line: $(cat "$R29/co.out")"
+grep -qxF "limit: until agents have their own GitHub identity (LYS-796), the orchestrator shares Zach's login, so the merging account alone does not prove a human merged." "$R29/co.out" \
+    || fail "29e: limit line missing: $(cat "$R29/co.out")"
+{ [[ ! -d "$WR29/selftest/r29b" ]] && ! git -C "$REPO29" show-ref --quiet --verify refs/heads/agent/selftest-r29b; } || fail "29e: worktree/branch not removed"
+[[ -f "$H29/code/agent-workflow/archive/selftest/r29b/SUMMARY.md" ]] || fail "29e: artifacts not archived first"
+{ [[ "$(recv29 r29b phase)|$(recv29 r29b pr)" == "closed|https://github.com/selftest/repo29/pull/$NB29" ]] \
+    && grep -qxF "evidence=merge $ME29 zburns-test 2026-12-08T12:00:00Z" "$T29/selftest/r29b.task"; } || fail "29e: ledger: $(cat "$T29/selftest/r29b.task")"
+git -C "$ORIGIN29" show-ref --verify --quiet refs/heads/agent/selftest-r29b || fail "29e: the remote branch was deleted"
+ok "29e: a merge-commit close-out names who merged and when, prints the limit line, records pr + merge evidence, archives, removes the worktree and branch (never the remote branch) and closes an internal task"
+
+# f. squash merge: client task -> merged, not closed; then a squash with an extra local commit is refused.
+wt29 r29f; rec29 r29f in-review pending client-confidential
+HF29="$(tip29 r29f)"
+g29 "$REPO29" merge -q --squash agent/selftest-r29f >/dev/null && g29 "$REPO29" commit -qm "squash r29f (#2)"; push29
+SF29="$(git -C "$REPO29" rev-parse main)"
+pr29 r29f MERGED false "$HF29" "$SF29" zburns-test
+rc=0; co29 -- r29f > "$R29/co.out" 2>&1 || rc=$?
+[[ $rc -eq 0 ]] || fail "29f: squash close-out exited $rc: $(cat "$R29/co.out")"
+grep -q "^content: the branch tip $HF29 is the pull request's recorded head (squash/rebase merge $SF29)$" "$R29/co.out" || fail "29f: content line: $(cat "$R29/co.out")"
+[[ "$(recv29 r29f phase)" == merged ]] || fail "29f: a client task left merged: $(recv29 r29f phase)"
+grep -q "client delivery is still pending (delivery=pending)" "$R29/co.out" || fail "29f: no delivery-pending line: $(cat "$R29/co.out")"
+[[ ! -d "$WR29/selftest/r29f" ]] || fail "29f: worktree not removed"
+wt29 r29g; rec29 r29g in-review not-required internal
+HG29="$(tip29 r29g)"
+g29 "$REPO29" merge -q --squash agent/selftest-r29g >/dev/null && g29 "$REPO29" commit -qm "squash r29g (#3)"; push29
+pr29 r29g MERGED false "$HG29" "$(git -C "$REPO29" rev-parse main)" zburns-test
+echo extra > "$WR29/selftest/r29g/extra.txt"; g29 "$WR29/selftest/r29g" add extra.txt; g29 "$WR29/selftest/r29g" commit -qm "after the PR"
+rc=0; co29 -- r29g > "$R29/co.out" 2>&1 || rc=$?
+refused29 "squash + extra local commit" r29g $rc "$R29/co.out" "commits the pull request did not contain"
+[[ "$(recv29 r29g phase)" == in-review ]] || fail "29g: the ledger moved on a refused close-out"
+ok "29f: a squash merge closes out (recorded head = branch tip, squash commit on main); a client task (delivery pending) stops at merged and says so; a branch with a commit the merged PR did not contain is refused"
+
+# g. agent identity refused; non-owner refused before anything is removed.
+printf 'agent-bot29\n' >> "$SB29/bin/fleet-agent-identities.txt"
+MG29="$(git -C "$REPO29" rev-parse main)"
+pr29 r29g MERGED false "$HG29" "$MG29" Agent-Bot29
+git -C "$WR29/selftest/r29g" reset -q --hard "$HG29"
+rc=0; co29 -- r29g > "$R29/co.out" 2>&1 || rc=$?
+refused29 "agent identity" r29g $rc "$R29/co.out" "merging account Agent-Bot29 is an agent identity"
+{ grep -q "merged by Agent-Bot29 at" "$R29/co.out" && grep -q "^limit: until agents have their own GitHub identity" "$R29/co.out"; } \
+    || fail "29g: the refused output does not name the account / limit: $(cat "$R29/co.out")"
+cp "$KIT_ROOT/bin/fleet-agent-identities.txt" "$SB29/bin/"
+pr29 r29g MERGED false "$HG29" "$MG29" zburns-test
+rc=0; co29 REX_BLOCK="$OTH29" -- r29g > "$R29/co.out" 2>&1 || rc=$?
+refused29 "non-owner" r29g $rc "$R29/co.out" "not its owner"
+grep -q "you ($OTH29) are not its owner" "$R29/co.out" || fail "29g: the ledger's owner refusal not shown: $(cat "$R29/co.out")"
+[[ "$(recv29 r29g phase)|$(recv29 r29g pr)" == "in-review|-" ]] || fail "29g: a non-owner changed the ledger"
+ok "29g: a merging account listed as an agent identity is refused (case-insensitive; the account and the limit line still printed); a non-owner's close-out is refused by the ledger before anything is removed"
+
+# h. repo config: a hook added during the task, or a local pushurl, refuses without --accept-repo-config.
+printf '#!/bin/sh\nexit 0\n' > "$REPO29/.git/hooks/post-checkout"; touch -t 203001010000 "$REPO29/.git/hooks/post-checkout"
+rc=0; co29 -- r29g > "$R29/co.out" 2>&1 || rc=$?
+refused29 "new hook" r29g $rc "$R29/co.out" "repo-config findings"
+grep -q "^  hooks: .*/hooks/post-checkout changed after the task's ledger created time$" "$R29/co.out" || fail "29h: hook not reported: $(cat "$R29/co.out")"
+if grep -q "\.sample" "$R29/co.out"; then fail "29h: pre-existing sample hooks reported: $(cat "$R29/co.out")"; fi
+rm -f "$REPO29/.git/hooks/post-checkout"
+git -C "$REPO29" config remote.origin.pushurl "$WORK/elsewhere29.git"
+rc=0; co29 -- r29g > "$R29/co.out" 2>&1 || rc=$?
+refused29 "pushurl" r29g $rc "$R29/co.out" "repo-config findings"
+grep -qx "  config: remote.origin.pushurl" "$R29/co.out" || fail "29h: pushurl not reported: $(cat "$R29/co.out")"
+if grep -q "elsewhere29" "$R29/co.out"; then fail "29h: a config value was printed"; fi
+# r29g's reflog still holds the commit reset away in 29f (FOLLOWUP-1 #2): refused until it is expired.
+rc=0; co29 -- r29g --accept-repo-config > "$R29/co.out" 2>&1 || rc=$?
+refused29 "reflog commit" r29g $rc "$R29/co.out" "worktree holds 1 commit(s) in neither the default branch nor the checked tip: [0-9a-f]\{12\}"
+[[ "$(recv29 r29g phase)" == in-review ]] || fail "29h: the ledger moved before the worktree check"
+git -C "$WR29/selftest/r29g" reflog expire --expire=now --all
+rc=0; co29 -- r29g --accept-repo-config > "$R29/co.out" 2>&1 || rc=$?
+[[ $rc -eq 0 ]] && grep -q "^repo-config: accepted by --accept-repo-config$" "$R29/co.out" && [[ "$(recv29 r29g phase)" == closed ]] \
+    || fail "29h: --accept-repo-config did not proceed: $(cat "$R29/co.out")"
+[[ "$(git -C "$REPO29" config --get remote.origin.pushurl)" == "$WORK/elsewhere29.git" ]] || fail "29h: close-out fixed the config"
+git -C "$REPO29" config --unset remote.origin.pushurl
+ok "29h: a hook file added to the main repo during the task, or a local pushurl (name only, no value), refuses without --accept-repo-config; with it close-out proceeds and leaves the config as it was; extensions.worktreeConfig alone is not a finding (29e/29f passed with it set)"
+
+# i. --discard lists the unmerged commits first, then removes; refused for approved delivery; no-record task.
+wt29 r29i; rec29 r29i verifying not-required internal
+echo notes > "$WR29/selftest/r29i/notes29.txt"
+rm -f "$GH29/calls"
+rc=0; co29 -- r29i --discard > "$R29/co.out" 2>&1 || rc=$?
+[[ $rc -eq 0 ]] || fail "29i: --discard exited $rc: $(cat "$R29/co.out")"
+[[ ! -e "$GH29/calls" ]] || fail "29i: --discard asked the host"
+L1="$(grep -n '^discard: agent/selftest-r29i has 1 commit(s)' "$R29/co.out" | cut -d: -f1)" L2="$(grep -n "^  [0-9a-f]\{40\} worker r29i$" "$R29/co.out" | cut -d: -f1)" L3="$(grep -n '^removed worktree:' "$R29/co.out" | cut -d: -f1)"
+L4="$(grep -n '^  uncommitted: notes29.txt (??)$' "$R29/co.out" | cut -d: -f1)"
+[[ -n "$L1" && -n "$L2" && -n "$L3" && -n "$L4" && $L1 -lt $L2 && $L2 -lt $L3 && $L4 -lt $L3 ]] || fail "29i: commits / uncommitted files not listed before removal: $(cat "$R29/co.out")"
+[[ "$(recv29 r29i phase)" == abandoned ]] && grep -q "abandoned (reason: discarded)" "$R29/co.out" && [[ -f "$H29/code/agent-workflow/archive/selftest/r29i/CLOSEOUT-discarded.txt" ]] \
+    || fail "29i: ledger / reason: $(cat "$R29/co.out")"
+! kept29 r29i || fail "29i: --discard did not remove"
+wt29 r29j; rec29 r29j in-review approved client-confidential
+rc=0; co29 -- r29j --discard > "$R29/co.out" 2>&1 || rc=$?
+refused29 "--discard, delivery approved" r29j $rc "$R29/co.out" "--discard on a task whose client delivery is approved"
+wt29 r29k
+HK29="$(tip29 r29k)"; g29 "$REPO29" merge -q --no-ff -m "Merge #4" agent/selftest-r29k; push29
+pr29 r29k MERGED false "$HK29" "$(git -C "$REPO29" rev-parse main)" zburns-test
+rc=0; co29 -- r29k > "$R29/co.out" 2>&1 || rc=$?
+{ [[ $rc -eq 0 ]] && grep -qxF "ledger: no ledger record for selftest/r29k (launched without --issue) — no ledger record was updated" "$R29/co.out" && ! kept29 r29k; } \
+    || fail "29i: no-record close-out: $(cat "$R29/co.out")"
+[[ ! -e "$T29/selftest/r29k.task" ]] || fail "29i: a ledger record was created"
+ok "29i: --discard lists every unmerged commit, then records abandoned (reason discarded) and removes, without asking the host; it is refused for delivery approved; a task with no ledger record closes out on host evidence alone with one line saying so"
+
+# j. FOLLOWUP-1: owner checked first on a retry that writes nothing; a running
+# worker, a moved / detached HEAD, a commit only in the reflog, and
+# uncommitted work refuse before anything is removed (each fails on 3448f65).
+wt29 r29m
+HM29="$(tip29 r29m)"; g29 "$REPO29" merge -q --no-ff -m "Merge #5" agent/selftest-r29m; push29
+MM29="$(git -C "$REPO29" rev-parse main)"
+pr29 r29m MERGED false "$HM29" "$MM29" zburns-test
+rec29 r29m merged pending client-confidential
+NM29="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))[0]["number"])' "$GH29/pr-agent_selftest-r29m.json")"
+sed -i.bak "s|^pr=-$|pr=https://github.com/selftest/repo29/pull/$NM29|" "$T29/selftest/r29m.task" && rm -f "$T29/selftest/r29m.task.bak"
+echo "evidence=merge $MM29 zburns-test 2026-12-08T12:00:00Z" >> "$T29/selftest/r29m.task"
+cp "$T29/selftest/r29m.task" "$R29/r29m.before"
+rc=0; co29 REX_BLOCK="$OTH29" -- r29m > "$R29/co.out" 2>&1 || rc=$?
+refused29 "retry by a non-owner (no ledger write needed)" r29m $rc "$R29/co.out" "closeout on selftest/r29m: you ($OTH29) are not its owner — the owner is $OWN29"
+rc=0; co29 REX_BLOCK= -- r29m --owner "$OTH29" --discard > "$R29/co.out" 2>&1 || rc=$?
+refused29 "--discard by a non-owner" r29m $rc "$R29/co.out" "not its owner"
+cmp -s "$R29/r29m.before" "$T29/selftest/r29m.task" || fail "29j: a refused non-owner changed the record"
+rc=0; co29 -- r29m > "$R29/co.out" 2>&1 || rc=$?
+{ [[ $rc -eq 0 ]] && [[ "$(recv29 r29m phase)" == merged ]] && ! kept29 r29m; } || fail "29j: the owner's retry: $(cat "$R29/co.out")"
+ok "29j: a non-owner's retry of a task already at merged with its evidence recorded (no ledger write needed) is refused first, with the ledger's wording, for close-out and --discard; the owner's retry closes out"
+
+wt29 r29n
+HN29="$(tip29 r29n)"; g29 "$REPO29" merge -q --no-ff -m "Merge #6" agent/selftest-r29n; push29
+pr29 r29n MERGED false "$HN29" "$(git -C "$REPO29" rev-parse main)" zburns-test
+mkdir -p "$FLEET_MOCK_DIR/m29n"; echo working > "$FLEET_MOCK_DIR/m29n/state"
+rec29 r29n in-review not-required internal mock:m29n
+for st in working blocked "done"; do
+    echo "$st" > "$FLEET_MOCK_DIR/m29n/state"
+    rc=0; co29 -- r29n > "$R29/co.out" 2>&1 || rc=$?
+    refused29 "worker $st" r29n $rc "$R29/co.out" "the worker mock:m29n reads $st, not dead — kill it first with: bin/fleet-ctl.sh kill mock:m29n"
+done
+rc=0; co29 -- r29n --discard > "$R29/co.out" 2>&1 || rc=$?
+refused29 "--discard, worker running" r29n $rc "$R29/co.out" "kill it first"
+echo dead > "$FLEET_MOCK_DIR/m29n/state"
+W29N="$WR29/selftest/r29n"
+g29 "$W29N" checkout -q --detach && echo detached > "$W29N/det29.txt" && g29 "$W29N" add det29.txt && g29 "$W29N" commit -qm "detached work"
+rc=0; co29 -- r29n > "$R29/co.out" 2>&1 || rc=$?
+refused29 "detached HEAD" r29n $rc "$R29/co.out" "the worktree's HEAD is detached at [0-9a-f]\{40\}, not agent/selftest-r29n at the checked tip $HN29"
+g29 "$W29N" checkout -q agent/selftest-r29n
+rc=0; co29 -- r29n > "$R29/co.out" 2>&1 || rc=$?
+refused29 "commit only in the HEAD reflog" r29n $rc "$R29/co.out" "worktree holds 1 commit(s) in neither the default branch nor the checked tip"
+git -C "$W29N" reflog expire --expire=now --all
+echo changed >> "$W29N/r29n.txt"; echo stray > "$W29N/stray29.txt"; echo ok > "$W29N/.agent/scratch29"
+rc=0; co29 -- r29n > "$R29/co.out" 2>&1 || rc=$?
+refused29 "uncommitted work" r29n $rc "$R29/co.out" "uncommitted changes outside .agent/: r29n.txt stray29.txt —"
+if grep -q scratch29 "$R29/co.out"; then fail "29j: .agent/ scratch was reported"; fi
+[[ "$(recv29 r29n phase)" == in-review ]] || fail "29j: the ledger moved on a refused close-out"
+g29 "$W29N" checkout -q -- r29n.txt; rm -f "$W29N/stray29.txt"
+rc=0; co29 -- r29n > "$R29/co.out" 2>&1 || rc=$?
+{ [[ $rc -eq 0 ]] && [[ "$(recv29 r29n phase)" == closed ]] && ! kept29 r29n; } || fail "29j: clean close-out after the fixes: $(cat "$R29/co.out")"
+ok "29j: close-out refuses while the recorded worker reads working, blocked or done (kill it first; --discard too), a detached HEAD with a commit, a commit reachable only from the HEAD reflog, and tracked or untracked changes outside .agent/ (paths listed); nothing removed, ledger unmoved; clean, it closes out"
+
+# k. FOLLOWUP-2: a failed git command in the worktree check refuses (fail
+# closed, both modes); ignored entries are listed before removal, never
+# refused (each fails on 270575e).
+wt29 r29p
+HP29="$(tip29 r29p)"; g29 "$REPO29" merge -q --no-ff -m "Merge #7" agent/selftest-r29p; push29
+pr29 r29p MERGED false "$HP29" "$(git -C "$REPO29" rev-parse main)" zburns-test
+rec29 r29p in-review not-required internal
+IDX29="$(git -C "$WR29/selftest/r29p" rev-parse --path-format=absolute --git-dir)/index"
+cp "$IDX29" "$R29/index29p"; echo garbage > "$IDX29"
+for flag in "" --discard; do
+    rc=0; co29 -- r29p ${flag:+"$flag"} > "$R29/co.out" 2>&1 || rc=$?
+    refused29 "damaged index ${flag:-normal}" r29p $rc "$R29/co.out" "the worktree check could not run: git status failed (exit 128"
+done
+[[ "$(recv29 r29p phase)" == in-review ]] || fail "29k: the ledger moved on a failed worktree check"
+cp "$R29/index29p" "$IDX29"
+printf '.env\nnode_modules/\n' >> "$REPO29/.git/info/exclude"
+mkdir -p "$WR29/selftest/r29p/node_modules/pkg"; echo x > "$WR29/selftest/r29p/node_modules/pkg/a.js"; echo SECRET=1 > "$WR29/selftest/r29p/.env"
+rc=0; co29 -- r29p > "$R29/co.out" 2>&1 || rc=$?
+{ [[ $rc -eq 0 ]] && ! kept29 r29p; } || fail "29k: ignored files refused or blocked the close-out: $(cat "$R29/co.out")"
+LI29="$(grep -n '^ignored files will be removed: 2 entries: .env node_modules/$' "$R29/co.out" | cut -d: -f1)" LR29="$(grep -n '^removed worktree:' "$R29/co.out" | cut -d: -f1)"
+[[ -n "$LI29" && -n "$LR29" && $LI29 -lt $LR29 ]] || fail "29k: the ignored-files line is missing or after the removal: $(cat "$R29/co.out")"
+wt29 r29q; rec29 r29q verifying not-required internal
+echo SECRET=2 > "$WR29/selftest/r29q/.env"
+rc=0; co29 -- r29q --discard > "$R29/co.out" 2>&1 || rc=$?
+LI29="$(grep -n '^discard: ignored files will be removed: 1 entries: .env$' "$R29/co.out" | cut -d: -f1)" LR29="$(grep -n '^removed worktree:' "$R29/co.out" | cut -d: -f1)"
+{ [[ $rc -eq 0 && -n "$LI29" && -n "$LR29" && $LI29 -lt $LR29 ]] && ! kept29 r29q; } || fail "29k: --discard did not list the ignored .env first: $(cat "$R29/co.out")"
+ok "29k: a damaged worktree index (git status exit 128) refuses close-out and --discard with one line naming the command, ledger unmoved; ignored entries (.env, node_modules/ collapsed) never refuse and are named in one line before removal, in both modes"
+
+# l. FOLLOWUP-3: an annotated tag in refs/worktree/* peels to its commit (protected
+# and listed); a show-ref failure in the discard listing refuses (each fails on a9a0ce3).
+wt29 r29r
+HR29="$(tip29 r29r)"; g29 "$REPO29" merge -q --no-ff -m "Merge #8" agent/selftest-r29r; push29
+pr29 r29r MERGED false "$HR29" "$(git -C "$REPO29" rev-parse main)" zburns-test
+rec29 r29r in-review not-required internal
+W29R="$WR29/selftest/r29r"
+g29 "$W29R" checkout -q --detach && echo saved > "$W29R/saved29.txt" && g29 "$W29R" add saved29.txt && g29 "$W29R" commit -qm "saved by tag"
+SV29="$(git -C "$W29R" rev-parse HEAD)"
+g29 "$W29R" tag -a -m "saved" saved29 "$SV29"
+g29 "$W29R" update-ref refs/worktree/saved "$(git -C "$W29R" rev-parse refs/tags/saved29)"
+g29 "$W29R" tag -d saved29 >/dev/null
+g29 "$W29R" checkout -q agent/selftest-r29r
+g29 "$W29R" reflog expire --expire=now --all
+rc=0; co29 -- r29r > "$R29/co.out" 2>&1 || rc=$?
+refused29 "annotated tag in refs/worktree" r29r $rc "$R29/co.out" "worktree holds 1 commit(s) in neither the default branch nor the checked tip: ${SV29:0:12}"
+# A git wrapper that makes show-ref of the default branch fail fatally (exit 128).
+GW29="$WORK/gitwrap29"; mkdir -p "$GW29"
+printf '#!/bin/sh\ncase " $* " in *" show-ref "*refs/remotes/origin/main*) echo "fatal: selftest show-ref failure" >&2; exit 128 ;; esac\nexec "%s" "$@"\n' "$(command -v git)" > "$GW29/git"
+chmod +x "$GW29/git"
+rc=0; co29 PATH="$GW29:$PATH" -- r29r --discard > "$R29/co.out" 2>&1 || rc=$?
+refused29 "show-ref failure in the discard listing" r29r $rc "$R29/co.out" "the discard listing could not run: git show-ref --verify refs/remotes/origin/main failed (exit 128)"
+[[ "$(recv29 r29r phase)" == in-review ]] || fail "29l: the ledger moved on a refused discard"
+rc=0; co29 -- r29r --discard > "$R29/co.out" 2>&1 || rc=$?
+{ [[ $rc -eq 0 ]] && grep -q "^  $SV29 saved by tag$" "$R29/co.out" && ! kept29 r29r; } || fail "29l: --discard did not list the tagged commit: $(cat "$R29/co.out")"
+ok "29l: a commit reachable only through an annotated tag in refs/worktree/* refuses close-out (named) and is listed by --discard; a fatal show-ref (exit 128) in the discard listing refuses and removes nothing"
+
+echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection, task ledger, push restrictions, reconcile + host-verified close-out) verified" >&2

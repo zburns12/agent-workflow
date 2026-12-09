@@ -455,7 +455,10 @@ message asserts. (Zach may also nudge you manually — same procedure.)
 
 ## Close-out procedure (ONLY after Zach approves the diff)
 
-1. Merge exactly as Zach instructed (he may do it himself).
+1. Merge exactly as Zach instructed (he may do it himself). Close-out never
+   merges, never pushes, and never infers approval from the ledger, a file in
+   the worktree, an inbox marker or a worker's summary: the only evidence it
+   accepts is the repository host's answer.
 2. **Run `./gates.sh` on merged `main`.** Branch-green does not imply
    merge-green: two branches that each pass alone can merge cleanly in git
    and still break, because git merges text and not types. LYS-469 added a
@@ -464,22 +467,65 @@ message asserts. (Zach may also nudge you manually — same procedure.)
    close-outs. `next build` did not catch it (test files are outside the app
    build graph), so a passing deploy is not evidence either. If red, fix
    before closing out and say so.
-3. Verify the merge actually landed the content. With squash merges the
-   branch is not an ancestor of `main`, so `git branch -d`'s safety check
-   passes on the remote-tracking ref rather than on `main`. Confirm with
-   `git diff origin/main <branch>` (empty) before any teardown.
-4. Run: `~/code/agent-workflow/bin/closeout.sh <repo_root> <client-slug> <task-slug>`
-   — removes the worktree and deletes the branch if merged (it refuses to
-   delete unmerged branches; pass --force only if Zach explicitly discards
-   the work).
-5. Delete the remote branch once it is merged.
-6. Archive the T3 thread, or close the ephemeral cmux workspace, for the task
-   (herdr, rex: `bin/fleet-ctl.sh kill <handle>` if it is still open).
+3. Stop the worker first: `bin/fleet-ctl.sh kill <handle>` (and archive the
+   T3 thread / close the cmux workspace). Close-out refuses while the
+   recorded worker reads anything but `dead` — `unknown` included — because
+   a running worker can change the worktree between the checks and the
+   removal.
+   Then run: `~/code/agent-workflow/bin/closeout.sh <repo_root> <client-slug> <task-slug>`
+   (with `FLEET_ACTOR_KIND` set and as the task's ledger owner — it checks
+   that first, against the record's `owner=`, on every path). It asks the
+   host through `gh` (explicit repo, `--json`) for the pull request of
+   `agent/{client}-{slug}` and refuses, removing nothing, unless it is MERGED
+   into the default branch and the merged content matches the local branch
+   (the tip is contained in the merge commit, or — squash — the pull request's
+   recorded head equals the tip; the merge commit must be on
+   `origin/<default>`). A refusal names what it found: open, draft,
+   closed-unmerged, none, or unknown when `gh` fails. It prints who merged and
+   when, refuses an account listed in `bin/fleet-agent-identities.txt`, and
+   prints the limit: until agents have their own GitHub identity (LYS-796) the
+   orchestrator shares Zach's login, so the merging account alone does not
+   prove a human merged — your own record of Zach's approval still matters.
+   Before removing anything it reports hook files added to the main
+   checkout's `.git/hooks` during the task and any `core.hooksPath`,
+   `pushurl`, `insteadOf` / `pushInsteadOf`, `core.sshCommand`,
+   `credential.helper` or include entry in its local config, and refuses
+   until you have looked and pass `--accept-repo-config` (it never fixes
+   them). It refuses, too, when the worktree's HEAD is not the branch at the
+   checked tip, when its HEAD, per-worktree refs or reflogs reach a commit in
+   neither the default branch nor that tip (an amended or reset-away commit
+   counts: look at it, and expire the reflog only if it is junk), or when it
+   holds tracked changes or untracked files outside `.agent/` (one line, up
+   to ten commits or paths), and when any git command of that check fails.
+   Ignored files never refuse, but close-out prints `ignored files will be
+   removed: N entries` with up to ten names before removing: check that line
+   for hand-written local files (a `.env`) before confirming. With a ledger record it records `evidence pr` and `evidence merge`
+   and moves the task to `merged` — a ledger refusal (not the owner, a
+   phase it cannot move from) stops it before anything is removed — then
+   archives `.agent/`, removes the worktree and the branch, and moves the task
+   to `closed` only when delivery is `not-required` or `delivered`; client
+   work stays `merged` until it is delivered. Without a record it says no
+   ledger record was updated and closes out on host evidence alone.
+4. Discarding unmerged work is a separate, explicit flag, only when Zach
+   discards it: `closeout.sh <repo_root> <client> <slug> --discard`. It prints
+   every commit reachable from the branch, the worktree's HEAD, its refs and
+   reflogs that is on neither the default branch nor any remote branch, and
+   every uncommitted change outside `.agent/`, then records `abandoned` (reason: discarded) and removes.
+   It is refused when the task's delivery is `approved` or `delivered`.
+   `--force` is gone and only points at `--discard`.
+5. Delete the remote branch once it is merged (by hand; close-out never
+   pushes).
+6. Confirm the T3 thread is archived, or the ephemeral cmux workspace closed,
+   for the task (herdr, rex: killed in step 3).
 7. Move the Linear issue to Done.
 
 Never close out a task Zach hasn't reviewed. An open task thread (T3) or
 an ephemeral workspace in the sidebar (cmux) means in-flight work — that
-invariant is the whole organizational scheme.
+invariant is the whole organizational scheme. `bin/fleet-reconcile.sh`
+(read-only: nothing in the ledger, inbox, worktrees, repositories, Rex or
+herdr sessions or GitHub changes; the backend state query may create and
+remove its own temp file under `$TMPDIR`) shows which tasks are ready: `next=close-out` means the host
+reports the pull request merged while the task is `in-review`.
 
 ## Maintaining this skill
 

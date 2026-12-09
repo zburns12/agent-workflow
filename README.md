@@ -129,7 +129,11 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   one-shot spec with assumptions list
 - `skills/dispatch/` — SKILL.md: dispatch, verify, and close-out procedures
 - `bin/` — deterministic scripts: `launch-worker.sh` (the only worker
-  launch path), `closeout.sh` (worktree/branch teardown),
+  launch path), `closeout.sh` (worktree/branch teardown only when the host, through
+  `gh`, reports the task's pull request merged with the branch's content;
+  records the merge in the ledger; `--discard` for work Zach throws away;
+  refuses on hooks or push / credential config added to the main checkout
+  unless `--accept-repo-config`; LYS-793),
   `announce-done.sh` (worker → orchestrator hand-off via marker file in
   `orchestrator/inbox/`), `codex-audit.sh` (cross-vendor review pass;
   verdict schema in `codex-audit.schema.json`), `dispatch.sh` (cmux
@@ -155,6 +159,18 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   a separate delivery field, an append-only event log, and atomic,
   lock-protected writes. No worker state and no approvals are stored;
   the header is the reference.
+- `bin/fleet-reconcile.sh` — read-only reconcile (LYS-793), run first in a
+  new or restarted orchestrator session: one line per open ledger record
+  with the ledger phase and owner, the worker state (`fleet-ctl.sh state`),
+  the worktree (present, commits ahead of the base, dirty), the branch on
+  the remote (`git ls-remote`, or unknown), inbox marker names, the pull
+  request from the host through `gh` (unknown when `gh` fails, never
+  "none"), one suggested next action and the Linear issue to check — it
+  does not read Linear (LYS-791). Also lists records whose worktree is
+  missing, fleet worktrees with no record, and Rex launch records with no
+  live session. Changes nothing in the ledger, the inbox, any worktree or
+  repository, any Rex or herdr session, or on GitHub; the backend state
+  query it calls may create and remove its own temp file under `$TMPDIR`.
 - `drivers/` — one file per control-plane backend (`t3code.sh`, `cmux.sh`,
   `herdr.sh`, `rex.sh`, `mock.sh`) behind the five-operation fleet driver contract
   defined in `drivers/_contract.sh` (spawn / prompt / state / output / kill,
@@ -320,7 +336,7 @@ orchestrator "check intake". It writes the spec (spec-writer skill), posts
 assumptions to the issue, launches the worker in an isolated worktree
 (`bin/launch-worker.sh` creates the T3 thread), verifies by reproducing
 gates itself, and closes out (`bin/closeout.sh`) only after Zach approves
-the diff. If any step stumbles, pin the exact working command into
+the diff and the host reports the pull request merged. If any step stumbles, pin the exact working command into
 `skills/dispatch/SKILL.md` so every future dispatch is deterministic.
 
 ## Phase 3 (later)

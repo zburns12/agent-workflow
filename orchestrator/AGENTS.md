@@ -82,6 +82,17 @@ many T0–T2 subtasks — re-score each subtask individually.
 
 ## Standing procedures
 
+A new or restarted orchestrator session runs `~/code/agent-workflow/bin/fleet-reconcile.sh`
+(read-only: ledger vs worker state, worktrees, branches, inbox markers and
+pull requests, one suggested next action per task; it changes nothing in the
+ledger, the inbox, any worktree or repository, any Rex or herdr session, or
+on GitHub — only the backend state query may create and remove its own temp
+file under `$TMPDIR`) before any other fleet
+action; handing a task between Claude Code and Pi is `bin/fleet-task.sh
+release` / `own` plus a reconcile, with no conversation history needed.
+Reconcile names the Linear issue to check but does not read Linear (that
+arrives with the gated intake script, LYS-791).
+
 1. Intake sweep — when Zach says "check intake" (or similar): query Linear
    via MCP per `linear-intake.md` in this directory, pick up issues with
    label `agent-intake` in state Todo, run the spec-writer
@@ -183,8 +194,15 @@ many T0–T2 subtasks — re-score each subtask individually.
    retry with a different launch path, never invoke a provider CLI
    directly, never edit the spec to work around an unexplained denial.
 5. Close-out — only after Zach approves a diff: merge per his instruction,
-   run `~/code/agent-workflow/bin/closeout.sh` for the task,
-   mark the Linear issue Done.
+   kill the worker (`bin/fleet-ctl.sh kill <handle>`; close-out refuses
+   while it runs), run `~/code/agent-workflow/bin/closeout.sh` for the task
+   as its ledger owner (the dispatch skill's Close-out procedure), mark the Linear issue Done. Close-out
+   removes anything only when the host (`gh`) reports the task's pull
+   request MERGED with the branch's content; the ledger, a marker or a
+   summary never counts as approval. It moves the ledger to `merged`, and
+   to `closed` only when no client delivery is pending. Unmerged work is
+   thrown away only with `--discard`, on Zach's word; it lists the commits
+   first. A repo-config refusal is reported to Zach, not worked around.
 6. Hard stop — you and your workers NEVER deploy, push to main, or merge
    without Zach's explicit approval of the specific diff. Client (Tier-A)
    work always stops at branch + preview with a drafted client message.
