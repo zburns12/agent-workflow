@@ -18,12 +18,14 @@
 #
 # blockinfo and retry (LYS-794) are rex only; every other backend answers
 # exit 3. blockinfo says WHY a worker is blocked: `human` (a permission
-# prompt, a question, a dialog, the folder-trust dialog), `transient` (a
-# provider error on the driver's list: rate limit / 429, overloaded / 529,
-# 502 / 503 / 504, connection reset or timeout), `unknown` (anything else,
-# including auth / 401 / 403, policy or guardrail refusals, quota and billing —
-# never retried), `none` (not blocked). The reason is a fixed token from
-# drivers/rex.sh, never the worker's text. `state` is unchanged.
+# prompt, a question, a dialog, the folder-trust dialog), `transient` (the
+# claude StopFailure record carries a transient class token — rate-limit,
+# overloaded, unavailable, network — that drivers/rex-status.sh decided from
+# the STRUCTURED error fields, never from text), `unknown` (anything else,
+# including auth / 401 / 403, policy or guardrail refusals, quota and billing,
+# and every record without a token, so Pi and codex blocks — never retried),
+# `none` (not blocked). The reason is a fixed token, never the worker's text.
+# `state` is unchanged.
 # retry sends ONE fixed continue turn (drivers/rex.sh REX_RETRY_TURN) to a
 # `transient` worker, in three steps: the driver's read-only check; the
 # ledger (bin/fleet-task.sh retried) counts the retry on the caller's open
@@ -33,6 +35,11 @@
 # counted. Any refusal is one `REFUSED:` line (kind and reason token), exit 1,
 # nothing sent. Nothing calls retry automatically, and past the bound the task
 # goes to Zach. `prompt` still refuses a blocked worker.
+# Residual risk: retry sends Enter. A permission prompt appearing in the
+# instant between the last check and the key can receive it; the checks make
+# that unlikely, not impossible (a retry only happens once the turn stopped on
+# an API error, with no tool call pending). A human block read right after the
+# key prints `WARNING:` and exits non-zero — check the session then.
 #
 # Exit codes are the contract's: 0 ok, 1 backend failure, 2 usage / bad
 # handle, 3 unsupported by this backend (reason on stderr — fall back to the

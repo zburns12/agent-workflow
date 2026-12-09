@@ -58,20 +58,31 @@
 #           Refused (exit 1, nothing sent) without this driver's launch record
 #           for the handle's session (see "Launch records").
 #   blockinfo (LYS-794) one line `kind=<human|transient|unknown|none>
-#           reason=<token>` from program_status (record kind and msg) and, for
-#           the folder-trust dialog, the screen: classify_block below, the
-#           pattern lists in REX_RETRY_PATTERNS. Read-only, no launch record
-#           needed (like state). The token is fixed text; the worker's msg never
-#           leaves the driver.
+#           reason=<token>` from program_status and, for the folder-trust
+#           dialog, the screen (classify_block below). `transient` only from
+#           the class token drivers/rex-status.sh puts at the START of its
+#           StopFailure record, decided from Claude Code's structured error
+#           fields; the list of transient tokens is REX_RETRY_TRANSIENT_CLASSES.
+#           Nothing is ever inferred from message text: no token (an older
+#           hook, Pi's own reports, codex) is `unknown`, so Pi blocks are never
+#           retried. Read-only, no launch record needed (like state).
 #   retry   (LYS-794) ONE fixed turn (REX_RETRY_TURN) to a worker whose kind is
-#           `transient` right now: launch record + pid as for prompt, then the
-#           kind is re-read, the turn pasted, the kind read AGAIN, and Enter
-#           pressed only if it is still transient. Anything else: one
-#           `REFUSED:` line naming kind and token, exit 1, nothing sent.
-#           `--check` does every check and sends nothing. Bounds (2 per task,
-#           FLEET_RETRY_MIN_WAIT) live in the ledger; bin/fleet-ctl.sh retry
-#           runs check -> ledger -> send. Never changes route, provider, key or
-#           model; takes no text from the caller.
+#           `transient` right now: launch record + pid as for prompt, the kind
+#           re-read, the turn pasted, then — as the last thing before the key —
+#           program_status read again, and Enter pressed only if the root
+#           record is still the SAME transient record (same fingerprint). Right
+#           after Enter the kind is read once more; a human block there prints
+#           a `WARNING:` line and exits 1. Refused (one `REFUSED:` line naming
+#           kind and token, exit 1, nothing sent) when anything else holds,
+#           including ANY record waiting on a human. `--check` does every check
+#           and sends nothing. Bounds (2 per task, FLEET_RETRY_MIN_WAIT) live in
+#           the ledger; bin/fleet-ctl.sh retry runs check -> ledger -> send.
+#           Never changes route, provider, key or model; takes no caller text.
+#           RESIDUAL RISK, accepted: a retry sends Enter. If a permission prompt
+#           appears in the instant between the last check and the key, that
+#           Enter can answer it. The checks make this unlikely, not impossible
+#           — and a retry is only attempted when the turn has already stopped
+#           on an API error, when no tool call is pending.
 #   kill    closes the WORKER'S BLOCK by id (`rex block close -s session:<id>
 #           block:<id>`), never the session wholesale: a block another client
 #           added to the session survives. The session is removed (`rex kill`)
@@ -497,63 +508,27 @@ print("member" if sys.argv[1] in ids else "absent", len(ids))
 }
 
 # ── block kind and bounded retry (LYS-794) ──
-# The ONE place the retry patterns live. Matched against the ROOT error
-# record's msg after normalising it (lowercased; every run of characters
-# outside a-z 0-9 — punctuation, `_`, tabs, newlines, NULs, non-ASCII —
-# becomes one space), case-insensitive, anchored on word boundaries. A
-# `never` match always wins over a `transient` one; no match, or a message over
-# 64 KiB, is `unknown`. Format: <class> <token> <regex>; the token is all that
-# ever leaves this driver (blockinfo's reason, the ledger event), never the
-# worker's text.
-REX_RETRY_PATTERNS=""
-read -r -d '' REX_RETRY_PATTERNS <<'PATTERNS' || true
-never     auth         \b(401|unauthori[sz]ed|authentication|invalid (x )?api key|invalid key|api key|oauth|token (expired|revoked|invalid)|log ?in)\b
-never     forbidden    \b(403|forbidden|permission denied|access denied|not allowed|authori[sz]ation)\b
-never     policy       \b(polic(y|ies)|guardrails?|refus(al|als|ed|es)|content filter(ed)?|safety|violat(e|es|ed|ion|ions))\b
-never     quota        \b(quotas?|credits?|usage limits?|spend(ing)? limits?|(daily|weekly|monthly) limits?)\b
-never     billing      \b(402|billing|payment|invoice|subscription)\b
-transient rate-limit   \b(429|rate limit(s|ed)?|too many requests)\b
-transient overloaded   \b(529|overloaded)\b
-transient unavailable  \b(502|503|504|bad gateway|service unavailable|temporarily unavailable|gateway time ?out|upstream (connect )?error)\b
-transient connection   \b(connection (reset|timed out|time ?out)|econnreset|etimedout|socket hang up|timed out|time ?out)\b
-PATTERNS
+# The ONE place the retry list lives: the transient CLASS TOKENS. Only
+# drivers/rex-status.sh's StopFailure record can carry one: state=error,
+# app=claude-code, msg STARTING with `class=<token> ` (or exactly
+# `class=<token>`). The hook decides the token from the event's structured
+# error fields, never from the assistant's text (its header lists the rules;
+# `other` = never retried). A message without the prefix — an older hook, Pi's
+# own reports, codex — is `unknown no-class`: nothing is guessed from text.
+REX_RETRY_TRANSIENT_CLASSES="rate-limit overloaded unavailable network"
 # The fixed turn `retry` sends — the only text it ever types. Never caller
 # text, never worker text; one line, so no bracketed-paste question arises.
 REX_RETRY_TURN="Continue from where you stopped."
 
-# classify_block — the block kind of the handle's worker, read-only. Sets
-# BI_KIND (human | transient | unknown | none) and BI_REASON (a fixed token):
-#   none      not blocked: reason working | done | dead
-#   human     any blocked record: permission | question | dialog (other
-#             kinds); the folder-trust dialog on screen: folder-trust (also
-#             when no hook has reported yet, so `state` says working)
-#   transient the root record is error (rex_map_state -> blocked), nothing is
-#             blocked, its msg matches a transient pattern and no never
-#             pattern, and the screen shows no trust dialog: the token
-#   unknown   any other blocked worker: a never token (auth forbidden policy
-#             quota billing), unmatched, no-message, too-long, ambiguous (more
-#             than one root record), unreadable, screen-unreadable
-# Exits 1 (like state) when rex fails.
-BI_KIND="" BI_REASON=""
-classify_block() {
-    local st out
-    BI_KIND=none BI_REASON=dead
-    locate
-    [[ "$PRESENT" == true && "$EXITED" != true ]] || return 0
-    read_status
-    [[ "$STATUS_GONE" != true ]] || return 0
-    st="$(rex_map_state true false "$ROOT_STATE" "$OTHER_STATES")"
-    BI_REASON="$st"
-    if [[ "$STATUS_AVAILABLE" != true ]]; then
-        BI_REASON=working; out="none working"
-    elif [[ "$st" == blocked ]]; then
-        out="$(python3 -c '
-import json, re, sys
-pats = []
-for line in sys.argv[1].splitlines():
-    if line.strip() and not line.startswith("#"):
-        cls, tok, rx = line.split(None, 2)
-        pats.append((cls, tok, re.compile(rx, re.IGNORECASE)))
+# classify_records — read program_status JSON from RX_OUT and print
+# `<kind> <reason> <fingerprint>` (fingerprint: sha256 of the root record,
+# or `-`). Pure on its input; the rules are in classify_block's comment.
+classify_records() {
+    python3 -c '
+import hashlib, json, re, sys
+transient = sys.argv[1].split()
+def out(kind, reason, fp="-"):
+    print(kind, reason, fp); sys.exit(0)
 def st(r):
     return re.sub(r"[^a-z]", "", str(r.get("state") or "").lower())[:16]
 try:
@@ -561,39 +536,68 @@ try:
 except Exception:
     recs = None
 if not isinstance(recs, list):
-    print("unknown unreadable"); sys.exit(0)
+    out("unknown", "unreadable")
 recs = [r for r in recs if isinstance(r, dict)]
-blocked = [r for r in recs if st(r) == "blocked"]
-if blocked:
-    k = str(blocked[0].get("kind") or "")
-    print("human " + (k if k in ("permission", "question") else "dialog")); sys.exit(0)
+# Any record waiting on a human — root or child, latest or not — decides.
+for r in recs:
+    k = str(r.get("kind") or "")
+    if st(r) == "blocked" or k in ("permission", "question"):
+        out("human", k if k in ("permission", "question") else "dialog")
+if any(str(r.get("kind") or "") == "auth" for r in recs):
+    out("unknown", "auth")
 roots = [r for r in recs if not r.get("id")]
+if len(roots) > 1:
+    out("unknown", "ambiguous")
 if len(roots) != 1 or st(roots[0]) != "error":
-    print("unknown " + ("ambiguous" if len(roots) > 1 else "unmatched")); sys.exit(0)
-k = str(roots[0].get("kind") or "")
-if k in ("permission", "question"):
-    print("human " + k); sys.exit(0)
-if k == "auth":
-    print("unknown auth"); sys.exit(0)
-msg = roots[0].get("msg")
-if not isinstance(msg, str) or not msg.strip():
-    print("unknown no-message"); sys.exit(0)
-if len(msg) > 65536:
-    print("unknown too-long"); sys.exit(0)
-text = " " + re.sub(r"[^a-z0-9]+", " ", msg.lower()) + " "
-for want in ("never", "transient"):
-    for cls, tok, rx in pats:
-        if cls == want and rx.search(text):
-            print(("unknown " if cls == "never" else "transient ") + tok); sys.exit(0)
-print("unknown unmatched")
-' "$REX_RETRY_PATTERNS" <<<"$RX_OUT" 2>/dev/null)" || out="unknown unreadable"
-    elif [[ "$st" == working ]]; then
-        out="none working"
+    out("unknown", "unmatched")
+root = roots[0]
+fp = hashlib.sha256(json.dumps(root, sort_keys=True).encode()).hexdigest()[:16]
+msg = root.get("msg")
+if root.get("app") != "claude-code" or not isinstance(msg, str):
+    out("unknown", "no-class", fp)
+m = re.match(r"class=([a-z][a-z-]{0,15})(?: |$)", msg)
+if not m:
+    out("unknown", "no-class", fp)
+tok = m.group(1)
+if tok in transient:
+    out("transient", tok, fp)
+out("unknown", "other" if tok == "other" else "unknown-class", fp)
+' "$REX_RETRY_TRANSIENT_CLASSES" <<<"$RX_OUT" 2>/dev/null
+}
+
+# classify_block — the block kind of the handle's worker, read-only. Sets
+# BI_KIND (human | transient | unknown | none), BI_REASON (a fixed token) and
+# BI_FP (the root record's fingerprint, for retry's last check):
+#   none      not blocked: reason working | done | dead
+#   human     ANY record that is blocked or of kind permission / question:
+#             permission | question | dialog; the folder-trust dialog on
+#             screen: folder-trust (also when no hook has reported yet, so
+#             `state` says working)
+#   transient the one root record is the hook's StopFailure record (error,
+#             app claude-code) whose msg starts with a transient class token,
+#             nothing waits on a human, and the screen shows no trust dialog
+#   unknown   any other blocked worker: other (the hook's never-retry class),
+#             no-class (no token: older hook, Pi, codex), unknown-class, auth,
+#             ambiguous, unmatched, unreadable, screen-unreadable
+# Exits 1 (like state) when rex fails.
+BI_KIND="" BI_REASON="" BI_FP=""
+classify_block() {
+    local st out
+    BI_KIND=none BI_REASON=dead BI_FP=-
+    locate
+    [[ "$PRESENT" == true && "$EXITED" != true ]] || return 0
+    read_status
+    [[ "$STATUS_GONE" != true ]] || return 0
+    st="$(rex_map_state true false "$ROOT_STATE" "$OTHER_STATES")"
+    if [[ "$STATUS_AVAILABLE" != true ]]; then
+        out="none working -"
+    elif [[ "$st" == blocked ]]; then
+        out="$(classify_records)" || out="unknown unreadable -"
     else
-        out="none $st"
+        out="none $st -"
     fi
-    [[ "$out" =~ ^(human|transient|unknown|none)\ [a-z][a-z0-9-]{0,31}$ ]] || out="unknown unreadable"
-    BI_KIND="${out%% *}" BI_REASON="${out#* }"
+    [[ "$out" =~ ^(human|transient|unknown|none)\ [a-z][a-z0-9-]{0,31}\ (-|[0-9a-f]{16})$ ]] || out="unknown unreadable -"
+    read -r BI_KIND BI_REASON BI_FP <<<"$out"
     # Claude's folder-trust dialog comes before any hook can report, so it is
     # read from the screen: it makes the worker `human` whatever the records
     # say. A transient candidate whose screen cannot be read is not retried.
@@ -784,16 +788,22 @@ import json, sys
 sys.stdout.write(json.dumps({"session_id": sys.argv[1], "block_id": sys.argv[2],
                              "event": {"type": "paste", "payload": {"text": sys.argv[3]}}}))
 ' "session:$SID" "block:$BID" "$REX_RETRY_TURN" > "$REQ_FILE" || { echo "error: rex retry: could not encode the turn; nothing was sent" >&2; exit 1; }
+    PRE_FP="$BI_FP" PRE_REASON="$BI_REASON"
     rx_in "$REQ_FILE" api call block.event -
     if [[ $RX_RC -ne 0 ]]; then
         echo "error: rex retry: the paste failed (exit $RX_RC): ${RX_ERR:-$RX_OUT}" >&2
         exit 1
     fi
-    # Enter submits whatever has focus: read the kind once more after the
-    # paste, and never press it unless the worker is still transient.
-    classify_block
-    if [[ "$BI_KIND" != transient ]]; then
-        echo "error: rex retry: the worker changed to kind=$BI_KIND reason=$BI_REASON after the fixed turn was pasted; Enter was NOT pressed. The pasted text may sit in the input box — clear it in the Rex session (ctrl+c in claude)." >&2
+    # The last read, the last thing before the key: Enter submits whatever
+    # has focus, so it is pressed only if the root record is still the SAME
+    # transient record (same fingerprint: id, state, app, msg and class).
+    # Residual, accepted (header): a prompt appearing after this read and
+    # before the key would receive the Enter.
+    block_call program_status
+    LAST="unread"
+    if [[ $RX_RC -eq 0 ]]; then LAST="$(classify_records)" || LAST="unreadable"; fi
+    if [[ "$LAST" != "transient $PRE_REASON $PRE_FP" ]]; then
+        echo "error: rex retry: the worker's status changed after the fixed turn was pasted (now: ${LAST%% *}); Enter was NOT pressed. The pasted text may sit in the input box — clear it in the Rex session (ctrl+c in claude)." >&2
         exit 1
     fi
     rx send-key -s "session:$SID" -b "block:$BID" enter
@@ -801,6 +811,14 @@ sys.stdout.write(json.dumps({"session_id": sys.argv[1], "block_id": sys.argv[2],
         echo "error: rex retry: the turn was pasted but Enter failed (exit $RX_RC): $RX_ERR — press Enter in the Rex session" >&2
         exit 1
     fi
+    # Read once more right after the key: a prompt that appeared during the
+    # retry may have taken the Enter.
+    classify_block
+    if [[ "$BI_KIND" == human ]]; then
+        echo "WARNING: rex retry: a prompt appeared during the retry (kind=human reason=$BI_REASON) — the Enter may have answered it. Check the Rex session now." >&2
+        exit 1
+    fi
+    BI_REASON="$PRE_REASON"
     echo "rex retry: sent the fixed turn to rex:$HID (reason $BI_REASON)"
     exit 0
     ;;

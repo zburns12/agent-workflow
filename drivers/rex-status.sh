@@ -24,7 +24,21 @@
 #                               `working` when background_tasks is non-empty (the
 #                               session is paused waiting for its own work, not done)
 #   rex-status.sh stop-failure  StopFailure (API error ended the turn) -> error,
-#                               msg = the error type and text
+#                               msg = `class=<token> ` + the error type and text
+#
+# The class token (LYS-794 FOLLOWUP-1) is decided from the event's STRUCTURED
+# fields only — `error` (Claude Code's error type) and `error_details` — never
+# from last_assistant_message, and it sits at the very START of the message so
+# the 200-character cut can never remove it. drivers/rex.sh retries only on a
+# transient token. Tokens: rate-limit (type rate_limit), overloaded (type
+# overloaded / overloaded_error, or server_error with status 529), unavailable
+# (server_error with 502 / 503 / 504), network (a connection / timeout type),
+# and `other` for everything else: either field missing, empty or not a
+# string; an unknown type; a 4xx/5xx status in the details that disagrees with
+# the type (e.g. rate_limit with 401 / 403); or details naming quota, credit,
+# billing, payment, subscription, an account limit, usage / spend limits,
+# policy, guardrail, moderation, safety, a refusal, authentication, an API
+# key, permission or forbidden. Never-retry signals win over transient ones.
 #
 # Where the bytes go. A hook runs WITHOUT a controlling terminal and with its
 # stdout captured by Claude Code (stdout is even read back as context for some
@@ -131,9 +145,40 @@ elif mode == "stop":
         last = str(ev.get("last_assistant_message") or "").strip().splitlines()
         state, msg = "done", clean(last[0] if last else "Turn finished")
 elif mode == "stop-failure":
+    import re
+    def error_class(etype, details):
+        if not isinstance(etype, str) or not isinstance(details, str):
+            return "other"
+        t = re.sub(r"[^a-z0-9]+", "_", etype.lower()).strip("_")
+        d = " " + re.sub(r"[^a-z0-9]+", " ", details.lower()) + " "
+        if not t or not d.strip():
+            return "other"
+        never = (r"\b(quotas?|credits?|billing|payments?|invoices?|subscriptions?|accounts?|usage limits?|"
+                 r"spend(ing)? limits?|polic(y|ies)|guardrails?|moderat(ion|ed)|content filter(ed)?|safety|"
+                 r"refus(al|als|ed|es)|unauthori[sz]ed|authentication|authori[sz]ation|api key|permissions?|forbidden)\b")
+        if re.search(never, d):
+            return "other"
+        statuses = set(re.findall(r"\b[45][0-9][0-9]\b", d))
+        network = ("connection_error", "api_connection_error", "network_error", "timeout", "api_timeout", "request_timeout")
+        if t == "rate_limit":
+            tok, allowed = "rate-limit", {"429"}
+        elif t in ("overloaded", "overloaded_error"):
+            tok, allowed = "overloaded", {"529"}
+        elif t in network:
+            tok, allowed = "network", {"408", "504"}
+        elif t == "server_error":
+            if statuses == {"529"}:
+                return "overloaded"
+            if statuses and statuses <= {"502", "503", "504"}:
+                return "unavailable"
+            return "other"
+        else:
+            return "other"
+        return tok if statuses <= allowed else "other"
+    klass = error_class(ev.get("error"), ev.get("error_details"))
     err = clean(ev.get("error") or "unknown", 40)
     detail = clean(ev.get("last_assistant_message") or ev.get("error_details") or "", 150)
-    state, msg = "error", ("API error " + err + (": " + detail if detail else ""))
+    state, msg = "error", ("class=" + klass + " API error " + err + (": " + detail if detail else ""))
 if state:
     print(state, kind, b64(msg))
 ' "$mode" 2>/dev/null)"

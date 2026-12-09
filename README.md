@@ -137,8 +137,11 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   kill on a launched worker, by handle; rex only: `fleet-ctl.sh blockinfo`
   says why a worker is blocked — `kind=human|transient|unknown|none` plus a
   fixed reason token — and `fleet-ctl.sh retry` sends one fixed continue turn
-  to a `transient` one (rate limit / 429, overloaded / 529, 502 / 503 / 504,
-  connection reset or timeout; never auth, 403, policy, quota or billing),
+  to a `transient` one (a class token the claude status hook derives from the
+  structured error fields: rate-limit, overloaded, unavailable, network; never
+  auth, 403, policy, quota or billing, never Pi or codex; a retry sends Enter,
+  so a prompt appearing in that instant could take it — unlikely, not
+  impossible),
   bounded in the task ledger to 2 per task, `FLEET_RETRY_MIN_WAIT` (60 s)
   apart; past that the task goes to Zach), `fleet-selftest.sh` (mock-backend
   proof of the driver seam, the t3code and herdr state mappings, the t3code

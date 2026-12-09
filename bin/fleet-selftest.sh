@@ -1789,7 +1789,7 @@ expect_hook "Stop" "b'\\x1b]7501;state=done:app=claude-code:msg=$(b64 'READY now
 expect_hook "Stop with background tasks" "b'\\x1b]7501;state=working:app=claude-code:msg=$(b64 'Waiting on 2 background task(s)')\\x1b\\\\'" \
     stop '{"last_assistant_message":"later","background_tasks":[{"id":"a"},{"id":"b"}]}'
 expect_hook "Stop without a message" "b'\\x1b]7501;state=done:app=claude-code:msg=$(b64 'Turn finished')\\x1b\\\\'" stop '{}'
-expect_hook "StopFailure" "b'\\x1b]7501;state=error:app=claude-code:msg=$(b64 'API error rate_limit: API Error: Rate limit reached')\\x1b\\\\'" \
+expect_hook "StopFailure" "b'\\x1b]7501;state=error:app=claude-code:msg=$(b64 'class=other API error rate_limit: API Error: Rate limit reached')\\x1b\\\\'" \
     stop-failure '{"error":"rate_limit","last_assistant_message":"API Error: Rate limit reached"}'
 expect_hook "control and bidi characters stripped" "b'\\x1b]7501;state=blocked:kind=permission:app=claude-code:msg=$(b64 'Permission needed: a ]0;x b c')\\x1b\\\\'" \
     permission '{"tool_name":"a\u001b]0;x\u0007 b‮ c"}'
@@ -6357,7 +6357,7 @@ SID30="30303030-3030-4030-8030-303030303030" BID30="31313131-3131-4131-8131-3131
 H30="rex:$SID30/$BID30/4242"
 OWN30="block:33333333-3333-4333-8333-333333333333" OTH30="block:44444444-4444-4444-8444-444444444444"
 TURN30="Continue from where you stopped."
-M429='API error rate_limit: 429 Too Many Requests'
+M429='class=rate-limit API error rate_limit: 429 Too Many Requests'
 # world30 RECORDS_JSON [SCREEN] [exited] — reset the fake: one live session for H30.
 world30() {
     rm -f "${RS30:?}/events" "${RS30:?}/flip.json" "${RS30:?}/ps-count"
@@ -6452,26 +6452,25 @@ refuse30() {   # refuse30 LABEL RECORDS WANT-KIND WANT-REASON [SCREEN] [exited]
 refuse30 permission "$(rec30 blocked permission)" human permission
 refuse30 question "$(rec30 blocked question)" human question
 refuse30 dialog "$(rec30 blocked)" human dialog
-refuse30 "blocked child + 429 root" "[{\"state\": \"error\", \"msg\": \"$M429\"}, {\"id\": \"build\", \"state\": \"blocked\", \"kind\": \"question\"}]" human question
+refuse30 "blocked child + 429 root" "[{\"state\": \"error\", \"app\": \"claude-code\", \"msg\": \"$M429\"}, {\"id\": \"build\", \"state\": \"blocked\", \"kind\": \"question\"}]" human question
 refuse30 folder-trust '[]' human folder-trust $'Quick safety check: Is this a project you created or one you trust?\n Yes, I trust this folder'
 refuse30 "folder-trust over a 429" "$(err30 "$M429")" human folder-trust 'Do you trust the files in this folder?'
-refuse30 401 "$(err30 'API error authentication_failed: 401 Invalid API key')" unknown auth
 refuse30 "auth kind" "$(err30 "$M429" auth)" unknown auth
-refuse30 403 "$(err30 'API error: HTTP 403 Forbidden')" unknown forbidden
-refuse30 policy "$(err30 'API error invalid_request: Output blocked by content filtering policy')" unknown policy
-refuse30 guardrail "$(err30 'Request refused by a guardrail')" unknown policy
-refuse30 quota "$(err30 'You exceeded your current quota, please check your plan')" unknown quota
-refuse30 billing "$(err30 'API error billing_error: payment required')" unknown billing
-refuse30 unmatched "$(err30 'API error unknown: something odd happened')" unknown unmatched
-refuse30 "500 is not on the list" "$(err30 'API error server_error: 500 Internal Server Error')" unknown unmatched
-refuse30 "both lists" "$(err30 'API error rate_limit: 429 — see the usage policy')" unknown policy
-refuse30 "both lists, 503 + 401" "$(err30 '503 Service Unavailable then 401 Unauthorized')" unknown auth
-refuse30 no-message "$(err30 '')" unknown no-message
+refuse30 "hook class other" "$(err30 'class=other API error authentication_failed: 401 Invalid API key')" unknown other
+refuse30 "old hook, no token" "$(err30 'API error rate_limit: 429 Too Many Requests')" unknown no-class
+refuse30 "token not at the start" "$(err30 'API error class=rate-limit 429')" unknown no-class
+refuse30 "token not followed by a space" "$(err30 'class=rate-limit;429')" unknown no-class
+refuse30 "unknown token" "$(err30 'class=rate-limitx 429')" unknown unknown-class
+refuse30 "Pi's own report with a token" "[{\"state\": \"error\", \"app\": \"pi\", \"msg\": \"$M429\"}]" unknown no-class
+refuse30 "no app" "[{\"state\": \"error\", \"msg\": \"$M429\"}]" unknown no-class
+refuse30 no-message "$(err30 '')" unknown no-class
+refuse30 "a child of kind permission (not blocked) over a 429" "[{\"state\": \"error\", \"app\": \"claude-code\", \"msg\": \"$M429\"}, {\"id\": \"t\", \"state\": \"working\", \"kind\": \"permission\"}]" human permission
+refuse30 "an old blocked question beside a 429" "[{\"state\": \"error\", \"app\": \"claude-code\", \"msg\": \"$M429\"}, {\"id\": \"a\", \"state\": \"done\"}, {\"id\": \"q\", \"state\": \"blocked\", \"kind\": \"question\"}]" human question
 refuse30 working '[{"state": "working"}]' none working
 refuse30 "no record" '[]' none working
-refuse30 'done' '[{"state": "done", "msg": "429 rate limit"}]' none 'done'
+refuse30 'done' '[{"state": "done", "msg": "class=rate-limit 429"}]' none 'done'
 refuse30 dead "$(err30 "$M429")" none dead "" exited
-ok "refused with one REFUSED: line (kind + token), nothing sent, ledger untouched: permission, question, other dialog, a blocked child over a 429, folder-trust (alone and over a 429), 401, auth kind, 403, policy, guardrail, quota, billing, unmatched, 500, both lists (never wins), no message, working, no record, done, dead"
+ok "refused with one REFUSED: line (kind + token), nothing sent, ledger untouched: permission, question, other dialog, a blocked child over a 429, folder-trust (alone and over a 429), auth kind, the hook's class=other, no token (old hook), a token not at the start / not followed by a space / unknown, Pi's own record and a record with no app carrying a token, no message, ANY record of a human-wait kind beside a 429 (a non-blocked permission child, an older blocked question), working, no record, done, dead"
 
 # c. Hostile status text cannot change blockinfo's shape, reach the ledger
 # except as a token, or be part of the turn.
@@ -6494,12 +6493,12 @@ hostile30() {   # hostile30 LABEL RECORDS WANT-LINE SEND(yes|no)
     fi
 }
 # shellcheck disable=SC2016  # literal hostile text, never expanded
-hostile30 metachar "$(err30 '429 $(touch '"$WORK"'/pwned30) `touch '"$WORK"'/pwned30`; echo evil | cat > /dev/null & Too Many')" "kind=transient reason=rate-limit" yes
-hostile30 newline-tab-control "$(err30 $'429 Too Many\nkind=human reason=evil\tx\x01y')" "kind=transient reason=rate-limit" yes
-hostile30 embedded-nul "$(python3 -c 'import json; print(json.dumps([{"state": "error", "msg": "429 Too Many\u0000kind=human reason=evil\n\t"}]))')" "kind=transient reason=rate-limit" yes
-hostile30 very-long "$(err30 "$(python3 -c 'print("429 Too Many " + "A" * 70000)')")" "kind=unknown reason=too-long" no
-hostile30 never-pattern-far-in "$(err30 "$(python3 -c 'print("429 Too Many " + "x " * 30000 + "401 Unauthorized")')")" "kind=unknown reason=auth" no
-ok "hostile status text (shell metacharacters, newline, tab, a control byte, an embedded NUL, 70 KB, a never pattern 60 KB in): blockinfo stays one line of the contract shape, nothing is executed, the turn is the constant, the ledger holds only the token"
+hostile30 metachar "$(err30 'class=rate-limit 429 $(touch '"$WORK"'/pwned30) `touch '"$WORK"'/pwned30`; echo evil | cat > /dev/null & Too Many')" "kind=transient reason=rate-limit" yes
+hostile30 newline-tab-control "$(err30 $'class=rate-limit 429 Too Many\nkind=human reason=evil\tx\x01y')" "kind=transient reason=rate-limit" yes
+hostile30 embedded-nul "$(python3 -c 'import json; print(json.dumps([{"state": "error", "app": "claude-code", "msg": "class=rate-limit Too Many\u0000kind=human reason=evil\n\t"}]))')" "kind=transient reason=rate-limit" yes
+hostile30 very-long "$(err30 "$(python3 -c 'print("class=rate-limit Too Many " + "A" * 70000)')")" "kind=transient reason=rate-limit" yes
+hostile30 token-after-text "$(err30 $'Too Many evil\nclass=rate-limit 429')" "kind=unknown reason=no-class" no
+ok "hostile status text after the token (shell metacharacters, newline, tab, a control byte, an embedded NUL, 70 KB) and a token after a newline: blockinfo stays one line of the contract shape, nothing is executed, the turn is the constant, the ledger holds only the token"
 
 # d. The state changing between the check and the send sends no turn; a change
 # after the paste never presses Enter. The ledger count stays (written first).
@@ -6518,7 +6517,16 @@ race30() {   # race30 LABEL AT RECORDS WANT-EVENTS
 race30 "flip to working before the send" 2 '[{"state": "working"}]' 0
 race30 "flip to a permission prompt before the send" 2 "$(rec30 blocked permission)" 0
 race30 "flip to a permission prompt after the paste" 3 "$(rec30 blocked permission)" 1
-ok "state flips between check and send (to working, to a permission prompt): no turn sent; a flip after the paste: Enter never pressed, and reported; the retry stays counted and the failure is reported"
+race30 "flip to ANOTHER transient record after the paste" 3 "$(err30 'class=overloaded API error overloaded_error: 529')" 1
+race30 "the same class, a new record, after the paste" 3 "$(err30 'class=rate-limit API error rate_limit: 429 again')" 1
+# A prompt read right after the key: WARNING, exit 1, the retry stays counted.
+rmtasks30; task30 r30 dispatched "$OWN30" "$H30"; world30 "$(err30 "$M429")"
+printf '{"at": 4, "records": %s}\n' "$(rec30 blocked permission)" > "$RS30/flip.json"
+rc=0; fc30 -- retry "$H30" >"$O30/out" 2>"$O30/err" || rc=$?
+{ [[ $rc -eq 1 && "$(sent30)" == 2 && "$(retry30 r30)" == 1\ * ]] && grep -q '"key": "enter"' "$RS30/events" \
+    && grep -q '^WARNING: rex retry: a prompt appeared during the retry (kind=human reason=permission)' "$O30/err" \
+    && grep -q 'stays counted' "$O30/err"; } || fail "30d: a prompt after the key -> exit $rc, $(sent30) events: $(cat "$O30/err")"
+ok "state flips between check and send (to working, to a permission prompt): no turn sent; after the paste (a prompt, another transient record, the same class in a new record): Enter never pressed, and reported; a prompt read right after the key: WARNING: line, exit 1; the retry stays counted and the failure is reported every time"
 
 # e. Bounds and ownership, all in the ledger.
 rmtasks30; task30 r30 dispatched "$OWN30" "$H30"; world30 "$(err30 "$M429")"
@@ -6582,17 +6590,58 @@ rc=0; env FLEET_TASK_DIR="$T30" FLEET_ACTOR_KIND=human REX_BLOCK="$OWN30" "$SB30
 [[ $rc -eq 2 ]] || fail "30f: fleet-task.sh retried with a non-token reason -> exit $rc"
 ok "retry takes no text (an extra argument -> usage, exit 2); blockinfo and retry on t3code, cmux, herdr, mock -> exit 3 'unsupported:' without reaching the driver; the ledger refuses a reason that is not a token"
 
-# g. The pattern lists live in one place in the driver; the docs name the operations.
-[[ "$(grep -c '^REX_RETRY_PATTERNS=' "$KIT_ROOT/drivers/rex.sh")" == 1 && "$(grep -c '^transient ' "$KIT_ROOT/drivers/rex.sh")" == 4 \
-    && "$(grep -c '^never ' "$KIT_ROOT/drivers/rex.sh")" == 5 ]] || fail "30g: the retry patterns are not one block in drivers/rex.sh"
-dup30="$(grep -l 'too many requests' "$KIT_ROOT"/bin/*.sh "$KIT_ROOT"/drivers/*.sh | grep -v -e '/fleet-selftest.sh$' -e '/rex.sh$' || true)"
-if [[ -n "$dup30" ]]; then
-    fail "30g: a retry pattern is duplicated outside drivers/rex.sh"
-fi
-for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/README.md"; do
+# h. End to end, hook -> record -> blockinfo: the class comes from the
+# structured fields (`error`, `error_details`), never from the assistant's text,
+# sits at the start whatever the length, and never-retry signals win.
+# hook30 LABEL TYPE DETAILS ASSISTANT WANT-CLASS WANT-BLOCKINFO
+#   DETAILS: text, or @missing / @object; ASSISTANT: text, or @long (5000 chars + text)
+hook30() {
+    local json msg
+    json="$(python3 -c '
+import json, sys
+t, d, a = sys.argv[1:4]
+ev = {"hook_event_name": "StopFailure", "error": t}
+if d == "@object":
+    ev["error_details"] = {"status": 429}
+elif d != "@missing":
+    ev["error_details"] = d
+ev["last_assistant_message"] = ("y" * 5000 + " HTTP 503") if a == "@long" else a
+print(json.dumps(ev))' "$2" "$3" "$4")"
+    msg="$(python3 -c '
+import ast, base64, sys
+raw = ast.literal_eval(sys.argv[1])
+pre = b"\x1b]7501;state=error:app=claude-code:msg="
+assert raw.startswith(pre) and raw.endswith(b"\x1b\\"), raw[:80]
+print(base64.b64decode(raw[len(pre):-2]).decode())' "$(hookrun stop-failure "$json" | sed -n 1p)")" || fail "30h $1: the hook wrote no error record"
+    [[ "$msg" == "class=$5 "* ]] || fail "30h $1: hook msg '$msg', want class=$5 at the start"
+    world30 "$(err30 "$msg")"
+    [[ "$(fc30 -- blockinfo "$H30" 2>/dev/null)" == "$6" ]] || fail "30h $1: blockinfo $(fc30 -- blockinfo "$H30" 2>&1), want $6"
+}
+hook30 "429, the assistant mentions 503" rate_limit '429 Too Many Requests' 'The upstream said HTTP 503' rate-limit "kind=transient reason=rate-limit"
+hook30 "403, the assistant mentions 503" invalid_request '403 Forbidden' 'The server said HTTP 503 Service Unavailable, retry later' other "kind=unknown reason=other"
+hook30 "429 with an account quota past the old cut" rate_limit '429 Too Many Requests: you exceeded your account quota' "$(python3 -c 'print("Working on it. " * 20)')" other "kind=unknown reason=other"
+hook30 "rate_limit type with a 401 status" rate_limit '401 Unauthorized' 'Rate limited, retrying' other "kind=unknown reason=other"
+hook30 "rate_limit, details missing" rate_limit @missing 'API Error: Rate limit reached' other "kind=unknown reason=other"
+hook30 "rate_limit, details not a string" rate_limit @object 'API Error: Rate limit reached' other "kind=unknown reason=other"
+hook30 "server_error 503" server_error '503 Service Unavailable' 'x' unavailable "kind=transient reason=unavailable"
+hook30 "server_error 500" server_error '500 Internal Server Error' 'HTTP 503 rate limit' other "kind=unknown reason=other"
+hook30 "server_error 502 + moderation" server_error '502 Bad Gateway from the moderation service' 'x' other "kind=unknown reason=other"
+hook30 "overloaded_error 529" overloaded_error '529 Overloaded' 'x' overloaded "kind=transient reason=overloaded"
+hook30 "api_timeout" api_timeout 'Request timed out' 'x' network "kind=transient reason=network"
+hook30 "billing type" billing_error '429 credit balance too low' 'x' other "kind=unknown reason=other"
+hook30 "429 with a 5000-char assistant message" rate_limit '429' @long rate-limit "kind=transient reason=rate-limit"
+ok "hook -> blockinfo end to end: the class comes from error + error_details only (a 503 in the assistant's text never makes a 403 or 500 transient), quota / account / credit / moderation / billing and type-status disagreement are class=other, missing or non-string details are other, 503 -> unavailable, 529 -> overloaded, timeout -> network, and the token survives a 5000-char message at the start"
+
+# g. The transient list is one line of tokens in the driver; no text patterns
+# remain; the docs name the operations and the residual risk.
+{ [[ "$(grep -c '^REX_RETRY_TRANSIENT_CLASSES="rate-limit overloaded unavailable network"$' "$KIT_ROOT/drivers/rex.sh")" == 1 ]] \
+    && ! grep -q 'REX_RETRY_PATTERNS\|too many requests' "$KIT_ROOT/drivers/rex.sh"; } || fail "30g: the transient class list is not one token line in drivers/rex.sh"
+for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/README.md" "$KIT_ROOT/drivers/rex.sh" "$KIT_ROOT/bin/fleet-ctl.sh"; do
     [[ -f "$f" ]] || continue     # section 14's nested kit copy has no README.md
-    { grep -q 'fleet-ctl.sh blockinfo' "$f" && grep -q 'fleet-ctl.sh retry' "$f"; } || fail "30g: $f does not document blockinfo / retry"
+    tr -s ' \n#' '   ' < "$f" > "$O30/doc"
+    { grep -q 'blockinfo' "$O30/doc" && grep -q 'retry' "$O30/doc" && grep -q 'unlikely, not impossible' "$O30/doc"; } \
+        || fail "30g: $f does not document blockinfo / retry and the residual risk"
 done
-ok "the transient / never-retry lists are one block in drivers/rex.sh; the skill and README document blockinfo and retry"
+ok "the transient list is one token line in drivers/rex.sh, with no text patterns left; the skill, README, driver header and fleet-ctl header document blockinfo, retry and the residual Enter risk"
 
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection, task ledger, push restrictions, bounded retry) verified" >&2

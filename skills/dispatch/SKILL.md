@@ -343,13 +343,16 @@ scripts so they cannot drift.
      For a rex worker that reads `blocked`, `bin/fleet-ctl.sh blockinfo
      <handle>` says why, as one line `kind=<k> reason=<token>`: `human` (a
      permission prompt, a question, a dialog, the folder-trust dialog —
-     answer it in the Rex session or ask Zach), `transient` (a provider
-     error on the driver's list: rate limit / 429, overloaded / 529, 502,
-     503, 504, connection reset or timeout), `unknown` (anything else), `none`
-     (not blocked). NEVER retried, always `unknown`: authentication / 401 /
-     invalid key, 403 / forbidden, policy or guardrail refusals, quota,
-     credits and billing, a message matching nothing, and one matching both
-     lists. The reason is a fixed token, never the worker's text. Only for
+     answer it in the Rex session or ask Zach), `transient` (claude's
+     StopFailure record carries a class token — `rate-limit`, `overloaded`,
+     `unavailable`, `network` — that the status hook decided from the
+     structured error fields, never from the assistant's text), `unknown`
+     (anything else), `none` (not blocked). NEVER retried, always `unknown`:
+     authentication / 401 / invalid key, 403 / forbidden, policy, guardrail
+     or moderation refusals, quota, credits, billing and account limits, a
+     500, any disagreement between the error type and its status, and every
+     record with no class token — so Pi and codex blocks are never retried.
+     The reason is a fixed token, never the worker's text. Only for
      `transient`, you may run `bin/fleet-ctl.sh retry <handle>` (never
      automatically, no text of your own): it sends ONE fixed continue turn,
      re-reading the kind right before the send, and only for a worker on an
@@ -358,7 +361,13 @@ scripts so they cannot drift.
      BEFORE the send (a failed send stays counted). Any refusal is one
      `REFUSED:` line naming kind and token; nothing is sent. Past the bound,
      or for any `human` / `unknown` block, report the task to Zach.
-     `prompt` still refuses a blocked worker. Other backends answer exit 3.
+     Residual risk: a retry sends Enter; if a permission prompt appears in
+     the instant between the last check and the key, that Enter can answer
+     it. The checks make this unlikely, not impossible (a retry only runs
+     once the turn has stopped on an API error, with no tool call pending).
+     If `retry` prints `WARNING:` a prompt appeared during it — check the
+     session at once. `prompt` still refuses a blocked worker. Other
+     backends answer exit 3.
      Exit 3 means the backend
      does not support that operation yet — read it by hand instead: cmux
      `state` is unsupported, so `cmux read-screen` the pane and read what
