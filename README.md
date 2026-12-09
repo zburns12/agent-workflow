@@ -156,11 +156,14 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   lock-protected writes. No worker state and no approvals are stored;
   the header is the reference.
 - `bin/fleet-watch.sh` — the completion watch (LYS-792): after every
-  dispatch the orchestrator starts it; it polls the caller's open ledger
-  tasks (`fleet-ctl.sh state` + the inbox marker's file name, read-only)
-  and exits on the first `done` / `blocked` / `dead` / marker with one line
+  dispatch the orchestrator starts it; it polls the caller's ledger tasks
+  in phase `dispatched` / `follow-up` (the inbox marker's file name, then a
+  time-bounded `fleet-ctl.sh state`; read-only) and exits after the first
+  pass with a `done` / `blocked` / `dead` / marker, one line per such task
   `fleet-event <task> state=<…> marker=<finished|gates-failed|none> issue=<LYS-n>`
-  (or `fleet-event timeout`, default 4 h; `--once` for one pass). Claude
+  (or `fleet-event timeout`, default 4 h; `--once` for one pass). Picking
+  an event up = `fleet-task.sh phase <task> verifying`; a follow-up =
+  `phase <task> follow-up`, which re-arms the watch. Claude
   Code runs it as a background task; Pi uses `--notify-block`, which also
   pastes the line into the owner's Rex block without Enter. The event is a
   claim that triggers only the verify procedure for a ledger task the

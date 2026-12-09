@@ -368,15 +368,23 @@ Completion hand-off: workers' specs include a final step calling
 `~/code/agent-workflow/bin/announce-done.sh {client}/{slug} [finished|gates-failed]`,
 which always drops a marker file in
 `~/code/agent-workflow/orchestrator/inbox/`. **After every dispatch, start
-`bin/fleet-watch.sh`** (LYS-792): it watches your open ledger tasks (owner =
-your `REX_BLOCK`, or `--owner`; `--task {client}/{slug}` for one) through
-`bin/fleet-ctl.sh state` and the inbox, and exits on the first one that is
-`done`, `blocked` or `dead` or has a marker, printing ONE line
+`bin/fleet-watch.sh`** (LYS-792): it watches your ledger tasks in phase
+`dispatched` or `follow-up` (owner = your `REX_BLOCK`, or `--owner`;
+`--task {client}/{slug}` for one) through the inbox and a time-bounded
+`bin/fleet-ctl.sh state`, and exits after the first pass in which any of
+them is `done`, `blocked` or `dead` or has a marker, printing one line per
+such task:
 `fleet-event <client>/<slug> state=<working|blocked|done|dead|unknown> marker=<finished|gates-failed|none> issue=<LYS-n>`
 (or `fleet-event timeout` after `--max-wait`, default 4 h). Claude Code: run
 it as a background task — its exit re-invokes you; Pi: run it in the
-background with `--notify-block`, which also pastes that line into your own
-Rex block as text, never pressing Enter. Restart it after each verify pass.
+background with `--notify-block`, which also pastes the line(s) into your own
+Rex block as text, never pressing Enter. Picking an event up means
+`bin/fleet-task.sh phase <task> verifying` first — that takes the task out
+of the watch, so a worker that still reads `done` does not fire again;
+sending a follow-up means `phase <task> follow-up`, which re-arms the watch
+for it. Restart the watcher after each verify pass. A marker whose name two
+open ledger tasks share (`acme/api--fix`, `acme--api/fix`) is ignored with a
+`warn:` line: resolve that one by hand.
 Tasks launched without `--issue` are not in the ledger and are not watched:
 sweep the inbox for those (also at the start of every verify pass and
 whenever Zach nudges you), and thread status (T3) or an idle pane (cmux) is

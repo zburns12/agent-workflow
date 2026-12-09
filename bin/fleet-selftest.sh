@@ -6347,9 +6347,14 @@ with open(os.path.join(D, "calls"), "a") as fh:
 a = full[1:] if full[:1] == ["--autostart=false"] else full
 if a[:1] == ["-S"]:
     a = a[2:]
-if a[:2] == ["block", "call"]:
-    os.execv(os.environ["REX28_WORKER_REX"], [os.environ["REX28_WORKER_REX"]] + full)
 owners = [l.split() for l in open(os.path.join(D, "owners")).read().splitlines() if l.strip()]
+if a[:2] == ["block", "call"]:
+    s = a[a.index("-s") + 1] if "-s" in a else None
+    if a[-1:] == ["modes"] and any(s == o[0] for o in owners):
+        print(json.dumps({"screen": "primary", "modes": [{"name": "bracketed_paste", "number": 2004,
+                          "set": not os.path.exists(os.path.join(D, "no-bracketed"))}]}))
+        sys.exit(0)
+    os.execv(os.environ["REX28_WORKER_REX"], [os.environ["REX28_WORKER_REX"]] + full)
 if a[:2] == ["block", "ls"] and len(a) == 5 and a[2] == "-s" and a[4] == "--json":
     t = a[3]
     if os.path.exists(os.path.join(D, "ls-fails")):
@@ -6398,16 +6403,17 @@ st = json.load(open(f)); st["sessions"][sid].update(json.loads(patch)); json.dum
 PY
 }
 REC28W='{"records":[{"state":"working","app":"claude-code","updated_at":"t"}]}'
-# mkrec28 SLUG PHASE OWNER HANDLE ISSUE — a valid fixture record.
+# mkrec28 SLUG PHASE OWNER HANDLE ISSUE [CLIENT] — a valid fixture record.
 mkrec28() {
-    mkdir -p "$T28/selftest"; chmod 700 "$T28" "$T28/selftest"
-    printf '%s\n' client=selftest "slug=$1" "issue=$5" class=internal tier=T3 harness=claude provider=anthropic \
-        model=claude-opus-5-5 "handle=$4" worktree=/tmp/fixture28 "branch=agent/selftest-$1" \
+    local c="${6:-selftest}"
+    mkdir -p "$T28/$c"; chmod 700 "$T28" "$T28/$c"
+    printf '%s\n' "client=$c" "slug=$1" "issue=$5" class=internal tier=T3 harness=claude provider=anthropic \
+        model=claude-opus-5-5 "handle=$4" worktree=/tmp/fixture28 "branch=agent/$c-$1" \
         base=0123456789abcdef0123456789abcdef01234567 "phase=$2" delivery=not-required "owner=$3" \
-        created=2026-12-08T10:00:00Z updated=2026-12-08T10:00:00Z pr=- approval=- > "$T28/selftest/$1.task"
-    chmod 600 "$T28/selftest/$1.task"
+        created=2026-12-08T10:00:00Z updated=2026-12-08T10:00:00Z pr=- approval=- > "$T28/$c/$1.task"
+    chmod 600 "$T28/$c/$1.task"
 }
-reset28() { rm -rf "${T28:?}" "${IN28:?}"; mkdir -p "$IN28"; : > "$D28/calls"; : > "$D28/events"; rm -f "$D28/ls-fails" "$RS28/fail"; }
+reset28() { rm -rf "${T28:?}" "${IN28:?}"; mkdir -p "$IN28"; : > "$D28/calls"; : > "$D28/events"; rm -f "$D28/ls-fails" "$D28/no-bracketed" "$RS28/fail"; }
 # w28 [ENV=VAL...] -- ARGS — the watcher as the owner block, fast passes.
 w28() {
     local envs=()
@@ -6415,7 +6421,7 @@ w28() {
     env FLEET_TASK_DIR="$T28" FLEET_INBOX="$IN28" FLEET_REX_BIN="$D28/rex" FLEET_REX_SERVER="$SOCK28" \
         REX28_DIR="$D28" REX28_WORKER_REX="$RBIN/rex" RSTUB_DIR="$RS28" REX_PIN_FILE="$SB28/drivers/rex.env" \
         FLEET_REX_STATE_DIR="$WORK/rex-state28" REX_BLOCK="$OWN28" REX_SERVER=unix:///nonexistent/caller28.sock \
-        ${envs[@]+"${envs[@]}"} "$SB28/bin/fleet-watch.sh" "$@"
+        ${envs[@]+"${envs[@]}"} "${KIT28:-$SB28}/bin/fleet-watch.sh" "$@"
 }
 # run28 WANT-RC [ENV...] -- ARGS — w28 with stdout/stderr in $WORK/w28.{out,err}.
 run28() {
@@ -6448,7 +6454,7 @@ ok "rex stub done / blocked / dead -> exit 0 with exactly 'fleet-event <task> st
 # b. A finished or gates-failed marker -> the matching event line (state from the stub).
 reset28
 H28="$(wsess28 t28b "$REC28W")"
-mkrec28 t28b verifying "$OWN28" "$H28" LYS-2802
+mkrec28 t28b follow-up "$OWN28" "$H28" LYS-2802
 : > "$IN28/selftest--t28b.finished"
 run28 0 -- --once;              expect28 "fleet-event selftest/t28b state=working marker=finished issue=LYS-2802"
 rm "$IN28/selftest--t28b.finished"; : > "$IN28/selftest--t28b.gates-failed"
@@ -6486,7 +6492,7 @@ mkrec28 t28nohandle dispatched "$OWN28" - LYS-2805
 for s in t28other t28closed t28nohandle; do : > "$IN28/selftest--$s.finished"; done
 B28="$(sum28)"
 run28 1 -- --once
-grep -q "nothing to watch — no open ledger task owned by $OWN28 has a handle" "$WORK/w28.err" || fail "28: nothing-to-watch note: $(cat "$WORK/w28.err")"
+grep -q "nothing to watch — no ledger task owned by $OWN28 has a handle and the phase dispatched or follow-up" "$WORK/w28.err" || fail "28: nothing-to-watch note: $(cat "$WORK/w28.err")"
 run28 3 -- --interval 1
 [[ ! -s "$WORK/w28.out" && "$B28" == "$(sum28)" ]] || fail "28: an unwatched task produced an event or its marker was touched"
 H28="$(wsess28 t28d2 "$REC28W")"
@@ -6529,7 +6535,7 @@ for c in calls:
     assert "caller28" not in json.dumps(c), c
 assert sum(1 for c in calls if c[3:6] == ["api", "call", "block.event"]) == 1, calls
 PY
-grep -q 'event pasted into' "$WORK/w28.err" || fail "28: no paste note: $(cat "$WORK/w28.err")"
+grep -q 'event line(s) pasted into' "$WORK/w28.err" || fail "28: no paste note: $(cat "$WORK/w28.err")"
 : > "$D28/events"; : > "$D28/calls"
 printf '%s %s\n' "$SOTH28" "$OTH28" > "$D28/owners"
 run28 0 -- --once --notify-block
@@ -6660,6 +6666,135 @@ ad28 "$AB28:/usr/bin:/bin"
 [[ "$(grep -c '^send --surface surface:1000050001 Worker selftest/t28i: finished' "$WORK/cmux28.calls")" == 1 ]] \
     || fail "28: announce-done with a live registered surface did not send once: $(cat "$WORK/cmux28.calls")"
 ok "announce-done.sh: stale .surface-ref with no cmux, and with a cmux whose identify finds no surface -> marker written, no send attempted, no warning, exit 0; a two-line ref is never sent to; a live registered surface still gets one send"
+
+# k. FOLLOWUP-1 #1: a state query that never returns is bounded (--state-timeout,
+# the query's whole process group killed); the inbox is read first and a marker
+# is an event with state=unknown; --max-wait holds whatever the query does.
+# Every run is under a watchdog, so a hang fails the check instead of the run.
+# (Limits leave room for macOS stretching timers under load.)
+reset28
+SB28H="$WORK/kit28h"
+rm -rf "${SB28H:?}"; cp -R "$SB28" "$SB28H"
+cat > "$SB28H/bin/fleet-ctl.sh" <<EOF
+#!/usr/bin/env bash
+echo \$\$ >> "$WORK/hang28.pids"
+sleep 60 &
+echo \$! >> "$WORK/hang28.pids"
+wait
+EOF
+chmod +x "$SB28H/bin/fleet-ctl.sh"
+wd28() {   # wd28 LIMIT-SECS WANT-RC [ENV...] -- ARGS — run28 under a watchdog
+    local limit="$1" want="$2" pid t=0; shift 2
+    w28 "$@" >"$WORK/w28.out" 2>"$WORK/w28.err" </dev/null &
+    pid=$!
+    while kill -0 "$pid" 2>/dev/null; do
+        if (( t >= limit * 10 )); then
+            kill "$pid" 2>/dev/null || true
+            fail "28: fleet-watch $* still running after ${limit}s (a hanging state query blocked it)"
+        fi
+        sleep 0.1; t=$((t + 1))
+    done
+    rc=0; wait "$pid" || rc=$?
+    [[ $rc -eq "$want" ]] || fail "28: fleet-watch $* -> exit $rc (want $want): $(cat "$WORK/w28.out" "$WORK/w28.err")"
+}
+alive28() {   # prints the recorded fake-query pids still running
+    local p
+    [[ -f "$WORK/hang28.pids" ]] || return 0
+    while IFS= read -r p; do
+        [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null && echo "$p"
+    done < "$WORK/hang28.pids"
+    return 0
+}
+H28="$(wsess28 t28k "$REC28W")"
+mkrec28 t28k dispatched "$OWN28" "$H28" LYS-2810
+rm -f "$WORK/hang28.pids"
+KIT28="$SB28H" wd28 12 1 -- --once --state-timeout 1
+[[ ! -s "$WORK/w28.out" ]] || fail "28: a hanging query produced output: $(cat "$WORK/w28.out")"
+sleep 1
+[[ -s "$WORK/hang28.pids" && -z "$(alive28)" ]] || fail "28: the expired query left processes running: $(alive28)"
+: > "$IN28/selftest--t28k.finished"
+KIT28="$SB28H" wd28 12 0 -- --once --state-timeout 1
+expect28 "fleet-event selftest/t28k state=unknown marker=finished issue=LYS-2810"
+rm "$IN28/selftest--t28k.finished"
+KIT28="$SB28H" wd28 14 0 -- --max-wait 1
+expect28 "fleet-event timeout"
+sleep 1
+[[ -z "$(alive28)" ]] || fail "28: processes left after --max-wait: $(alive28)"
+for bad in "--state-timeout 0" "--state-timeout 601" "--state-timeout x"; do
+    # shellcheck disable=SC2086  # split on purpose: option and value
+    run28 2 -- $bad
+done
+ok "a state query that never returns: --state-timeout 1 -> state=unknown, --once exit 1, the query and its child killed; with a marker the event comes anyway (state=unknown); --max-wait 1 with the default 10 s deadline -> 'fleet-event timeout' within seconds, nothing left running; bad --state-timeout -> exit 2"
+
+# l. FOLLOWUP-1 #2: only dispatched / follow-up are watched; every event of a
+# pass is printed, one line per task, in ledger order; --notify-block pastes
+# them as separate lines.
+reset28
+HD28="$(wsess28 t28l '{"records":[{"state":"done","app":"claude-code","updated_at":"t"}]}')"
+for ph in verifying in-review merged; do
+    mkrec28 "t28l-$ph" "$ph" "$OWN28" "$HD28" "LYS-$((2820 + ${#ph}))"
+    : > "$IN28/selftest--t28l-$ph.finished"
+done
+B28="$(sum28)"
+run28 1 -- --once
+[[ ! -s "$WORK/w28.out" && "$B28" == "$(sum28)" ]] || fail "28: a verifying / in-review / merged task was watched: $(cat "$WORK/w28.out")"
+run28 3 -- --interval 1
+HW28="$(wsess28 t28l2 "$REC28W")"
+mkrec28 t28l-b follow-up "$OWN28" "$HW28" LYS-2831
+mkrec28 t28l-a dispatched "$OWN28" "$HD28" LYS-2830
+mkrec28 t28l-c dispatched "$OWN28" "$HW28" LYS-2832
+: > "$IN28/selftest--t28l-b.gates-failed"
+WANT28="fleet-event selftest/t28l-a state=done marker=none issue=LYS-2830
+fleet-event selftest/t28l-b state=working marker=gates-failed issue=LYS-2831"
+run28 0 -- --once
+[[ "$(cat "$WORK/w28.out")" == "$WANT28" ]] || fail "28: several events: $(cat "$WORK/w28.out")"
+run28 0 -- --interval 1 --notify-block
+[[ "$(cat "$WORK/w28.out")" == "$WANT28" ]] || fail "28: several events (notify): $(cat "$WORK/w28.out")"
+python3 - "$D28/events" "$OWN28" "$WORK/w28.out" $'\n' <<'PY' || fail "28: multi-line pastes: $(cat "$D28/events")"
+import json, sys
+ev = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+lines = open(sys.argv[3]).read().splitlines()
+texts = [e["event"]["payload"]["text"] for e in ev]
+assert all(e["block_id"] == sys.argv[2] and e["event"]["type"] == "paste" for e in ev), ev
+assert texts == [lines[0], sys.argv[4], lines[1]], texts
+PY
+: > "$D28/events"; touch "$D28/no-bracketed"
+run28 0 -- --once --notify-block
+python3 -c '
+import json, sys
+t = [json.loads(l)["event"]["payload"]["text"] for l in open(sys.argv[1]) if l.strip()]
+assert len(t) == 3 and t[1] == "  " and all("\n" not in x for x in t), t
+' "$D28/events" || fail "28: bracketed paste off still pasted a newline: $(cat "$D28/events")"
+grep -q 'bracketed paste is not confirmed' "$WORK/w28.err" || fail "28: no note for bracketed paste off"
+if grep -q 'send-key\|"send"' "$D28/calls"; then fail "28: a key was sent with several events"; fi
+for ph in verifying in-review merged; do [[ -f "$IN28/selftest--t28l-$ph.finished" ]] || fail "28: marker of a $ph task removed"; done
+ok "only dispatched / follow-up tasks are watched (verifying, in-review, merged with stub done + marker -> no event, markers kept; alone -> nothing to watch); two tasks with events in one pass -> both lines in ledger order, exit 0; --notify-block pastes each line as its own paste, a separate \\n paste between them only with bracketed paste on (else two spaces and a note), never a key"
+
+# m. FOLLOWUP-1 #3: a marker name two open records encode to is ambiguous:
+# ignored, left in place, one warn: line naming both tasks (once per run).
+reset28
+HM28="$(wsess28 t28m "$REC28W")"
+mkrec28 api--fix dispatched "$OWN28" "$HM28" LYS-2840 acme
+mkrec28 fix in-review "$OTH28" - LYS-2841 acme--api
+: > "$IN28/acme--api--fix.finished"
+B28="$(sum28)"
+run28 1 -- --once
+WARN28="warn: fleet-watch: marker acme--api--fix.finished is ambiguous: ledger tasks acme/api--fix and acme--api/fix both encode to it; ignored, left in place"
+[[ ! -s "$WORK/w28.out" && "$(cat "$WORK/w28.err")" == "$WARN28" && "$B28" == "$(sum28)" ]] \
+    || fail "28: ambiguous marker: $(cat "$WORK/w28.out" "$WORK/w28.err")"
+run28 0 -- --max-wait 2 --interval 1
+expect28 "fleet-event timeout"
+[[ "$(grep -c '^warn: ' "$WORK/w28.err")" == 1 ]] || fail "28: the ambiguity warning repeated: $(cat "$WORK/w28.err")"
+rm -rf "${T28:?}/acme--api"
+mkrec28 fix dispatched "$OTH28" - LYS-2841 ACME--API
+run28 1 -- --once
+grep -q 'ledger tasks acme/api--fix and ACME--API/fix both encode' "$WORK/w28.err" || fail "28: a case-only collision was not ambiguous: $(cat "$WORK/w28.err")"
+rm -rf "${T28:?}/ACME--API"
+mkrec28 fix closed "$OTH28" - LYS-2841 acme--api
+run28 0 -- --once
+expect28 "fleet-event acme/api--fix state=working marker=finished issue=LYS-2840"
+[[ ! -s "$WORK/w28.err" ]] || fail "28: a closed record still made the marker ambiguous: $(cat "$WORK/w28.err")"
+ok "acme/api--fix vs acme--api/fix (another owner, in-review) -> the shared marker is ignored and left in place, one warn: line naming both (once per run, also when looping); a case-only collision counts; with the other record closed the marker is attributed"
 
 # j. The docs name the watcher where the procedures live.
 for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/orchestrator/AGENTS.md" "$KIT_ROOT/README.md"; do

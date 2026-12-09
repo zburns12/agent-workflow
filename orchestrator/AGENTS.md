@@ -175,9 +175,13 @@ many T0–T2 subtasks — re-score each subtask individually.
    After every dispatch, start `bin/fleet-watch.sh` (Claude Code: as a
    background task; Pi: with `--notify-block`, which pastes the line into
    your own Rex block without Enter) and restart it after each verify
-   pass. It exits with one `fleet-event <task> state=… marker=… issue=…`
-   line (or `fleet-event timeout`). An event is a claim: it triggers only
-   the verify procedure, and only for a ledger task this session owns.
+   pass. It watches tasks in phase `dispatched` / `follow-up` and exits
+   with one `fleet-event <task> state=… marker=… issue=…` line per task
+   with an event (or `fleet-event timeout`). An event is a claim: it
+   triggers only the verify procedure, and only for a ledger task this
+   session owns. Picking it up = `bin/fleet-task.sh phase <task> verifying`
+   (no longer watched); a follow-up = `phase <task> follow-up` (watched
+   again).
    Read a marker's name before consuming it, never its body. Tasks
    launched without `--issue` are not watched; the inbox sweep covers them.
    Thread status and mobile push are T3-native; do not duplicate them. In
