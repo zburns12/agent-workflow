@@ -393,7 +393,7 @@ gq() {
 # has its exit status checked: any failure refuses, in every mode.
 WT_EXTRA="" WT_DIRTY="" WT_IGNORED=""
 wt_guard() {
-    local mode="$1" sym="" head="" c e ty cands=() okc=() src=() src_rc=0
+    local mode="$1" sym="" head="" c e cands=() okc=() src=() src_rc=0
     shift
     WT_EXTRA="" WT_DIRTY="" WT_IGNORED=""
     [[ -n "$WT_PATH" && -d "$WT_PATH" ]] || return 0
@@ -420,12 +420,19 @@ wt_guard() {
         while IFS= read -r c; do src+=("$c"); done < "$TMPD/gq.out"
     fi
     for c in "${src[@]}"; do [[ "$c" =~ ^[0-9a-f]{40}$ ]] && cands+=("$c"); done
-    # An object a reflog still names may be gone (gc): batch-check says "missing" and exits 0.
-    printf '%s\n' ${cands[@]+"${cands[@]}"} | LC_ALL=C sort -u > "$TMPD/gq.in"
-    gq "git cat-file --batch-check" git -C "$REPO_ROOT" cat-file --batch-check='%(objectname) %(objecttype)' < "$TMPD/gq.in"
-    while read -r c ty; do
-        [[ "$ty" == commit ]] && okc+=("$c")
-    done < "$TMPD/gq.out"
+    # Peel each object to a commit (FOLLOWUP-3 #1: an annotated tag in
+    # refs/worktree/* names its commit). rev-parse --verify --quiet exits 1 when
+    # the object does not peel to a commit or is gone (gc) — skipped; any other
+    # status is a failure and refuses.
+    local prc
+    for c in ${cands[@]+"${cands[@]}"}; do
+        prc=0; git -C "$REPO_ROOT" rev-parse --verify --quiet "$c^{commit}" >"$TMPD/gq.out" 2>"$TMPD/gq.err" || prc=$?
+        if [[ $prc -eq 0 ]]; then
+            okc+=("$(cat "$TMPD/gq.out")")
+        elif [[ $prc -ne 1 ]]; then
+            refuse "$TASK: the worktree check could not run: git rev-parse $c^{commit} failed (exit $prc: $(clean "$(head -1 "$TMPD/gq.err")"))."
+        fi
+    done
     if [[ ${#okc[@]} -gt 0 ]]; then
         gq "git log (the worktree's commits)" git -C "$REPO_ROOT" log --format='%H %s' "${okc[@]}" --not "$@" --
         WT_EXTRA="$(cat "$TMPD/gq.out")"
@@ -505,7 +512,14 @@ if [[ $DISCARD -eq 1 ]]; then
     [[ $drc -eq 0 ]] || DEFAULT_REF=""
     NOT_REFS=(--remotes)
     for r in "$DEFAULT_REF" refs/heads/main refs/heads/master; do
-        [[ -n "$r" ]] && git -C "$REPO_ROOT" show-ref --verify --quiet "$r" && NOT_REFS+=("$r")
+        [[ -n "$r" ]] || continue
+        # show-ref --verify --quiet: 0 = present, 1 = absent; anything else refuses (FOLLOWUP-3 #2).
+        shrc=0; git -C "$REPO_ROOT" show-ref --verify --quiet "$r" || shrc=$?
+        if [[ $shrc -eq 0 ]]; then
+            NOT_REFS+=("$r")
+        elif [[ $shrc -ne 1 ]]; then
+            refuse "$TASK: the discard listing could not run: git show-ref --verify $r failed (exit $shrc)."
+        fi
     done
     worker_guard
     LOST="" DIRTY=""

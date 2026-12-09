@@ -6727,4 +6727,31 @@ LI29="$(grep -n '^discard: ignored files will be removed: 1 entries: .env$' "$R2
 { [[ $rc -eq 0 && -n "$LI29" && -n "$LR29" && $LI29 -lt $LR29 ]] && ! kept29 r29q; } || fail "29k: --discard did not list the ignored .env first: $(cat "$R29/co.out")"
 ok "29k: a damaged worktree index (git status exit 128) refuses close-out and --discard with one line naming the command, ledger unmoved; ignored entries (.env, node_modules/ collapsed) never refuse and are named in one line before removal, in both modes"
 
+# l. FOLLOWUP-3: an annotated tag in refs/worktree/* peels to its commit (protected
+# and listed); a show-ref failure in the discard listing refuses (each fails on a9a0ce3).
+wt29 r29r
+HR29="$(tip29 r29r)"; g29 "$REPO29" merge -q --no-ff -m "Merge #8" agent/selftest-r29r; push29
+pr29 r29r MERGED false "$HR29" "$(git -C "$REPO29" rev-parse main)" zburns-test
+rec29 r29r in-review not-required internal
+W29R="$WR29/selftest/r29r"
+g29 "$W29R" checkout -q --detach && echo saved > "$W29R/saved29.txt" && g29 "$W29R" add saved29.txt && g29 "$W29R" commit -qm "saved by tag"
+SV29="$(git -C "$W29R" rev-parse HEAD)"
+g29 "$W29R" tag -a -m "saved" saved29 "$SV29"
+g29 "$W29R" update-ref refs/worktree/saved "$(git -C "$W29R" rev-parse refs/tags/saved29)"
+g29 "$W29R" tag -d saved29 >/dev/null
+g29 "$W29R" checkout -q agent/selftest-r29r
+g29 "$W29R" reflog expire --expire=now --all
+rc=0; co29 -- r29r > "$R29/co.out" 2>&1 || rc=$?
+refused29 "annotated tag in refs/worktree" r29r $rc "$R29/co.out" "worktree holds 1 commit(s) in neither the default branch nor the checked tip: ${SV29:0:12}"
+# A git wrapper that makes show-ref of the default branch fail fatally (exit 128).
+GW29="$WORK/gitwrap29"; mkdir -p "$GW29"
+printf '#!/bin/sh\ncase " $* " in *" show-ref "*refs/remotes/origin/main*) echo "fatal: selftest show-ref failure" >&2; exit 128 ;; esac\nexec "%s" "$@"\n' "$(command -v git)" > "$GW29/git"
+chmod +x "$GW29/git"
+rc=0; co29 PATH="$GW29:$PATH" -- r29r --discard > "$R29/co.out" 2>&1 || rc=$?
+refused29 "show-ref failure in the discard listing" r29r $rc "$R29/co.out" "the discard listing could not run: git show-ref --verify refs/remotes/origin/main failed (exit 128)"
+[[ "$(recv29 r29r phase)" == in-review ]] || fail "29l: the ledger moved on a refused discard"
+rc=0; co29 -- r29r --discard > "$R29/co.out" 2>&1 || rc=$?
+{ [[ $rc -eq 0 ]] && grep -q "^  $SV29 saved by tag$" "$R29/co.out" && ! kept29 r29r; } || fail "29l: --discard did not list the tagged commit: $(cat "$R29/co.out")"
+ok "29l: a commit reachable only through an annotated tag in refs/worktree/* refuses close-out (named) and is listed by --discard; a fatal show-ref (exit 128) in the discard listing refuses and removes nothing"
+
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection, task ledger, push restrictions, reconcile + host-verified close-out) verified" >&2
