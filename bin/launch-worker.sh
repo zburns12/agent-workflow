@@ -126,6 +126,25 @@
 # whole at the limit or when the launcher is cancelled, with no terminal and
 # no credential prompts.
 #
+# Task ledger (LYS-789): with --issue LYS-n the launch is recorded in the
+# shared task ledger (bin/fleet-task.sh; ${FLEET_TASK_DIR:-$HOME/.local/state/fleet-tasks}).
+# The ledger arguments (issue, owner — REX_BLOCK, else --owner — the declared
+# FLEET_ACTOR_KIND, the four optional --approval-* values) are validated right
+# after the flags, before anything else (exit 2). After the data-class gate
+# allows the launch and the route is launchable, and before the driver runs,
+# the task is CLAIMED: an open record for the same issue, or for the same
+# client and slug, refuses the launch with one stderr `REFUSED:` line and exit
+# 6 — no worktree, branch, session or `launched` decision-log line. A ledger
+# that cannot be read or written exits 2, also with nothing created. A
+# successful spawn completes the record (handle, worktree, branch, base SHA)
+# and adds one `ledger:` stdout line after the driver's; a failed spawn marks
+# it abandoned with the reason. --plan prints `ledger:` lines saying what the
+# claim would do and writes nothing. Without --issue the launch is unchanged
+# apart from ONE stderr warning line, `ledger: NOT RECORDED — ...`, after a
+# successful spawn, saying the task is not in the ledger (a --plan without --issue prints nothing new).
+# Without --approval-* values one stderr `note:` says no execution-approval
+# reference is recorded; nothing is refused on that ground.
+#
 # Usage:
 #   launch-worker.sh \
 #     --client <client-slug> \
@@ -134,6 +153,11 @@
 #     --spec <path-to-spec.md> \
 #     [--repo <repo_root>]     # defaults from t3/clients.map
 #     [--base <branch>]        # defaults to origin's default branch
+#     [--issue <LYS-n>]        # claim a task-ledger record (LYS-789)
+#     [--owner <id>]           # ledger owner when REX_BLOCK is not set
+#     [--approval-event <linear-event-id> --approval-by <approver>
+#      --approval-time <YYYY-MM-DDTHH:MM:SSZ> --approval-scope <scope-hash>]
+#                              # an execution-approval REFERENCE, stored, not checked
 #
 # T0/T1 (harness pi) resolve here but do not launch until a backend lists pi
 # in fleet_backend_harnesses (LYS-771); pi-orchestrator.sh is not this path.
@@ -318,6 +342,7 @@ esac
 PLAN_ONLY=0
 
 CLIENT="" SLUG="" TIER="" SPEC="" REPO="" BASE=""
+ISSUE="" LEDGER_SET=0 LEDGER_OPTS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --client)    CLIENT="$2"; shift 2 ;;
@@ -327,12 +352,51 @@ while [[ $# -gt 0 ]]; do
         --repo)      REPO="$2"; shift 2 ;;
         --base)      BASE="$2"; shift 2 ;;
         --plan)      PLAN_ONLY=1; shift ;;
+        --issue)     [[ $# -ge 2 ]] || { echo "error: --issue needs a value" >&2; exit 2; }
+                     ISSUE="$2"; LEDGER_SET=1; shift 2 ;;
+        --owner | --approval-event | --approval-by | --approval-time | --approval-scope)
+                     [[ $# -ge 2 ]] || { echo "error: $1 needs a value" >&2; exit 2; }
+                     LEDGER_OPTS+=("$1" "$2"); shift 2 ;;
         *) echo "error: unknown flag $1" >&2; exit 2 ;;
     esac
 done
 [[ -n "$CLIENT" && -n "$SLUG" && -n "$TIER" && -n "$SPEC" ]] \
-    || { echo "usage: launch-worker.sh --client C --task-slug S --tier T0|T1|T1C|T2|T3|X --spec F [--repo R] [--base B]" >&2; exit 2; }
+    || { echo "usage: launch-worker.sh --client C --task-slug S --tier T0|T1|T1C|T2|T3|X --spec F [--repo R] [--base B] [--issue LYS-n [--owner ID] [--approval-event E --approval-by A --approval-time T --approval-scope H]]" >&2; exit 2; }
 [[ -f "$SPEC" ]] || { echo "error: spec not found: $SPEC" >&2; exit 2; }
+
+# Task ledger (LYS-789; header): the ledger arguments are validated now, before
+# anything is decided, logged or created. No claim happens here.
+TASK_LEDGER="$KIT_ROOT/bin/fleet-task.sh"
+TASK_NAME="${CLIENT}/${SLUG}"
+if [[ "$LEDGER_SET" == 1 ]]; then
+    [[ -f "$TASK_LEDGER" && -x "$TASK_LEDGER" ]] \
+        || { echo "error: --issue given but the task ledger $TASK_LEDGER is missing or not executable. Nothing was created." >&2; exit 2; }
+    # ${arr[@]+...}: bash 3.2 treats an empty array as unset under set -u.
+    "$TASK_LEDGER" claim --check --client "$CLIENT" --slug "$SLUG" --issue "$ISSUE" ${LEDGER_OPTS[@]+"${LEDGER_OPTS[@]}"} \
+        || { echo "error: the task-ledger arguments were not accepted (above). Nothing was created." >&2; exit 2; }
+elif [[ ${#LEDGER_OPTS[@]} -gt 0 ]]; then
+    echo "error: --owner and --approval-* belong to a ledger claim and need --issue LYS-n. Nothing was created." >&2
+    exit 2
+fi
+# ledger_claim_args — the claim arguments once the route and class are known.
+ledger_claim_args() {
+    LEDGER_ARGS=(--client "$CLIENT" --slug "$SLUG" --issue "$ISSUE" --class "$FP_CLASS" --tier "$TIER"
+        --harness "$HARNESS" --provider "$PROVIDER" --model "$MODEL" --branch "agent/${CLIENT}-${SLUG}"
+        ${LEDGER_OPTS[@]+"${LEDGER_OPTS[@]}"})
+}
+# ledger_owner_args — --owner for the completion calls, when one was given.
+ledger_owner_args() {
+    local i
+    LEDGER_OWNER=()
+    for ((i = 0; i < ${#LEDGER_OPTS[@]}; i += 2)); do
+        [[ "${LEDGER_OPTS[$i]}" == --owner ]] && LEDGER_OWNER=(--owner "${LEDGER_OPTS[$((i + 1))]}")
+    done
+    return 0
+}
+# ledger_not_in — the ONE warning of a launch without --issue.
+ledger_not_in() {
+    echo "ledger: NOT RECORDED — task $(fp_clean "$TASK_NAME") is not in the task ledger (no --issue LYS-n): nothing stops a second dispatch of it, and no other orchestrator can pick it up from disk." >&2
+}
 
 # Resolve repo from clients.map when not given.
 if [[ -z "$REPO" ]]; then
@@ -475,6 +539,20 @@ if [[ "$PLAN_ONLY" == 1 ]]; then
         echo "rex-permission-mode: ${FLEET_REX_PERMISSION_MODE:-auto}"
     fi
     [[ "$LAUNCHABLE" == 1 ]] || echo "launchable: no ($NOT_LAUNCHABLE)"
+    # Task ledger: what the claim would do; nothing is written.
+    # Without --issue --plan prints nothing new (the warning is the launch's).
+    if [[ "$LEDGER_SET" != 1 ]]; then
+        :
+    elif [[ "$FP_DECISION" != allowed ]]; then
+        echo "ledger: no claim (eligibility denied)"
+    elif [[ "$LAUNCHABLE" != 1 ]]; then
+        echo "ledger: no claim (not launchable)"
+    else
+        ledger_claim_args
+        LEDGER_RC=0
+        "$TASK_LEDGER" claim --dry-run "${LEDGER_ARGS[@]}" || LEDGER_RC=$?
+        [[ $LEDGER_RC -eq 0 || $LEDGER_RC -eq 4 ]] || exit 2
+    fi
     exit 0
 fi
 # Every real decision is logged before anything else happens; an unwritable
@@ -491,6 +569,34 @@ if [[ "$FP_DECISION" != allowed ]]; then
 fi
 [[ "$LAUNCHABLE" == 1 ]] || { echo "error: tier $TIER routes to harness $HARNESS: $NOT_LAUNCHABLE. Nothing was created." >&2; exit 2; }
 [[ -n "$INSTANCE" && -n "$MODEL" ]] || { echo "error: unresolved provider/model pin for tier $TIER" >&2; exit 1; }
+
+# Task ledger (LYS-789): claim now — the gate allowed the launch and the route
+# is launchable — before the driver runs. A refusal creates nothing.
+if [[ "$LEDGER_SET" == 1 ]]; then
+    ledger_claim_args
+    LEDGER_RC=0
+    LEDGER_ERR="$("$TASK_LEDGER" claim "${LEDGER_ARGS[@]}" 2>&1 >/dev/null)" || LEDGER_RC=$?
+    if [[ $LEDGER_RC -eq 4 ]]; then
+        echo "REFUSED: launch of $(fp_clean "$TASK_NAME") (issue $ISSUE): ${LEDGER_ERR#REFUSED: } Nothing was created: no worktree, branch or session." >&2
+        exit 6
+    fi
+    if [[ $LEDGER_RC -ne 0 ]]; then
+        [[ -n "$LEDGER_ERR" ]] && printf '%s\n' "$LEDGER_ERR" >&2
+        echo "error: the task-ledger claim failed (exit $LEDGER_RC), so tier $TIER is not launched. Nothing was created." >&2
+        exit 2
+    fi
+    if [[ " ${LEDGER_OPTS[*]-} " != *" --approval-event "* ]]; then
+        echo "note: no execution-approval reference is recorded for $(fp_clean "$TASK_NAME") (--approval-event/-by/-time/-scope); nothing is refused on that ground." >&2
+    fi
+    ledger_owner_args
+fi
+# ledger_failed REASON — a failed spawn marks the claimed record abandoned.
+ledger_failed() {
+    [[ "$LEDGER_SET" == 1 ]] || return 0
+    "$TASK_LEDGER" launch-failed "$TASK_NAME" --reason "$1" ${LEDGER_OWNER[@]+"${LEDGER_OWNER[@]}"} >/dev/null \
+        || echo "warning: the ledger record for $(fp_clean "$TASK_NAME") was not marked abandoned; it stays dispatched with no handle — mark it with bin/fleet-task.sh phase $(fp_clean "$TASK_NAME") abandoned." >&2
+    return 0
+}
 
 BRANCH="agent/${CLIENT}-${SLUG}"
 
@@ -516,7 +622,7 @@ echo "backend: $FLEET_BACKEND"
 print_route
 fleet_policy_print
 [[ -n "$SPAWN_OUT" ]] && echo "$SPAWN_OUT"
-[[ $RC -eq 0 ]] || { default_backend_note; exit "$RC"; }
+[[ $RC -eq 0 ]] || { ledger_failed "drivers/${FLEET_BACKEND}.sh spawn exited $RC"; default_backend_note; exit "$RC"; }
 
 # Contract check: a successful spawn reports a handle owned by this backend
 # and the worktree it ended up with.
@@ -524,6 +630,7 @@ HANDLE="$(echo "$SPAWN_OUT" | sed -n 's/^handle: //p' | head -1)"
 WT_REPORTED="$(echo "$SPAWN_OUT" | sed -n 's/^worktree: //p' | head -1)"
 if [[ "$HANDLE" != "${FLEET_BACKEND}:"?* || -z "$WT_REPORTED" ]]; then
     echo "error: driver contract violation — drivers/${FLEET_BACKEND}.sh spawn exited 0 without a '${FLEET_BACKEND}:' handle and a worktree line. Treat as a failed launch; do not re-launch until investigated." >&2
+    ledger_failed "driver contract violation: drivers/${FLEET_BACKEND}.sh spawn gave no handle or worktree"
     default_backend_note
     exit 1
 fi
@@ -533,3 +640,15 @@ fi
 fleet_policy_log launched "$CLIENT" "$SLUG" "$FP_CLASS" "$FP_SOURCE" "$TIER" "$HARNESS" "$PROVIDER" "$KEY_NAME" "$MODEL" \
     "$FP_DECISION" - "$WT_REPORTED" \
     || echo "warning: the 'launched' record for $WT_REPORTED was not written; bin/codex-audit.sh will need --data-class $FP_CLASS for this worktree." >&2
+# Task ledger: complete the claimed record. The worker exists now, so a failure
+# here warns and does not fail the launch (a re-launch would be a second worker).
+if [[ "$LEDGER_SET" == 1 ]]; then
+    BR_REPORTED="$(echo "$SPAWN_OUT" | sed -n 's/^branch: //p' | head -1)"
+    BASE_SHA="$( (isolate_git; git -C "$WT_REPORTED" rev-parse -q --verify 'HEAD^{commit}') 2>/dev/null)" || BASE_SHA=""
+    [[ "$BASE_SHA" =~ ^[0-9a-f]{7,64}$ ]] || BASE_SHA=-
+    "$TASK_LEDGER" launched "$TASK_NAME" --handle "$HANDLE" --worktree "$WT_REPORTED" --branch "${BR_REPORTED:-$BRANCH}" \
+        --base "$BASE_SHA" ${LEDGER_OWNER[@]+"${LEDGER_OWNER[@]}"} \
+        || echo "warning: the ledger record for $(fp_clean "$TASK_NAME") was not completed (above); it stays dispatched without the handle $HANDLE. Check it with bin/fleet-task.sh show $(fp_clean "$TASK_NAME")." >&2
+else
+    ledger_not_in
+fi

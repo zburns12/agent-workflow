@@ -192,6 +192,29 @@ many T0–T2 subtasks — re-score each subtask individually.
 - T0/T1/T1C (pi) workers launch only through `launch-worker.sh` on the
   rex backend (`bin/pi-worker.sh` in their Rex session); no other backend
   and no manual path launches pi.
+- Task ledger (LYS-789): every dispatch passes `--issue LYS-n` to
+  `launch-worker.sh`, which claims one record per task under
+  `${FLEET_TASK_DIR:-~/.local/state/fleet-tasks}` (0700 / 0600, plain
+  `key=value` files, written only by kit scripts). A second launch for an
+  open issue or client/slug is refused (exit 6). Orchestration facts live
+  there and only change through `bin/fleet-task.sh` — `list`, `show`,
+  `phase`, `own`, `release`, `takeover`, `delivery`, `evidence`, `unlock`
+  — the same commands from Claude Code and Pi, so either can pick a task
+  up from disk. Set `FLEET_ACTOR_KIND` (human | engineering-agent |
+  business-agent) and `FLEET_ACTOR_HARNESS` (claude | pi) on every
+  ledger-changing command; they are declared, not proven.
+- One owner per task: the orchestrator's Rex block (`REX_BLOCK`, else
+  `--owner <id>`). Only the owner changes a task. `takeover` only when the
+  owner's Rex block is gone (or Zach says `--zach-override`); never
+  automatic. A leftover lock is reported, never broken: `fleet-task.sh
+  unlock <task>` clears it only when its holder is provably gone.
+- Phases: dispatched → verifying → follow-up / in-review → merged → closed
+  (or abandoned); `closed` needs delivery `not-required` or `delivered` —
+  merge is not delivery. Worker state (working / blocked / done / dead) is
+  never stored: `bin/fleet-ctl.sh state <handle>`. Evidence entries are
+  references to re-check, never approvals.
+- `orchestrator/in-flight.md` is optional free-text notes; the ledger is
+  the record.
 
 ## Cloud backend (not a local driver)
 
