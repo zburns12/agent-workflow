@@ -4,6 +4,10 @@
     hq.sh monitor [--once] the live fleet monitor (keys: go to worker, r, q)
     hq.sh pick             one read, choose a worker, focus its session
     hq.sh goto <task>      focus the existing session of client/slug
+                           (pick --json, goto --json --no-app and home --json --no-app
+                           serve hq/init.lua's native actions: one JSON line each,
+                           the same reads and checks; --no-app leaves the app's
+                           session switch to the action that asked)
     hq.sh home             show the HQ session in the Rex app
     hq.sh status [--json]  one read-only snapshot (the adapter's output)
     hq.sh doctor           read-only check of what HQ depends on
@@ -23,7 +27,7 @@ import hq_rex      # noqa: E402
 import hq_status   # noqa: E402
 import hq_view     # noqa: E402
 
-USAGE = "usage: hq.sh open [--adopt] | monitor [--once] | pick | goto <client/slug> | home | status [--json] | doctor"
+USAGE = "usage: hq.sh open [--adopt] | monitor [--once] | pick [--json] | goto [--json] [--no-app] <client/slug> | home [--monitor] [--json] [--no-app] | status [--json] | doctor"
 
 
 def cmd_status(args):
@@ -39,16 +43,69 @@ def cmd_status(args):
     return 0 if snap["ledger_ok"] else 1
 
 
+def emit(kind, obj):
+    """One JSON line for hq/init.lua; it starts with {"hq": so a login shell's noise can be skipped."""
+    d = {"hq": kind}
+    d.update(obj)
+    sys.stdout.write(json.dumps(d) + "\n")
+
+
+def cmd_pick_json():
+    snap = hq_status.snapshot()
+    emit("pick", {"ok": bool(snap["ledger_ok"]), "error": "" if snap["ledger_ok"] else snap["ledger_error"],
+                  "note": snap["ledger_error"] if snap["ledger_ok"] else "",
+                  "title": hq_view.picker_title(snap), "items": hq_view.picker_items(snap)})
+    return 0 if snap["ledger_ok"] else 1
+
+
 def cmd_goto(args):
-    if len(args) != 1 or not hq_status.TASK_RE.fullmatch(args[0]):
+    flags = [a for a in args if a.startswith("--")]
+    rest = [a for a in args if not a.startswith("--")]
+    as_json, app = "--json" in flags, "--no-app" not in flags
+    if set(flags) - {"--json", "--no-app"}:
         return usage()
-    rows, _, err, _ = hq_status.read_ledger_list(hq_status.kit_root())
-    hit = [r for r in rows if r["task"] == args[0]]
+
+    def fail(code, msg):
+        if as_json:
+            emit("goto", {"ok": False, "error": msg})
+        else:
+            sys.stderr.write("error: %s\n" % msg)
+        return code
+
+    if len(rest) != 1:
+        return usage()
+    if not hq_status.TASK_RE.fullmatch(rest[0]):
+        return fail(2, "that is not a task name (client/slug), or its ledger line is unreadable. Nothing was started.") if as_json else usage()
+    rows, _, err, ok = hq_status.read_ledger_list(hq_status.kit_root())
+    hit = [r for r in rows if r["task"] == rest[0]]
     if not hit:
-        sys.stderr.write("error: %s is not an open task in the ledger%s. Nothing was started.\n"
-                         % (args[0], " (%s)" % err if err else ""))
-        return 1
-    print(hq_rex.goto_worker(hit[0]["handle"], hit[0]["task"]))
+        return fail(1, "%s is not an open task in the ledger%s. Nothing was started."
+                    % (rest[0], " (%s)" % err if err and not ok else ""))
+    if hit[0]["handle_bad"]:
+        return fail(1, "%s: the ledger's handle is not well-formed, so there is no session to go to. Nothing was started." % rest[0])
+    try:
+        went = hq_rex.goto_worker(hit[0]["handle"], hit[0]["task"], app=app)
+    except hq_rex.RexError as e:
+        return fail(e.code, str(e))
+    if as_json:
+        emit("goto", dict(went, ok=True))
+    else:
+        print(hq_rex.describe(went))
+    return 0
+
+
+def cmd_home(args):
+    try:
+        went = hq_rex.go_home(app="--no-app" not in args, monitor="--monitor" in args)
+    except hq_rex.RexError as e:
+        if "--json" not in args:
+            raise
+        emit("home", {"ok": False, "error": str(e)})
+        return e.code
+    if "--json" in args:
+        emit("home", dict(went, ok=True))
+    else:
+        print("HQ %s: %s" % (went["session_id"], went["how"]))
     return 0
 
 
@@ -98,11 +155,12 @@ def main(argv):
             return hq_view.monitor(once=bool(args))
         if cmd == "pick" and not args:
             return hq_view.pick()
+        if cmd == "pick" and args == ["--json"]:
+            return cmd_pick_json()
         if cmd == "goto":
             return cmd_goto(args)
-        if cmd == "home" and not args:
-            print(hq_rex.go_home())
-            return 0
+        if cmd == "home" and not set(args) - {"--json", "--no-app", "--monitor"}:
+            return cmd_home(args)
         if cmd == "open" and args in ([], ["--adopt"]):
             for line in hq_rex.open_hq(hq_status.kit_root(), adopt=bool(args)):
                 print(line)

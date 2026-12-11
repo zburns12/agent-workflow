@@ -6,8 +6,8 @@ names its target by full id. There is no call here that sends input to a
 block, closes a block or session that HQ did not just create, or launches an
 agent.
 
-Verified against the CLI of server API revision 14 (Linux) — see hq/README.md
-for what still needs a check on the Mac build.
+Verified against the CLI of server API revision 14 (Linux) and 37 (macOS) on
+private servers — see hq/README.md for what still needs the real Rex app.
 
     focus a worker     rex block ls -s session:<id> --json      (must exist)
                        rex focus -s session:<id> block:<id>     (server side)
@@ -20,6 +20,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
@@ -30,7 +31,7 @@ BLOCK_ID_RE = re.compile(r"block:%s" % UUID)
 WINDOW_ID_RE = re.compile(r"window:%s" % UUID)
 CLIENT_RE = re.compile(r"[A-Za-z0-9:._-]{1,80}")
 
-APP_BIN_DEFAULT = "/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+APP_BINS = tuple("/Applications/%s.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" % n for n in ("Rex", "Rex Beta"))
 
 # Block labels are how HQ finds its own panes again — no state file.
 L_ORCH, L_MONITOR, L_SHELL = "hq-orchestrator", "hq-monitor", "hq-shell"
@@ -64,8 +65,9 @@ def resolve_bin():
     b = shutil.which("rex")
     if b:
         return b
-    if os.path.isfile(APP_BIN_DEFAULT) and os.access(APP_BIN_DEFAULT, os.X_OK):
-        return APP_BIN_DEFAULT
+    for b in APP_BINS:
+        if os.path.isfile(b) and os.access(b, os.X_OK):
+            return b
     raise RexError("no rex CLI found (set HQ_REX_BIN or FLEET_REX_BIN)", 2)
 
 
@@ -215,8 +217,17 @@ def parse_rex_handle(handle):
     return "session:" + m.group(1), "block:" + m.group(2), m.group(4) or ""
 
 
-def goto_worker(handle, task):
-    """Focus the EXACT existing session and block of a worker. Never creates anything."""
+def describe(went):
+    return "%s -> %s %s: %s" % (went["task"], went["session_id"], went["block_id"], went["how"])
+
+
+def goto_worker(handle, task, app=True):
+    """Focus the EXACT existing session and block of a worker. Never creates anything.
+
+    Returns what was focused: task, session_id, block_id, window_id, how. With
+    app=False only the server-side focus is set and the caller (the native Rex
+    action, which already runs inside the app) does the session switch itself.
+    """
     backend = handle.split(":", 1)[0] if handle and handle != "-" else "-"
     if backend == "-":
         raise RexError("%s has no handle in the ledger, so there is no session to go to. Nothing was started." % task)
@@ -235,8 +246,8 @@ def goto_worker(handle, task):
     if not hit:
         raise RexError("%s: its session exists but the worker's block (%s) is gone. Nothing was started." % (task, bid))
     rex.focus_block(sid, bid)
-    how = rex.show(sid, hit[0]["window_id"] or None)
-    return "%s -> %s %s: %s" % (task, sid, bid, how)
+    how = rex.show(sid, hit[0]["window_id"] or None) if app else "pane focused; the app step is the caller's"
+    return {"task": task, "session_id": sid, "block_id": bid, "window_id": hit[0]["window_id"], "how": how}
 
 
 def find_hq(rex):
@@ -263,11 +274,19 @@ def the_hq(rex):
     return found[0]
 
 
-def go_home():
+def go_home(app=True, monitor=False):
+    """Show the HQ session. Returns session_id, window_id, monitor_id, how.
+
+    monitor=True also puts the session's focus on the monitor pane (the terminal
+    picker). app=False leaves the app step to the caller (the native Rex action)."""
     rex = Rex()
     sid, mine = the_hq(rex)
-    win = next((b["window_id"] for b in mine.values() if b["window_id"]), None)
-    return "HQ %s: %s" % (sid, rex.show(sid, win))
+    mon = mine.get(L_MONITOR)
+    win = (mon or {}).get("window_id") or next((b["window_id"] for b in mine.values() if b["window_id"]), None)
+    if monitor and mon:
+        rex.focus_block(sid, mon["block_id"])
+    how = rex.show(sid, win) if app else "the app step is the caller's"
+    return {"session_id": sid, "window_id": win or "", "monitor_id": mon["block_id"] if mon else "", "how": how}
 
 
 PASS_ENV = ("FLEET_TASK_DIR", "FLEET_INBOX", "FLEET_REX_BIN", "FLEET_REX_SERVER", "FLEET_REX_STATE_DIR",
@@ -294,7 +313,57 @@ def _split(rex, sid, anchor, direction, ratio, label, cwd, command):
     return ids[0]
 
 
+class OpenLock(object):
+    """One `open` at a time per user and Rex server, so two at the same instant cannot
+    each create a monitor pane. An flock on an empty file in the temp directory: held
+    only while `open` runs, released by the kernel if the process dies, and it carries
+    no data — the layout is still found by pane labels alone. Waits up to WAIT seconds."""
+
+    WAIT = 30.0
+
+    def __init__(self, server):
+        import hashlib
+        import tempfile
+        tag = hashlib.sha256((server or "local").encode("utf-8")).hexdigest()[:12]
+        self.path = os.path.join(tempfile.gettempdir(), "lysten-hq-open.%d.%s.lock" % (os.getuid(), tag))
+        self.fd = None
+
+    def __enter__(self):
+        import fcntl
+        import time
+        try:
+            fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
+        except OSError as e:
+            raise RexError("cannot take the HQ open lock %s: %s. Nothing was changed." % (clean(self.path), e))
+        st = os.fstat(fd)
+        if st.st_uid != os.getuid() or not stat.S_ISREG(st.st_mode):
+            os.close(fd)
+            raise RexError("the HQ open lock %s is not a file of yours. Nothing was changed." % clean(self.path))
+        end = time.time() + self.WAIT
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() >= end:
+                    os.close(fd)
+                    raise RexError("another `hq.sh open` has been running for %ds; nothing was changed. Run it again when it is done."
+                                   % self.WAIT)
+                time.sleep(0.2)
+        self.fd = fd
+        return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            os.close(self.fd)       # closing releases the flock; the empty file stays, harmlessly
+
+
 def open_hq(kit, adopt=False):
+    with OpenLock(default_server()):
+        return _open_hq(kit, adopt)
+
+
+def _open_hq(kit, adopt=False):
     """Create what is missing of the HQ layout and nothing else. Returns report lines.
 
         orchestrator | monitor

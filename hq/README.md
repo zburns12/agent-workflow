@@ -1,13 +1,16 @@
 # Lysten HQ — Rex command center (R1)
 
-LYS-804 (parent), LYS-805 (this release). **Status: prototype, built and
-tested on the Debian NUC while Phase C was still in progress. Not accepted;
-LYS-805 stays blocked on Phase C (LYS-795) and needs the macOS checks below.**
+LYS-804 (parent), LYS-805 (this release). **Status: prototype. Built on the
+Debian NUC, continued on the Mac (2026-12-11) while Phase C was still in
+progress. Self-tested on both; not accepted. LYS-805 stays blocked on Phase C
+(LYS-795): the live checks, the rebase and the Rex config line below are
+still open.**
 
 HQ is a presentation and navigation layer over the existing fleet:
 
 - a **read-only status adapter** over the task ledger and the driver contract,
-- a **terminal fleet monitor** that is also the **worker picker**,
+- a **terminal fleet monitor** that is also a worker picker,
+- a **native worker picker** in the Rex command palette (`rex.ui.pick`),
 - **return to HQ**, from a shell or as a native Rex action,
 - an **idempotent three-pane layout**: orchestrator, fleet monitor, human shell.
 
@@ -46,11 +49,17 @@ created. New panes are created with `--focus=false`. In the monitor: a row key
 now, `q` quits. To restart the monitor press `q` (its pane closes) and run
 `bin/hq.sh open`; nothing else is touched.
 
+With the Rex config line installed (below), **Lysten HQ: Pick a Worker…** in
+the command palette lists the same rows in the same order — task, then phase /
+worker / review / issue / agent / age and the reason it needs attention; type
+to filter, Return to go. Rows with no Rex session are listed too (nothing is
+hidden) and say so when chosen. **Lysten HQ: Return to HQ** brings you back.
+
 ### What the monitor shows
 
 | Column | Source | Meaning |
 | --- | --- | --- |
-| PHASE | ledger (`fleet-task.sh list`) | workflow phase: dispatched, verifying, follow-up, in-review, merged |
+| PHASE | ledger (`fleet-task.sh list`) | workflow phase: dispatched, verifying, follow-up, in-review, merged — or `unknown` (a phase word HQ does not know) / `error` (a ledger line HQ cannot read) |
 | WORKER | backend (`fleet-ctl.sh state`) | live state: working, blocked, done, dead — or `no-handle`, `unsupported`, `unknown` when there is no usable answer |
 | REVIEW | derived | `ready` (in-review with a PR), `no-pr`, `claimed` (worker says done, not yet verified), `gates-failed`, `verifying`, `merged` |
 | AGE | ledger `updated` | time since the record last changed |
@@ -70,12 +79,22 @@ Missing, failed and stale data are shown as such, never guessed:
   and, in the monitor, the last state it did read and how long ago;
 - when the ledger itself cannot be read, the monitor keeps the last good rows
   on screen under `LEDGER READ FAILED … STALE by <age>` and marks each row;
-- a task with no handle is `no-handle`; a worker whose session is gone is `dead`.
+- a task with no handle is `no-handle`; a worker whose session is gone is `dead`;
+- **no ledger line is dropped.** A phase or delivery word outside HQ's lists
+  shows as `unknown`, a malformed line (field count, task name, a task listed
+  twice) as `error` — both under NEEDS ATTENTION with the reason in NOTE
+  (`unexpected phase 'parked'`), and a header note counts them. The raw text
+  of a bad field is never printed. A line whose name is unusable appears as
+  `(unreadable line N)` and nothing is asked about it; a bad handle is not
+  passed to the driver. (A record the *ledger itself* calls damaged makes
+  `fleet-task.sh list` fail, which is the LEDGER READ FAILED case above.)
 
 Display text is validated against the ledger's own shapes and reduced to
 printable ASCII; worker text (screens, summaries, marker bodies, stderr) is
 never read. A `restricted` task shows `client/(restricted)` and its issue id,
-not its slug (`HQ_SHOW_RESTRICTED=1` shows it). The client column is the
+not its slug; a task whose class could not be read shows `client/(class
+unread)` for the same reason (`HQ_SHOW_RESTRICTED=1` shows both). This is a
+display rule: `status --json` and the picker's item ids carry the task name. The client column is the
 ledger's client slug — already the short alias used in `routing/classes.tsv`.
 
 ## Install
@@ -83,17 +102,41 @@ ledger's client slug — already the short alias used in `routing/classes.tsv`.
 Nothing to build. Requirements: this kit checkout, `python3` (3.8+, standard
 library only) and the Rex CLI the fleet driver already uses.
 
-Optional native actions — add one line to your Rex config
-(`~/.config/rex/init.lua`, or the file `REX_CONFIG` names) and reload it:
+### Rex config change (proposed — not applied; needs Zach's approval)
+
+This Mac has **no** `~/.config/rex/init.lua` today (`rex config check`:
+`exists: no`), so the whole change is a new three-line file, then
+`rex config reload`:
 
 ```lua
+-- ~/.config/rex/init.lua
 dofile(os.getenv("HOME") .. "/code/agent-workflow/hq/init.lua")
+rex.bind("ctrl+shift+h", "lysten_hq_home")
+rex.bind("ctrl+shift+j", "lysten_hq_pick")
 ```
 
-That defines `lysten_hq_home` (return to HQ) and `lysten_hq_pick` (return to
-HQ with focus on the monitor, where one key picks a worker). They appear in
-the command palette; bind keys in your own config, e.g.
-`rex.bind("ctrl+shift+h", "lysten_hq_home")`. The file binds nothing itself.
+The `dofile` line defines two actions; the two `rex.bind` lines are optional
+and the keys are a suggestion (`hq/init.lua` binds nothing itself). The path
+must be the checkout HQ runs from — until LYS-805 merges that is this
+worktree (`~/code/agent-workflow-hq`), afterwards the main checkout.
+`LYSTEN_HQ_KIT=/abs/path` in the Rex server's environment overrides where the
+actions look for `bin/hq.sh`; by default it is the directory above the loaded
+`init.lua`. Try it without touching the config:
+`rex do hq/init.lua --action lysten_hq_home` (as a script the palette list is
+not available, so `lysten_hq_pick` uses its terminal fallback).
+
+| Action | Palette title | What it does |
+| --- | --- | --- |
+| `lysten_hq_home` | Lysten HQ: Return to HQ | shows the HQ session |
+| `lysten_hq_pick` | Lysten HQ: Pick a Worker… | native list (`rex.ui.pick`), attention-first; the choice is checked by `bin/hq.sh goto` (still in the ledger, exact session and pane still exist), its pane is focused, then the app shows that session |
+| `lysten_hq_pick terminal=true` | — (bind or `rex do`) | the terminal picker: HQ with focus on the monitor pane |
+| `lysten_hq_pick task=client/slug` | — | go straight to that task, no list |
+
+`lysten_hq_pick` falls back to the terminal picker by itself when the palette
+cannot show a list: `rex.ui.pick` missing (older server), or it answers
+`unsupported`, `no_client`, `busy` or `failed`. Cancel and timeout do nothing.
+A failure (HQ not open, task gone, session gone) fails the action with one
+sentence; nothing is ever started.
 
 ## Configuration
 
@@ -101,7 +144,7 @@ the command palette; bind keys in your own config, e.g.
 | --- | --- | --- |
 | `HQ_INTERVAL` | 15 | seconds between monitor refreshes, 5–600 |
 | `HQ_STATE_TIMEOUT` | 5 | deadline of one worker state query, 1–60 s |
-| `HQ_REX_BIN` | `FLEET_REX_BIN`, else `rex` on PATH, else the Rex Beta.app bundle | the Rex CLI HQ runs |
+| `HQ_REX_BIN` | `FLEET_REX_BIN`, else `rex` on PATH, else the `Rex.app` / `Rex Beta.app` bundle | the Rex CLI HQ runs |
 | `HQ_REX_SERVER` | `FLEET_REX_SERVER`, else the local server | a `unix://` socket only |
 | `HQ_REX_CLIENT` | the only connected app | which Rex app to switch; `none` skips the app step |
 | `HQ_SHOW_RESTRICTED` | unset | `1` shows restricted task slugs |
@@ -120,8 +163,13 @@ hq/hq.py          command line          bin/hq.sh   entry point
 hq/init.lua       Rex actions           hq/selftest.sh   tests
 ```
 
-`bin/hq.sh status --json` is the seam. A future native Rex block replaces
-`hq_view.py` (and can read the same JSON); the adapter does not change.
+`bin/hq.sh status --json` is the seam (schema 2: rows the adapter could not
+fully read are kept, with `error` set and phase `unknown` / `error`). A future
+native Rex block replaces `hq_view.py` (and can read the same JSON); the
+adapter does not change. The Lua actions hold no logic of their own: they call
+`hq.sh pick --json`, `goto --json --no-app` and `home --json --no-app` (one
+JSON line each, run through a login shell so `python3` is on PATH) and only
+add the palette list and the app's session switch.
 
 The adapter runs exactly three kit commands: `fleet-task.sh list`,
 `fleet-task.sh show <task>` and `fleet-ctl.sh state <handle>` (each in its own
@@ -130,21 +178,32 @@ also checks whether a completion marker *exists* in the inbox — the same
 `{client}--{slug}.finished` / `.gates-failed` names `fleet-watch.sh` uses —
 and never opens or removes one.
 
-### Rex mechanisms used (verified on server API revision 14, Linux)
+### Rex mechanisms used
+
+Verified on the NUC (Linux, server API revision 14) and on this Mac (Rex
+1.0.2-preview.2 CLI and server, API revision 37; the connected app reports
+1.0.1-preview.2). "Private server" = `hq/selftest.sh`; "app" = needs the real
+Rex app and was **not** run.
 
 | Need | Mechanism | Verified |
 | --- | --- | --- |
-| find sessions / panes | `rex ls --json`, `rex block ls -s SESSION --json` (exit 3 = gone) | yes |
-| layout | `rex new LABEL --window`, `rex split --split --ratio --label --focus=false`, `rex block rename` | yes |
-| focus a pane in its session | `rex focus -s SESSION BLOCK` (`session.focus_block`) | yes |
-| switch the app to a session | client action `session.select session_id= window_id=` via `rex -C CLIENT do` | **argv only** — needs a Rex app; the action is in the Mac app's action list (Rex 1.0.1-preview.2) |
-| native actions | `rex.action{name,title,run}`, `rex.call`, `rex.client.queue`, `rex.bind` in `init.lua` | defined, loaded and run; the `session.select` hand-off to an app is not |
-| native list picker | none: this build has no Lua picker/menu API | the app's own `session.switch` ("Change Session…") lists every session but is not attention-ordered |
+| find sessions / panes | `rex ls --json`, `rex block ls -s SESSION --json` (exit 3 = gone) | private server, both |
+| layout | `rex new LABEL --window`, `rex split --split --ratio --label --focus=false`, `rex block rename` | private server, both |
+| focus a pane in its session | `rex focus -s SESSION BLOCK` (`session.focus_block`) | private server, both |
+| switch the app to a session (shell) | client action `session.select session_id= window_id=` via `rex -C CLIENT do`; needs the app's **Remote Control** setting | **argv only** — app |
+| switch the app to a session (action) | `rex.client.queue("session.select", …)` inside the action; goes to the client that ran it | queued on the private server (the CLI reports "not delivered: no client"); delivery — app |
+| native actions | `rex.action{name,title,category,keywords,args,run}` loaded with `dofile` | run both as a script and by a server from its config |
+| native list picker | `rex.ui.pick{title,placeholder,items}` (docs: Custom UI; prompts need control API 17+) | called for real from a server's config: answers `no_client` with no app, and the fallback runs. **The list on screen — app** |
+| run `bin/hq.sh` from an action | `rex.exec(argv,{timeout,env})`, `rex.json.decode` | both contexts |
 
-So "native worker picker" in R1 is: a native action that brings you to the
-monitor pane, where the attention-ordered list takes one key. Client actions
-need the app's **Remote Control** setting (off by default); when it refuses,
-HQ prints Rex's message and changes nothing else.
+Two things the installed build does **not** allow, found here:
+
+- An action cannot call into another session (`session.list_blocks` on a
+  session it is not attached to answers `409 stream is not attached`). The
+  NUC prototype's Lua looked for HQ that way, never found it, and its test
+  passed by accident. The actions now ask `bin/hq.sh` instead.
+- `rex.ui.*` does nothing in a script (`rex do FILE --action …` answers
+  `unsupported`), so the palette list only exists once the config line is in.
 
 ### Background dispatch and focus
 
@@ -167,8 +226,20 @@ workaround was added.
 - **Labels are the only marker.** A pane someone else labels `hq-monitor` is
   taken for HQ's. Two sessions with HQ panes make `open` and `home` stop with
   an error rather than choose.
-- **Two `open` at the same instant** can each create a monitor pane (there is
-  no lock). Close the extra pane.
+- **Two `open` at the same instant** are serialized: `open` holds an `flock`
+  on an empty file in the temp directory
+  (`lysten-hq-open.<uid>.<server>.lock`) while it runs, so the second one
+  waits, then finds the panes by label and creates nothing (tested with four
+  at once). The file holds no data and a crashed `open` leaves no stale lock.
+  What it cannot cover: a pane created by hand, or by an `open` from another
+  user account — then `open` / `home` stop on "more than one session holds HQ
+  panes" as before.
+- **The native picker is one read**, taken when the palette opens (about as
+  long as `hq.sh status`; an action has 30 s in total). It does not refresh
+  while open — the monitor is the live view.
+- **Narrow panes** drop columns right to left: AGENT, ISSUE, NOTE, AGE, REVIEW.
+  Below about 100 columns the reason a row needs attention is cut short; the
+  group heading still says it needs attention.
 - **Refresh cost:** each refresh runs one `list`, then one `show` and one
   `state` per open task. With many tasks on a slow backend raise `HQ_INTERVAL`.
 - **Adopt mode leaves the orchestrator pane unlabelled** on purpose, so if both
@@ -189,36 +260,53 @@ kit scripts, and a private `rex server run` (own socket and state directory,
 (left untouched while Phase C is in flight); `gates.sh` does syntax-check
 `bin/hq.sh`.
 
-**Passed on Linux** (Debian 13, Python 3.13, Rex build 0.0.1794706150, server
-API revision 14) — 71 checks:
+**Passed on macOS** (Darwin 27, bash 3.2.57, Python 3.15, Rex
+1.0.2-preview.2, server API revision 37) — 94 checks, 0 failed, 0 skipped.
+The NUC prototype's 71 checks passed unchanged on this Mac before anything
+was edited; on Linux (Debian 13, API revision 14) only those 71 have been run.
 
 - adapter: phase / worker / review kept apart; blocked, working, review-ready,
   claimed, dead, no-handle, gates-failed, unknown; attention order; restricted
   masking; an absent ledger; reads leave ledger, backend state and inbox
   byte-identical;
 - failed ledger read, hung state query cut off at its deadline, driver exit 3,
-  malformed lines, escape sequences in every text field, stale display;
+  escape sequences in every text field, stale display;
+- **nothing dropped:** an unknown phase, a phase with escape bytes, a bad task
+  name, a short line, a bad handle with an unknown delivery and a task listed
+  twice are all rows under NEEDS ATTENTION with their reason; no state query
+  for a bad handle; the slug of a task with an unread class is hidden;
 - monitor on a pty: draws, `r`, `q`, terminal restored;
-- layout on the private server: open twice (one session, same panes), adopt
-  twice (no new session, orchestrator pane untouched, its program not
-  restarted, focus kept), recreate only a closed monitor;
+- layout on the private server: open twice (one session, same panes), **four
+  opens at once (one session, three panes)**, adopt twice (no new session,
+  orchestrator pane untouched, its program not restarted, focus kept),
+  recreate only a closed monitor;
 - navigation: two synthetic workers focused by exact session, window and block
   id; a gone session and a gone block give an error and start nothing; return
-  to HQ; no session created, no ledger byte changed; `init.lua` finds HQ;
+  to HQ; no session created, no ledger byte changed;
+- **native actions**, as a script and run by the private server from its own
+  config: return to HQ; pick with `task=` (exact session / block / window,
+  pane focused); pick with no app (`rex.ui.pick` asked, `no_client`, terminal
+  fallback with the monitor pane focused); pick on a task with no Rex session
+  (fails with the reason); `pick --json` and `goto --json` shapes;
 - `fleet-ctl.sh state` on a real `rex:` handle through `drivers/rex.sh`.
 
-In those tests the client action is intercepted (there is no Rex app on a
-private server), so they prove *what HQ asks for*, not what the app does.
+In those tests there is no Rex app (a private server has none), so they prove
+*what HQ asks for*, not what the app does. The real server, the real ledger,
+the running orchestrator and its workers were not read or touched.
 
-**Needs live macOS verification** (nothing below was run):
+**Needs live verification with the Rex app** (nothing below was run):
 
-1. `hq/selftest.sh` on the Mac: bash 3.2, the system `python3`, the Rex
-   Beta.app CLI (API revision 24+). The private-server part needs the socket
-   path under `$TMPDIR` to stay under macOS's 104-byte limit.
-2. `session.select` really switches the app, with Remote Control on, and what
-   Rex says when it is off. `goto` twice and `home`, watching the exact target.
-3. `lysten_hq_home` / `lysten_hq_pick` from the palette and from a key: does a
-   Lua action's `rex.client.queue` need Remote Control too?
+1. Install the config lines above, `rex config reload`, open the palette:
+   **Lysten HQ: Pick a Worker…** shows the list (titles, second line, state at
+   the right, filter). If the app (1.0.1-preview.2) answers `unsupported`, the
+   action lands on the monitor pane instead — then the app needs an update.
+2. Choose two workers from the list and **Return to HQ**: the app shows the
+   exact session and pane each time. Does a queued `session.select` from a
+   key or the palette need Remote Control? (Expected: no — only the CLI path
+   does.)
+3. `bin/hq.sh goto` twice and `bin/hq.sh home` from the HQ shell: these use
+   `rex -C CLIENT do session.select` and need Remote Control on; note what
+   Rex says when it is off.
 4. `open --adopt` from the real orchestrator pane, twice: one orchestrator, no
    duplicate, pane sizes acceptable (ratios 45 / 38 are a first guess).
 5. Monitor against the real ledger with two scratch tasks in different states;
@@ -230,9 +318,47 @@ private server), so they prove *what HQ asks for*, not what the app does.
 Items 2–6 are LYS-805's live acceptance list; fixtures above are not a
 substitute for it.
 
+## Integration requirements (after Phase C)
+
+1. Rebase on `main` (this branch is on `06c3d28`; `main` has since taken
+   LYS-796 and more), then re-check every assumption below against the merged
+   `fleet-task.sh`, `fleet-ctl.sh`, `drivers/rex.sh` and `fleet-watch.sh`, and
+   run `hq/selftest.sh` again — its fixtures call the real `fleet-task.sh`
+   (`claim`, `launched`, `phase`, `evidence`), so a changed command line or a
+   new required flag shows there first.
+2. **The Rex CLI on this Mac.** `rex` is not on PATH and the app is
+   `/Applications/Rex.app`, not `Rex Beta.app`. HQ now looks in both bundles,
+   but `drivers/rex.sh` (which HQ's WORKER column goes through) only knows
+   `Rex Beta.app`: the monitor needs `FLEET_REX_BIN` (or
+   `FLEET_REX_APP_BIN`) set the way the orchestrator's environment sets it.
+   `open` passes it to the monitor pane when it is set where `open` runs.
+   Without it every rex worker reads `unknown` (visible, not wrong, but
+   useless). HQ does not change the driver.
+3. Apply the Rex config lines (approval needed), with the path of the
+   checkout HQ will run from, and reload.
+4. Adopt the real orchestrator (`bin/hq.sh open --adopt` in its pane) only
+   after LYS-795; until then use `bin/hq.sh open` (its own session) if at all.
+5. Wire `hq/selftest.sh` into `gates.sh` or leave it manual — undecided;
+   `gates.sh` is untouched (it syntax-checks `bin/hq.sh` only).
+6. Live acceptance list above, then the PR. Human merge.
+
+### Echo command center
+
+LYS-805 asks for the local Echo HQ Rex configuration to be inspected for
+reusable layout / action / picker patterns. **None was found on this Mac**:
+there is no Rex config file (`~/.config/rex/init.lua` does not exist,
+`REX_CONFIG` is unset, the server reports 0 actions and 0 bindings) and no
+Lua file using the Rex API outside this worktree. Nothing was copied from
+anywhere; the patterns here come from the Rex documentation (Custom Actions,
+Custom UI, Lua API) and were checked against the installed build. If the Echo
+configuration lives on another machine or account, point at it and the
+comparison can still be done — UI structure only.
+
 ## Assumptions about Phase C to re-check after it merges
 
-Written against `main` at `06c3d28`. Each is something HQ parses or relies on:
+Written against `main` at `06c3d28`; not re-validated against the merged
+Phase C code (deliberately — that is step 1 above). Each is something HQ
+parses or relies on:
 
 1. `fleet-task.sh list` prints a `#` header and tab-separated
    `task issue phase delivery owner handle`; it needs no `FLEET_ACTOR_KIND`
@@ -240,8 +366,8 @@ Written against `main` at `06c3d28`. Each is something HQ parses or relies on:
 2. `fleet-task.sh show` prints `key=value` lines including `class tier harness
    provider model created updated pr retry`; times are `YYYY-MM-DDTHH:MM:SSZ`.
 3. Phases are the seven in `hq_status.PHASES`, deliveries the four in
-   `DELIVERIES`; a new value makes that row "unexpected shape" (reported, not
-   shown) until the lists are updated.
+   `DELIVERIES`; a new value shows that row as `unknown` under NEEDS
+   ATTENTION until the lists are updated (and REVIEW cannot be derived for it).
 4. Lock notes arrive on stderr as `note: <task> lock: <text>` with `LEFTOVER` /
    `UNKNOWN` prefixes.
 5. `fleet-ctl.sh state` prints one of working / blocked / done / dead, exit 3

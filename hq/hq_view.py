@@ -50,9 +50,18 @@ def fmt_age(seconds):
 
 
 def task_label(row):
-    """client/slug; a restricted task shows its client and issue only."""
-    if row.get("class") == "restricted" and os.environ.get("HQ_SHOW_RESTRICTED") != "1":
-        return "%s/(restricted)" % row["client"]
+    """client/slug; a restricted task shows its client and issue only.
+
+    Fail closed: when the record's class could not be read (`?`), the slug is
+    hidden too, because the task may be restricted. HQ_SHOW_RESTRICTED=1 shows both.
+    """
+    if row["task"].startswith("?line-"):
+        return "(unreadable line %s)" % row["task"][6:]
+    if os.environ.get("HQ_SHOW_RESTRICTED") != "1":
+        if row.get("class") == "restricted":
+            return "%s/(restricted)" % row["client"]
+        if row.get("class", "?") == "?":
+            return "%s/(class unread)" % row["client"]
     return row["task"]
 
 
@@ -71,7 +80,9 @@ def note_for(row, previous):
         parts.append("STALE")
     if row.get("attention") and row["rank"] == 0:
         parts.append(row["attention"])
-    if row.get("worker_detail") and row["worker"] == "unknown":
+    if row.get("read_error") and row.get("attention") != "ledger record unreadable":
+        parts.append("ledger record unreadable")
+    if row.get("worker_detail") and row["worker"] == "unknown" and row["worker_detail"] not in parts[-1:]:
         parts.append(row["worker_detail"])
     prev = (previous or {}).get(row["task"])
     if row["worker"] == "unknown" and prev:
@@ -170,7 +181,8 @@ def render(snap, width=100, color=False, previous=None, stale_since=None, messag
             lines.append(line(
                 {"K": key, "TASK": task_label(r), "PHASE": r["phase"], "WORKER": r["worker"], "REVIEW": r["review"],
                  "AGE": fmt_age(r["age_seconds"]), "ISSUE": r["issue"], "AGENT": agent_label(r), "NOTE": notes[r["task"]]},
-                {"WORKER": worker_color(r), "REVIEW": "yellow" if r["review"] not in ("-", "verifying") else None,
+                {"PHASE": "red" if r["phase"] in (hq_status.PHASE_UNKNOWN, hq_status.PHASE_ERROR) else None,
+                 "WORKER": worker_color(r), "REVIEW": "yellow" if r["review"] not in ("-", "verifying") else None,
                  "NOTE": "red" if r["rank"] == 0 else "dim", "K": "bold"}))
             shown += 1
     if max_rows is not None and len(rows) > shown:
@@ -179,6 +191,38 @@ def render(snap, width=100, color=False, previous=None, stale_since=None, messag
         lines.append("")
         lines.append(message[:width])
     return lines, keymap
+
+
+def picker_items(snap):
+    """The rows as items for a native list picker (rex.ui.pick), attention-first.
+
+    Same order, labels and masking as the table. `id` is the task name; a row
+    that cannot be focused (no Rex session, or an unreadable line) is listed
+    too, so nothing is hidden — choosing it reports why, and starts nothing.
+    """
+    items = []
+    for r in snap["tasks"]:
+        focusable = r["backend"] == "rex" and not r["task"].startswith("?line-")
+        bits = [GROUPS[r["rank"]].lower(), "phase %s" % r["phase"], "worker %s" % r["worker"]]
+        if r["review"] != "-":
+            bits.append("review %s" % r["review"])
+        bits += [r["issue"], agent_label(r), "age %s" % fmt_age(r["age_seconds"])]
+        note = note_for(r, None)
+        if note:
+            bits.append(note)
+        if not focusable:
+            bits.append("no Rex session to go to")
+        items.append({"id": r["task"], "title": hq_status.clean(task_label(r), 80),
+                      "subtitle": hq_status.clean(" | ".join(bits), 200),
+                      "detail": r["worker"] if r["rank"] != 0 else "! " + r["worker"],
+                      "icon": "terminal" if focusable else "tag", "focusable": focusable})
+    return items
+
+
+def picker_title(snap):
+    counts = [sum(1 for r in snap["tasks"] if r["rank"] == i) for i in range(len(GROUPS))]
+    words = ["%d %s" % (n, g) for n, g in zip(counts, ("need attention", "review", "working", "other")) if n]
+    return "Lysten HQ: go to a worker (%s)" % (", ".join(words) or "no open tasks")
 
 
 def term_size():
@@ -195,7 +239,7 @@ def term_size():
 def go(row):
     """Focus one worker; returns the message to show. Never raises."""
     try:
-        return hq_rex.goto_worker(row["handle"], row["task"])
+        return hq_rex.describe(hq_rex.goto_worker(row["handle"], row["task"]))
     except hq_rex.RexError as e:
         return "ERROR: %s" % e
 

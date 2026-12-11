@@ -9,70 +9,138 @@
 -- binds no key by itself (see the commented lines at the end).
 --
 --   lysten_hq_home   show the HQ session in the app that ran the action
---   lysten_hq_pick   the same, and put focus on the fleet monitor pane, where
---                    one key (1-9, a-z) jumps to that worker's session
+--   lysten_hq_pick   a native list of the fleet in the command palette
+--                    (rex.ui.pick), attention-first; choosing a row focuses
+--                    that worker's existing session and pane
 --
--- Both only navigate. They find HQ by its pane labels (hq-monitor, hq-shell,
--- hq-orchestrator — set by bin/hq.sh open), never by a session name, and they
--- do nothing when HQ is not open or is found twice.
+-- Both only navigate. The list and every check come from bin/hq.sh (the same
+-- read-only adapter the monitor uses); nothing here dispatches, prompts,
+-- kills or writes. When the palette cannot show a list (an older app, no app,
+-- `rex do` from a shell) lysten_hq_pick falls back to the terminal picker:
+-- it shows HQ with focus on the monitor pane, where one key picks a worker.
+--
+-- HQ is found by its pane labels (hq-monitor, hq-shell, hq-orchestrator — set
+-- by bin/hq.sh open), never by a session name.
 
-local HQ_LABELS = { ["hq-monitor"] = true, ["hq-shell"] = true, ["hq-orchestrator"] = true }
+-- The kit this file belongs to: LYSTEN_HQ_KIT, else the directory above hq/.
+local function kit_root()
+  local v = os.getenv("LYSTEN_HQ_KIT")
+  if v and v:sub(1, 1) == "/" then return v end
+  local src = (debug and debug.getinfo and debug.getinfo(1, "S").source) or ""
+  local dir = src:match("^@?(/.*)/hq/[^/]+$")
+  if dir then return dir end
+  return (os.getenv("HOME") or "") .. "/code/agent-workflow"
+end
+local KIT = kit_root()
 
--- find_hq() -> { session_id, window_id, monitor_id } | nil, reason
-local function find_hq()
-  local listed = rex.call("session.list", {})
-  local found = {}
-  for _, s in ipairs(listed.sessions or {}) do
-    local ok, res = pcall(rex.call, "session.list_blocks", { session_id = s.session_id })
-    if ok and res then
-      local hit
-      for _, b in ipairs(res.blocks or {}) do
-        if HQ_LABELS[b.label] and b.placement == "placed" then
-          hit = hit or { session_id = s.session_id, window_id = b.window_id }
-          if b.label == "hq-monitor" then
-            hit.monitor_id = b.block_id
-            hit.window_id = b.window_id
-          end
-        end
-      end
-      if hit then found[#found + 1] = hit end
+local POSIX_SHELLS = { zsh = true, bash = true, sh = true, dash = true, ksh = true }
+
+-- hq(args, seconds, env) -> table | nil, message
+-- Runs bin/hq.sh through a login shell (an action starts from the Rex
+-- server's environment, which may lack python3 on PATH) and reads the one
+-- JSON line that starts with {"hq": — anything a profile prints is skipped.
+local function hq(args, seconds, env)
+  local shell = os.getenv("SHELL") or ""
+  if not POSIX_SHELLS[shell:match("([^/]+)$") or ""] then shell = "/bin/sh" end
+  local argv = { shell, "-l", "-c", 'exec "$@"', "hq", KIT .. "/bin/hq.sh" }
+  for _, a in ipairs(args) do argv[#argv + 1] = a end
+  local r, err = rex.exec(argv, { timeout = seconds, env = env, stderr = false })
+  if r == nil then return nil, "cannot run bin/hq.sh: " .. tostring(err) end
+  if r.timed_out then return nil, "bin/hq.sh did not answer within " .. seconds .. "s" end
+  for line in (r.stdout or ""):gmatch("[^\r\n]+") do
+    if line:sub(1, 6) == '{"hq":' then
+      local data = rex.json.decode(line)
+      if type(data) == "table" then return data end
     end
   end
-  if #found == 0 then return nil, "Lysten HQ is not open (run bin/hq.sh open)" end
-  if #found > 1 then return nil, "more than one session holds HQ panes; nothing was changed" end
-  return found[1]
+  return nil, "bin/hq.sh gave no answer (exit " .. tostring(r.code) .. "); try: " .. KIT .. "/bin/hq.sh doctor"
 end
 
-local function show(hq)
-  local ok, err = pcall(rex.client.queue, "session.select",
-    { session_id = hq.session_id, window_id = hq.window_id })
-  return { session_id = hq.session_id, window_id = hq.window_id, monitor_id = hq.monitor_id,
-           shown = ok, error = (not ok) and tostring(err) or nil }
+-- Ask the app that ran the action to show a session. Never raises: with no
+-- app (rex do from a shell) the result says shown = false and why.
+local function select_session(session_id, window_id)
+  local a = { session_id = session_id }
+  if type(window_id) == "string" and window_id ~= "" then a.window_id = window_id end
+  local ok, err = pcall(rex.client.queue, "session.select", a)
+  return ok, (not ok) and tostring(err) or nil
+end
+
+-- Find HQ (by its pane labels, through bin/hq.sh — an action can only call
+-- into its own session, so the search is the CLI's) and show it. monitor =
+-- true also focuses the monitor pane: that is the terminal picker.
+local function go_home(monitor)
+  local args = { "home", "--json", "--no-app" }
+  if monitor then args[#args + 1] = "--monitor" end
+  local at, err = hq(args, 12)
+  if not at then error("Lysten HQ: " .. err, 0) end
+  if not at.ok then error("Lysten HQ: " .. tostring(at.error), 0) end
+  local ok, qerr = select_session(at.session_id, at.window_id)
+  return { session_id = at.session_id, window_id = at.window_id, monitor_id = at.monitor_id,
+           shown = ok, error = qerr }
+end
+
+local function terminal_pick(reason)
+  local res = go_home(true)
+  res.picker = "terminal"
+  res.fallback = reason
+  return res
 end
 
 rex.action({
   name = "lysten_hq_home",
   title = "Lysten HQ: Return to HQ",
+  category = "Lysten HQ",
+  keywords = "fleet home orchestrator",
   run = function()
-    local hq, why = find_hq()
-    if not hq then return { shown = false, error = why } end
-    return show(hq)
+    return go_home(false)
   end,
 })
 
 rex.action({
   name = "lysten_hq_pick",
-  title = "Lysten HQ: Pick a Worker",
-  run = function()
-    local hq, why = find_hq()
-    if not hq then return { shown = false, error = why } end
-    if hq.monitor_id then
-      pcall(rex.call, "session.focus_block", { session_id = hq.session_id, block_id = hq.monitor_id })
+  title = "Lysten HQ: Pick a Worker…",
+  description = "List the fleet, attention first, and go to a worker's existing session. Read-only.",
+  category = "Lysten HQ",
+  keywords = "fleet worker task blocked review",
+  -- task: skip the list and go to this client/slug.  terminal: use the monitor pane's picker.
+  args = { task = "string?", terminal = "boolean?" },
+  run = function(ctx, args)
+    if args.terminal then return terminal_pick("asked") end
+    local task = args.task
+    if task == nil then
+      if not (rex.ui and rex.ui.pick) then return terminal_pick("unsupported") end
+      local data, err = hq({ "pick", "--json" }, 22)
+      if not data then error("Lysten HQ: " .. err, 0) end
+      if not data.ok then error("Lysten HQ: the ledger could not be read: " .. tostring(data.error), 0) end
+      local items = {}
+      for _, it in ipairs(data.items or {}) do
+        items[#items + 1] = { id = it.id, title = it.title, subtitle = it.subtitle, detail = it.detail, icon = it.icon }
+      end
+      if #items == 0 then error("Lysten HQ: no open tasks in the ledger", 0) end
+      -- Called directly (not through pcall): a prompt can only pause run itself.
+      local choice, why = rex.ui.pick({
+        title = data.title or "Lysten HQ: go to a worker",
+        placeholder = "Filter by task, issue, state…",
+        items = items,
+      })
+      if choice == nil then
+        if why == "cancelled" or why == "timeout" then return end
+        return terminal_pick(why or "failed")   -- no_client, unsupported, busy, failed
+      end
+      task = choice
     end
-    return show(hq)
+    -- The checks (still in the ledger, exact session and pane still exist) and
+    -- the pane focus are bin/hq.sh's; the app step is this action's own client.
+    local went, err = hq({ "goto", "--json", "--no-app", task }, 12, { HQ_REX_CLIENT = "none" })
+    if not went then error("Lysten HQ: " .. err, 0) end
+    if not went.ok then error("Lysten HQ: " .. tostring(went.error), 0) end
+    local ok, qerr = select_session(went.session_id, went.window_id)
+    return { picker = "native", task = went.task, session_id = went.session_id, block_id = went.block_id,
+             window_id = went.window_id, shown = ok, error = qerr }
   end,
 })
 
 -- Keys are yours to choose; uncomment and adjust in your own init.lua:
 -- rex.bind("ctrl+shift+h", "lysten_hq_home")
 -- rex.bind("ctrl+shift+j", "lysten_hq_pick")
+-- rex.bind("ctrl+shift+k", "lysten_hq_pick", { terminal = true })

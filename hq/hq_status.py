@@ -30,7 +30,7 @@ import stat
 import subprocess
 import time
 
-SCHEMA = 1
+SCHEMA = 2      # 2: rows the adapter cannot fully read are kept (phase unknown / error, `error` set)
 
 PHASES = ("dispatched", "verifying", "follow-up", "in-review", "merged", "closed", "abandoned")
 DELIVERIES = ("not-required", "pending", "approved", "delivered")
@@ -42,6 +42,14 @@ BACKEND_STATES = ("working", "blocked", "done", "dead")
 #   unknown      the read failed: non-zero exit, a word outside the
 #                vocabulary, or the deadline passed
 WORKER_STATES = BACKEND_STATES + ("no-handle", "unsupported", "unknown")
+# What the adapter shows in place of a ledger value it does not recognise. A
+# row is never dropped for it: it is kept, ranked NEEDS ATTENTION, and `error`
+# says what was unexpected.
+#   unknown  the line is well-formed but the phase / delivery word is not in
+#            the lists above (the kit grew a value HQ does not know yet)
+#   error    the line itself is malformed (field count, task name)
+PHASE_UNKNOWN, PHASE_ERROR = "unknown", "error"
+WORD_RE = re.compile(r"[A-Za-z0-9_-]{1,24}")
 
 TASK_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9_-]{0,63})/([A-Za-z0-9][A-Za-z0-9_-]{0,127})")
 ISSUE_RE = re.compile(r"[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,8}")
@@ -116,13 +124,69 @@ def parse_time(s):
         return None
 
 
+def _quote(word):
+    """An unexpected ledger word, for a message: itself when harmless, else `?`."""
+    return word if WORD_RE.fullmatch(word or "") else "?"
+
+
+def parse_list_line(line, number, seen):
+    """One data line of `fleet-task.sh list` -> a row dict. Never drops a line.
+
+    A row that reads cleanly has error "". Anything else is KEPT with `error`
+    set, so it shows under NEEDS ATTENTION instead of vanishing:
+      - an unrecognised phase or delivery word -> that field is "unknown"
+        (the raw word is in `error` when it is a plain word);
+      - a bad issue id -> "?"; a bad handle -> no handle, `handle_bad`;
+      - a wrong field count or task name -> phase "error"; when even the name
+        is unusable the row is named `?line-N` and nothing is asked about it.
+    """
+    f = line.split("\t")
+    m = TASK_RE.fullmatch(f[0])
+    problems = []
+    named = m is not None and f[0] not in seen
+    if m is None:
+        problems.append("task name not well-formed")
+    elif not named:
+        problems.append("task listed twice")
+    row = {"task": f[0] if named else "?line-%d" % number,
+           "client": m.group(1) if named else "?", "slug": m.group(2) if named else "?",
+           "issue": "?", "phase": PHASE_ERROR, "delivery": "unknown", "owner": "-", "handle": "-",
+           "named": named, "handle_bad": False}
+    if len(f) != 6:
+        problems.append("ledger line has %d field(s), expected 6" % len(f))
+    else:
+        if ISSUE_RE.fullmatch(f[1]):
+            row["issue"] = f[1]
+        else:
+            problems.append("issue id not well-formed")
+        if not named:
+            pass                                   # phase stays "error": the line cannot be trusted
+        elif f[2] in PHASES:
+            row["phase"] = f[2]
+        else:
+            row["phase"] = PHASE_UNKNOWN
+            problems.append("unexpected phase '%s'" % _quote(f[2]))
+        if f[3] in DELIVERIES:
+            row["delivery"] = f[3]
+        else:
+            problems.append("unexpected delivery '%s'" % _quote(f[3]))
+        row["owner"] = clean(f[4], 80)
+        if f[5] == "-" or HANDLE_RE.fullmatch(f[5]):
+            row["handle"] = f[5]
+        else:
+            row["handle_bad"] = True
+            problems.append("handle not well-formed")
+    row["error"] = "; ".join(problems)
+    return row
+
+
 def read_ledger_list(root):
     """`fleet-task.sh list` -> (rows, lock_notes, note, ok).
 
     rows: dicts with task, client, slug, issue, phase, delivery, owner,
-    handle — every field validated; a line that fails is counted in `note`,
-    never shown raw. ok is False only when the ledger could not be read at
-    all (then note says why).
+    handle, error — every field validated (see parse_list_line). A line that
+    fails validation is still a row, marked; its raw text is never shown. ok
+    is False only when the ledger could not be read at all (then note says why).
     """
     rc, out, err = _run([os.path.join(root, "bin", "fleet-task.sh"), "list"], LEDGER_TIMEOUT, want_stderr=True)
     if rc is None:
@@ -130,31 +194,29 @@ def read_ledger_list(root):
     if rc != 0:
         first = (err.strip().splitlines() or ["no message"])[0]
         return [], {}, "ledger list failed (exit %d): %s" % (rc, clean(first, 160)), False
-    rows, bad = [], 0
+    rows, bad, seen = [], 0, set()
     for line in out.splitlines():
         if not line or line.startswith("#"):
             continue
-        f = line.split("\t")
-        m = TASK_RE.fullmatch(f[0]) if len(f) == 6 else None
-        if (m is None or not ISSUE_RE.fullmatch(f[1]) or f[2] not in PHASES or f[3] not in DELIVERIES
-                or not (f[5] == "-" or HANDLE_RE.fullmatch(f[5]))):
+        row = parse_list_line(line, len(rows) + 1, seen)
+        if row["named"]:
+            seen.add(row["task"])
+        if row["error"]:
             bad += 1
-            continue
-        rows.append({"task": f[0], "client": m.group(1), "slug": m.group(2), "issue": f[1], "phase": f[2],
-                     "delivery": f[3], "owner": clean(f[4], 80), "handle": f[5]})
+        rows.append(row)
     locks = {}
     for line in err.splitlines():
         m = re.match(r"note: (\S+) lock: (.*)$", line)
         if m and TASK_RE.fullmatch(m.group(1)):
             text = m.group(2)
             locks[m.group(1)] = "leftover" if text.startswith("LEFTOVER") else ("unknown" if text.startswith("UNKNOWN") else "held")
-    error = None
-    if bad:
-        error = "%d ledger line(s) had an unexpected shape and are not shown" % bad
+    notes = []
     if len(rows) > MAX_TASKS:
-        error = "showing the first %d of %d open tasks" % (MAX_TASKS, len(rows))
+        notes.append("showing the first %d of %d open tasks" % (MAX_TASKS, len(rows)))
         rows = rows[:MAX_TASKS]
-    return rows, locks, error or "", True
+    if bad:
+        notes.append("%d ledger line(s) had an unexpected shape; shown under NEEDS ATTENTION" % bad)
+    return rows, locks, "; ".join(notes), True
 
 
 def read_ledger_show(root, task):
@@ -207,6 +269,7 @@ def marker_name(client, slug):
 def read_markers(rows, inbox):
     """Completion markers by existence only: task -> finished | gates-failed | ambiguous | none."""
     names = {}
+    rows = [r for r in rows if r.get("named", True)]      # a `?line-N` row has no marker name
     for r in rows:
         names.setdefault(marker_name(r["client"], r["slug"]).lower(), []).append(r["task"])
     res = {}
@@ -259,6 +322,8 @@ WAITING_ON_WORKER = ("dispatched", "follow-up", "verifying")
 def attention(row):
     """(rank, reason). 0 needs a human, 1 review, 2 working, 3 other."""
     w, phase = row["worker"], row["phase"]
+    if row.get("error"):
+        return 0, row["error"]
     if row.get("read_error"):
         return 0, "ledger record unreadable"
     if w == "blocked":
@@ -293,7 +358,11 @@ def snapshot(root=None, state_timeout=None, now=None):
     markers = read_markers(rows, inbox)
 
     def one(r):
+        if not r["named"]:                  # nothing can be asked about a line with no usable name
+            return {}, "", "unknown", "ledger line unreadable"
         fields, err = read_ledger_show(root, r["task"])
+        if r["handle_bad"]:
+            return fields, err, "unknown", "handle not well-formed"
         state, detail = read_worker_state(root, r["handle"], state_timeout)
         return fields, err, state, detail
 
@@ -304,6 +373,7 @@ def snapshot(root=None, state_timeout=None, now=None):
         stamp = now if now is not None else time.time()
         for r, (fields, err, state, detail) in zip(rows, results):
             row = dict(r)
+            del row["named"], row["handle_bad"]
             row["backend"] = r["handle"].split(":", 1)[0] if r["handle"] != "-" else "-"
             for k in ("class", "tier", "harness", "provider", "model", "created", "updated"):
                 row[k] = fields.get(k, "?")
