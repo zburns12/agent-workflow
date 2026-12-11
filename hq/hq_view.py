@@ -220,7 +220,8 @@ def picker_items(snap):
             bits.append("no Rex session to go to")
         items.append({"id": r["task"], "title": hq_status.clean(task_label(r), 80),
                       "subtitle": hq_status.clean(" | ".join(bits), 200),
-                      "detail": r["worker"] if r["rank"] != 0 else "! " + r["worker"],
+                      "detail": (r["worker"] if r["rank"] != 0 else "! " + r["worker"])
+                                + ("" if focusable else " (no session)"),
                       "icon": "terminal" if focusable else "tag", "focusable": focusable})
     return items
 

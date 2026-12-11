@@ -104,7 +104,7 @@ check "table: HQ_SHOW_RESTRICTED=1 shows it" "$(if has "$TXT2" h-secret; then ec
 PJ="$("$HQ" pick --json 2>/dev/null)"
 pj() { python3 -c 'import json,sys; d=json.loads(sys.argv[1]); i={x["id"]:x for x in d["items"]}; print(eval(sys.argv[2]))' "$PJ" "$1" 2>&1; }
 check "pick --json: one line starting {\"hq\":, every open task, in the table's order" "$(if [[ "$(printf '%s\n' "$PJ" | wc -l | tr -d ' ')" == 1 && "$PJ" == '{"hq": "pick"'* && "$(pj 'd["ok"], [x["id"] for x in d["items"]]')" == "(True, $(q '[x["task"] for x in s["tasks"]]'))" ]]; then echo 0; else echo 1; fi)" "$PJ"
-check "pick --json: attention rows are marked, a restricted slug is masked, mock rows say they cannot be focused" "$(if [[ "$(pj 'i["fleet/a-blocked"]["detail"], i["abs/h-secret"]["title"], i["fleet/b-working"]["focusable"], "no Rex session" in i["fleet/b-working"]["subtitle"], "need attention" in d["title"]')" == "('! blocked', 'abs/(restricted)', False, True, True)" ]]; then echo 0; else echo 1; fi)" "$(pj 'd')"
+check "pick --json: attention rows are marked, a restricted slug is masked, mock rows say they cannot be focused" "$(if [[ "$(pj 'i["fleet/a-blocked"]["detail"], i["abs/h-secret"]["title"], i["fleet/b-working"]["focusable"], "no Rex session" in i["fleet/b-working"]["subtitle"], "need attention" in d["title"]')" == "('! blocked (no session)', 'abs/(restricted)', False, True, True)" ]]; then echo 0; else echo 1; fi)" "$(pj 'd')"
 
 echo "== 2. adapter: failed, slow, hostile and unsupported reads (stub kit)"
 STUB="$T/stubkit"; mkdir -p "$STUB/bin"

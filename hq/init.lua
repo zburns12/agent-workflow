@@ -122,22 +122,31 @@ rex.action({
       local data, err = hq({ "pick", "--json" }, 22)
       if not data then error("Lysten HQ: " .. err, 0) end
       if not data.ok then error("Lysten HQ: the ledger could not be read: " .. tostring(data.error), 0) end
-      local items = {}
+      local items, nowhere, labels = {}, {}, {}
       for _, it in ipairs(data.items or {}) do
         items[#items + 1] = { id = it.id, title = it.title, subtitle = it.subtitle, detail = it.detail, icon = it.icon }
+        if it.focusable == false then nowhere[it.id] = true end
+        labels[it.id] = it.title
       end
       if #items == 0 then error("Lysten HQ: no open tasks in the ledger", 0) end
-      -- Called directly (not through pcall): a prompt can only pause run itself.
-      local choice, why = rex.ui.pick({
-        title = data.title or "Lysten HQ: go to a worker",
-        placeholder = "Filter by task, issue, state…",
-        items = items,
-      })
-      if choice == nil then
-        if why == "cancelled" or why == "timeout" then return end
-        return terminal_pick(why or "failed")   -- no_client, unsupported, busy, failed
+      -- A row with no Rex session is listed (nothing is hidden) but is not a
+      -- place to go: choosing one asks again, saying so, instead of failing.
+      local title = data.title or "Lysten HQ: go to a worker"
+      for _ = 1, 5 do
+        -- Called directly (not through pcall): a prompt can only pause run itself.
+        local choice, why = rex.ui.pick({
+          title = title,
+          placeholder = "Filter by task, issue, state…",
+          items = items,
+        })
+        if choice == nil then
+          if why == "cancelled" or why == "timeout" then return end
+          return terminal_pick(why or "failed")   -- no_client, unsupported, busy, failed
+        end
+        if not nowhere[choice] then task = choice break end
+        title = tostring(labels[choice] or choice) .. " has no Rex session to go to. Pick another, or Esc"
       end
-      task = choice
+      if task == nil then return end
     end
     -- The checks (still in the ledger, exact session and pane still exist) and
     -- the pane focus are bin/hq.sh's; the app step is this action's own client.
