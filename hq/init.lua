@@ -44,7 +44,17 @@ local function hq(args, seconds, env)
   if not POSIX_SHELLS[shell:match("([^/]+)$") or ""] then shell = "/bin/sh" end
   local argv = { shell, "-l", "-c", 'exec "$@"', "hq", KIT .. "/bin/hq.sh" }
   for _, a in ipairs(args) do argv[#argv + 1] = a end
-  local r, err = rex.exec(argv, { timeout = seconds, env = env, stderr = false })
+  -- LYSTEN_HQ_ENV: an optional global table of environment variables for bin/hq.sh,
+  -- set in the Rex config BEFORE the dofile line (e.g. FLEET_TASK_DIR for a scratch
+  -- ledger). Unset in normal use: HQ then reads what the kit reads.
+  local merged = {}
+  if type(LYSTEN_HQ_ENV) == "table" then
+    for k, v in pairs(LYSTEN_HQ_ENV) do
+      if type(k) == "string" and type(v) == "string" then merged[k] = v end
+    end
+  end
+  for k, v in pairs(env or {}) do merged[k] = v end
+  local r, err = rex.exec(argv, { timeout = seconds, env = merged, stderr = false })
   if r == nil then return nil, "cannot run bin/hq.sh: " .. tostring(err) end
   if r.timed_out then return nil, "bin/hq.sh did not answer within " .. seconds .. "s" end
   for line in (r.stdout or ""):gmatch("[^\r\n]+") do

@@ -60,15 +60,15 @@ snap() { "$HQ" status --json > "$T/snap.json" 2>"$T/snap.err"; }
 q() { python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); t={x["task"]:x for x in s["tasks"]}; print(eval(sys.argv[2]))' "$T/snap.json" "$1" 2>&1; }
 
 echo "== 1. adapter: synthetic ledger, mock backend"
-snap; check "an absent ledger reads as empty, ledger_ok" "$([[ "$(q 's["ledger_ok"], len(s["tasks"])')" == "(True, 0)" ]]; echo $?)" "$(cat "$T/snap.json" "$T/snap.err")"
-check "reading an absent ledger does not create it" "$([[ ! -e "$FLEET_TASK_DIR" ]]; echo $?)"
+snap; check "an absent ledger reads as empty, ledger_ok" "$(if [[ "$(q 's["ledger_ok"], len(s["tasks"])')" == "(True, 0)" ]]; then echo 0; else echo 1; fi)" "$(cat "$T/snap.json" "$T/snap.err")"
+check "reading an absent ledger does not create it" "$(if [[ ! -e "$FLEET_TASK_DIR" ]]; then echo 0; else echo 1; fi)"
 
 claim fleet a-blocked  LYS-9001 internal mock:w.a;  mockstate w.a blocked
 claim fleet b-working  LYS-9002 internal mock:w.b;  mockstate w.b working
-claim fleet c-review   LYS-9003 internal mock:w.c;  mockstate w.c done
+claim fleet c-review   LYS-9003 internal mock:w.c;  mockstate w.c "done"
 ft phase fleet/c-review verifying; ft phase fleet/c-review in-review
 ft evidence fleet/c-review pr https://github.com/example/repo/pull/7
-claim fleet d-claimed  LYS-9004 internal mock:w.d;  mockstate w.d done; : > "$FLEET_INBOX/fleet--d-claimed.finished"
+claim fleet d-claimed  LYS-9004 internal mock:w.d;  mockstate w.d "done"; : > "$FLEET_INBOX/fleet--d-claimed.finished"
 claim fleet e-dead     LYS-9005 internal mock:w.gone
 claim fleet f-nohandle LYS-9006 internal
 claim abs   g-gates    LYS-9007 client-confidential mock:w.g; mockstate w.g working; : > "$FLEET_INBOX/abs--g-gates.gates-failed"
@@ -79,8 +79,8 @@ claim fleet j-closed   LYS-9010 internal mock:w.j; ft phase fleet/j-closed aband
 BEFORE="$(tree_sum "$FLEET_TASK_DIR"; tree_sum "$FLEET_MOCK_DIR"; tree_sum "$FLEET_INBOX")"
 snap
 check "status --json exits 0 on a readable ledger" $?
-check "schema 2, nine open tasks (the abandoned one is not listed)" "$([[ "$(q 's["schema"], len(s["tasks"])')" == "(2, 9)" ]]; echo $?)" "$(q 'sorted(t)')"
-exp() { check "$1" "$([[ "$(q "$2")" == "$3" ]]; echo $?)" "got: $(q "$2")"; }
+check "schema 2, nine open tasks (the abandoned one is not listed)" "$(if [[ "$(q 's["schema"], len(s["tasks"])')" == "(2, 9)" ]]; then echo 0; else echo 1; fi)" "$(q 'sorted(t)')"
+exp() { check "$1" "$(if [[ "$(q "$2")" == "$3" ]]; then echo 0; else echo 1; fi)" "got: $(q "$2")"; }
 exp "blocked worker: rank 0"                    't["fleet/a-blocked"]["worker"], t["fleet/a-blocked"]["rank"]' "('blocked', 0)"
 exp "working worker: rank 2, phase kept apart"  't["fleet/b-working"]["worker"], t["fleet/b-working"]["phase"], t["fleet/b-working"]["rank"]' "('working', 'dispatched', 2)"
 exp "in-review with a PR: review ready, rank 1" 't["fleet/c-review"]["phase"], t["fleet/c-review"]["review"], t["fleet/c-review"]["rank"]' "('in-review', 'ready', 1)"
@@ -94,17 +94,17 @@ exp "attention-first order"                     '[x["rank"] for x in s["tasks"]]
 exp "clean rows carry no error"                 'sorted(set(x["error"] for x in s["tasks"]))' "['']"
 exp "age comes from the ledger's updated time"  'all(isinstance(x["age_seconds"], int) and 0 <= x["age_seconds"] < 600 for x in s["tasks"])' "True"
 AFTER="$(tree_sum "$FLEET_TASK_DIR"; tree_sum "$FLEET_MOCK_DIR"; tree_sum "$FLEET_INBOX")"
-check "a read changes nothing: ledger, backend state and inbox are byte-identical" "$([[ "$BEFORE" == "$AFTER" ]]; echo $?)"
+check "a read changes nothing: ledger, backend state and inbox are byte-identical" "$(if [[ "$BEFORE" == "$AFTER" ]]; then echo 0; else echo 1; fi)"
 
 TXT="$(COLUMNS=160 "$HQ" status 2>&1)"
-check "table: groups in order" "$(python3 -c 'import sys; x=sys.argv[1]; a=[x.index(g) for g in ("NEEDS ATTENTION (","REVIEW (","WORKING (")]; sys.exit(0 if a==sorted(a) else 1)' "$TXT"; echo $?)" "$TXT"
-check "table: a restricted task's slug is not shown" "$(! has "$TXT" h-secret && has "$TXT" "abs/(restricted)"; echo $?)" "$TXT"
+check "table: groups in order" "$(if python3 -c 'import sys; x=sys.argv[1]; a=[x.index(g) for g in ("NEEDS ATTENTION (","REVIEW (","WORKING (")]; sys.exit(0 if a==sorted(a) else 1)' "$TXT"; then echo 0; else echo 1; fi)" "$TXT"
+check "table: a restricted task's slug is not shown" "$(if ! has "$TXT" h-secret && has "$TXT" "abs/(restricted)"; then echo 0; else echo 1; fi)" "$TXT"
 TXT2="$(HQ_SHOW_RESTRICTED=1 "$HQ" status 2>&1)"
-check "table: HQ_SHOW_RESTRICTED=1 shows it" "$(has "$TXT2" h-secret; echo $?)"
+check "table: HQ_SHOW_RESTRICTED=1 shows it" "$(if has "$TXT2" h-secret; then echo 0; else echo 1; fi)"
 PJ="$("$HQ" pick --json 2>/dev/null)"
 pj() { python3 -c 'import json,sys; d=json.loads(sys.argv[1]); i={x["id"]:x for x in d["items"]}; print(eval(sys.argv[2]))' "$PJ" "$1" 2>&1; }
-check "pick --json: one line starting {\"hq\":, every open task, in the table's order" "$([[ "$(printf '%s\n' "$PJ" | wc -l | tr -d ' ')" == 1 && "$PJ" == '{"hq": "pick"'* && "$(pj 'd["ok"], [x["id"] for x in d["items"]]')" == "(True, $(q '[x["task"] for x in s["tasks"]]'))" ]]; echo $?)" "$PJ"
-check "pick --json: attention rows are marked, a restricted slug is masked, mock rows say they cannot be focused" "$([[ "$(pj 'i["fleet/a-blocked"]["detail"], i["abs/h-secret"]["title"], i["fleet/b-working"]["focusable"], "no Rex session" in i["fleet/b-working"]["subtitle"], "need attention" in d["title"]')" == "('! blocked', 'abs/(restricted)', False, True, True)" ]]; echo $?)" "$(pj 'd')"
+check "pick --json: one line starting {\"hq\":, every open task, in the table's order" "$(if [[ "$(printf '%s\n' "$PJ" | wc -l | tr -d ' ')" == 1 && "$PJ" == '{"hq": "pick"'* && "$(pj 'd["ok"], [x["id"] for x in d["items"]]')" == "(True, $(q '[x["task"] for x in s["tasks"]]'))" ]]; then echo 0; else echo 1; fi)" "$PJ"
+check "pick --json: attention rows are marked, a restricted slug is masked, mock rows say they cannot be focused" "$(if [[ "$(pj 'i["fleet/a-blocked"]["detail"], i["abs/h-secret"]["title"], i["fleet/b-working"]["focusable"], "no Rex session" in i["fleet/b-working"]["subtitle"], "need attention" in d["title"]')" == "('! blocked', 'abs/(restricted)', False, True, True)" ]]; then echo 0; else echo 1; fi)" "$(pj 'd')"
 
 echo "== 2. adapter: failed, slow, hostile and unsupported reads (stub kit)"
 STUB="$T/stubkit"; mkdir -p "$STUB/bin"
@@ -141,7 +141,7 @@ EOF
 chmod +x "$STUB/bin/"*.sh
 export STUB_LOG="$T/stub.log"
 T0=$(date +%s); HQ_KIT_ROOT="$STUB" HQ_STATE_TIMEOUT=1 "$HQ" status --json > "$T/snap.json" 2>"$T/snap.err"; T1=$(date +%s)
-check "a hung state query is cut off at the deadline (took $((T1 - T0))s)" "$([[ $((T1 - T0)) -le 8 ]]; echo $?)"
+check "a hung state query is cut off at the deadline (took $((T1 - T0))s)" "$(if [[ $((T1 - T0)) -le 8 ]]; then echo 0; else echo 1; fi)"
 exp "timed-out read: unknown, with the reason"   't["fleet/slow"]["worker"], "timed out" in t["fleet/slow"]["worker_detail"]' "('unknown', True)"
 exp "driver exit 3: unsupported, never faked"    't["fleet/unsup"]["worker"]' "unsupported"
 exp "a state word with escape bytes: unknown"    't["fleet/evil"]["worker"]' "unknown"
@@ -153,24 +153,24 @@ exp "a short line: phase error, rank 0, its record still read" 't["fleet/short"]
 exp "a bad handle and delivery: kept, unknown, no state query" 't["fleet/hand"]["phase"], t["fleet/hand"]["delivery"], t["fleet/hand"]["handle"], t["fleet/hand"]["worker"], t["fleet/hand"]["rank"]' "('dispatched', 'unknown', '-', 'unknown', 0)"
 exp "a task listed twice: the second is an error row" 't["?line-8"]["phase"], t["?line-8"]["attention"], t["fleet/slow"]["error"]' "('error', 'task listed twice', '')"
 exp "hostile record values become ?"             't["fleet/evil"]["model"], t["fleet/evil"]["harness"], t["fleet/evil"]["class"], t["fleet/evil"]["updated"], t["fleet/evil"]["age_seconds"]' "('?', '?', '?', '?', None)"
-check "no control byte anywhere in the snapshot or the table" "$(python3 -c '
+check "no control byte anywhere in the snapshot or the table" "$(if python3 -c '
 import json,sys,re
 raw=open(sys.argv[1]).read(); s=json.loads(raw)
 flat=json.dumps(s, ensure_ascii=False)
-sys.exit(1 if re.search(r"[\x00-\x09\x0b-\x1f\x7f]", flat) or "\\u001b" in raw or "\\u0007" in raw else 0)' "$T/snap.json"; echo $?)"
+sys.exit(1 if re.search(r"[\x00-\x09\x0b-\x1f\x7f]", flat) or "\\u001b" in raw or "\\u0007" in raw else 0)' "$T/snap.json"; then echo 0; else echo 1; fi)"
 TXT="$(COLUMNS=200 HQ_KIT_ROOT="$STUB" HQ_STATE_TIMEOUT=1 "$HQ" status 2>&1)"
-check "the table has no escape bytes (NO_COLOR)" "$(printf '%s' "$TXT" | LC_ALL=C grep -q "$(printf '[\001-\010\013-\037\177]')"; [[ $? -ne 0 ]]; echo $?)"
-check "the table shows them: phase unknown / error under NEEDS ATTENTION, with the reason" "$(has "$TXT" "(unreadable line 4)" && has "$TXT" "unexpected phase 'invented-phase'" && has "$TXT" "fleet/worse" && has "$TXT" "NEEDS ATTENTION (8)" && has "$TXT" "shown under NEEDS ATTENTION"; echo $?)" "$TXT"
-check "the table hides the slug of a task whose class could not be read" "$(has "$TXT" "fleet/(class unread)" && ! has "$TXT" "fleet/evil"; echo $?)" "$TXT"
-check "state is not asked for a bad handle or an unreadable line" "$([[ "$(grep -c . "$STUB_LOG")" == 10 ]] && ! grep -q 'ssh:' "$STUB_LOG"; echo $?)" "$(cat "$STUB_LOG")"
+check "the table has no escape bytes (NO_COLOR)" "$(if ! printf '%s' "$TXT" | LC_ALL=C grep -q "$(printf '[\001-\010\013-\037\177]')"; then echo 0; else echo 1; fi)"
+check "the table shows them: phase unknown / error under NEEDS ATTENTION, with the reason" "$(if has "$TXT" "(unreadable line 4)" && has "$TXT" "unexpected phase 'invented-phase'" && has "$TXT" "fleet/worse" && has "$TXT" "NEEDS ATTENTION (8)" && has "$TXT" "shown under NEEDS ATTENTION"; then echo 0; else echo 1; fi)" "$TXT"
+check "the table hides the slug of a task whose class could not be read" "$(if has "$TXT" "fleet/(class unread)" && ! has "$TXT" "fleet/evil"; then echo 0; else echo 1; fi)" "$TXT"
+check "state is not asked for a bad handle or an unreadable line" "$(if [[ "$(grep -c . "$STUB_LOG")" == 10 ]] && ! grep -q 'ssh:' "$STUB_LOG"; then echo 0; else echo 1; fi)" "$(cat "$STUB_LOG")"
 OUT="$(HQ_KIT_ROOT="$STUB" HQ_REX_BIN=/bin/true "$HQ" goto --json --no-app fleet/hand 2>&1)"; RC=$?
-check "goto --json a task with a bad handle: one JSON line, ok false, exit 1" "$([[ $RC -eq 1 && "$OUT" == '{"hq": "goto", "ok": false'* ]] && has "$OUT" "Nothing was started"; echo $?)" "$OUT"
-check "only \`state\` is ever asked of fleet-ctl.sh" "$(! grep -qv '^state ' "$STUB_LOG"; echo $?)" "$(cat "$STUB_LOG")"
+check "goto --json a task with a bad handle: one JSON line, ok false, exit 1" "$(if [[ $RC -eq 1 && "$OUT" == '{"hq": "goto", "ok": false'* ]] && has "$OUT" "Nothing was started"; then echo 0; else echo 1; fi)" "$OUT"
+check "only \`state\` is ever asked of fleet-ctl.sh" "$(if ! grep -qv '^state ' "$STUB_LOG"; then echo 0; else echo 1; fi)" "$(cat "$STUB_LOG")"
 STUB_MODE=fail HQ_KIT_ROOT="$STUB" "$HQ" status --json > "$T/snap.json" 2>/dev/null; RC=$?
 exp "failed ledger read: ledger_ok false, sanitized reason, the damaged record's path (it names a task) hidden" 's["ledger_ok"], s["tasks"], "exit 2" in s["ledger_error"], "record damaged" in s["ledger_error"], "\x1b" in s["ledger_error"], "secret-slug" in s["ledger_error"]' "(False, [], True, True, False, False)"
-check "failed ledger read: status exits 1" "$([[ $RC -eq 1 ]]; echo $?)"
+check "failed ledger read: status exits 1" "$(if [[ $RC -eq 1 ]]; then echo 0; else echo 1; fi)"
 TXT="$(STUB_MODE=fail HQ_KIT_ROOT="$STUB" "$HQ" monitor --once 2>&1)"; RC=$?
-check "monitor --once says LEDGER READ FAILED and exits 1" "$(has "$TXT" "LEDGER READ FAILED" && [[ $RC -eq 1 ]]; echo $?)" "$TXT"
+check "monitor --once says LEDGER READ FAILED and exits 1" "$(if has "$TXT" "LEDGER READ FAILED" && [[ $RC -eq 1 ]]; then echo 0; else echo 1; fi)" "$TXT"
 OUT="$(python3 -B - "$KIT" <<'EOF'
 import sys, time
 sys.path.insert(0, sys.argv[1] + "/hq")
@@ -194,7 +194,7 @@ assert list(keymap) == ["1"], keymap
 print("stale-ok")
 EOF
 )"
-check "stale: a failed read shows the last good rows marked STALE with their age; unknown rows say what was last known" "$([[ "$OUT" == stale-ok ]]; echo $?)" "$OUT"
+check "stale: a failed read shows the last good rows marked STALE with their age; unknown rows say what was last known" "$(if [[ "$OUT" == stale-ok ]]; then echo 0; else echo 1; fi)" "$OUT"
 
 echo "== 3. monitor on a pty: draws, refreshes on r, quits on q, restores the terminal"
 OUT="$(HQ_INTERVAL=5 python3 - "$HQ" <<'EOF'
@@ -230,22 +230,22 @@ assert b"\x1b[?1049l" in buf and b"\x1b[?25h" in buf, "terminal not restored"
 print("pty-ok")
 EOF
 )"
-check "monitor pty session" "$([[ "$OUT" == pty-ok ]]; echo $?)" "$OUT"
+check "monitor pty session" "$(if [[ "$OUT" == pty-ok ]]; then echo 0; else echo 1; fi)" "$OUT"
 AFTER2="$(tree_sum "$FLEET_TASK_DIR"; tree_sum "$FLEET_MOCK_DIR"; tree_sum "$FLEET_INBOX")"
-check "the monitor changed nothing either" "$([[ "$BEFORE" == "$AFTER2" ]]; echo $?)"
+check "the monitor changed nothing either" "$(if [[ "$BEFORE" == "$AFTER2" ]]; then echo 0; else echo 1; fi)"
 
 echo "== 4. navigation refusals that need no Rex"
 OUT="$(HQ_REX_BIN=/bin/true "$HQ" goto fleet/b-working 2>&1)"; RC=$?
-check "goto a mock-backend task: exit 3, says nothing was started" "$([[ $RC -eq 3 ]] && has "$OUT" "Nothing was started"; echo $?)" "$OUT"
+check "goto a mock-backend task: exit 3, says nothing was started" "$(if [[ $RC -eq 3 ]] && has "$OUT" "Nothing was started"; then echo 0; else echo 1; fi)" "$OUT"
 OUT="$(HQ_REX_BIN=/bin/true "$HQ" goto fleet/f-nohandle 2>&1)"; RC=$?
-check "goto a task with no handle: exit 1" "$([[ $RC -eq 1 ]] && has "$OUT" "no handle"; echo $?)" "$OUT"
+check "goto a task with no handle: exit 1" "$(if [[ $RC -eq 1 ]] && has "$OUT" "no handle"; then echo 0; else echo 1; fi)" "$OUT"
 OUT="$(HQ_REX_BIN=/bin/true "$HQ" goto fleet/nope 2>&1)"; RC=$?
-check "goto an unknown task: exit 1" "$([[ $RC -eq 1 ]] && has "$OUT" "not an open task"; echo $?)" "$OUT"
-OUT="$("$HQ" goto 'fleet/../x' 2>&1)"; check "goto a malformed name: usage, exit 2" "$([[ $? -eq 2 ]]; echo $?)" "$OUT"
+check "goto an unknown task: exit 1" "$(if [[ $RC -eq 1 ]] && has "$OUT" "not an open task"; then echo 0; else echo 1; fi)" "$OUT"
+OUT="$("$HQ" goto 'fleet/../x' 2>&1)"; RC=$?; check "goto a malformed name: usage, exit 2" "$(if [[ $RC -eq 2 ]]; then echo 0; else echo 1; fi)" "$OUT"
 OUT="$(HQ_REX_BIN=/bin/true "$HQ" goto --json --no-app fleet/b-working 2>/dev/null)"; RC=$?
-check "goto --json on a mock-backend task: ok false in JSON, exit 3" "$([[ $RC -eq 3 && "$OUT" == '{"hq": "goto", "ok": false'* ]]; echo $?)" "$OUT"
+check "goto --json on a mock-backend task: ok false in JSON, exit 3" "$(if [[ $RC -eq 3 && "$OUT" == '{"hq": "goto", "ok": false'* ]]; then echo 0; else echo 1; fi)" "$OUT"
 OUT="$(HQ_REX_BIN=/bin/true "$HQ" goto --json --no-app abs/h-secret 2>&1)"
-check "goto --json on a restricted task: the message uses the masked label, never the slug" "$(has "$OUT" "abs/(restricted)" && ! has "$OUT" h-secret; echo $?)" "$OUT"
+check "goto --json on a restricted task: the message uses the masked label, never the slug" "$(if has "$OUT" "abs/(restricted)" && ! has "$OUT" h-secret; then echo 0; else echo 1; fi)" "$OUT"
 OUT="$(python3 -B - "$KIT" <<'EOF'
 import sys
 sys.path.insert(0, sys.argv[1] + "/hq")
@@ -263,13 +263,13 @@ assert called == ["mock:w.b"], called
 print("fresh-ok")
 EOF
 )"
-check "the monitor's key re-reads the ledger: a closed task is refused, a changed handle is the one used" "$([[ "$OUT" == fresh-ok ]]; echo $?)" "$OUT"
+check "the monitor's key re-reads the ledger: a closed task is refused, a changed handle is the one used" "$(if [[ "$OUT" == fresh-ok ]]; then echo 0; else echo 1; fi)" "$OUT"
 OUT="$("$HQ" goto --json '?line-4' 2>/dev/null)"; RC=$?
-check "goto --json an unreadable-line id: ok false, exit 2" "$([[ $RC -eq 2 && "$OUT" == '{"hq": "goto", "ok": false'* ]]; echo $?)" "$OUT"
+check "goto --json an unreadable-line id: ok false, exit 2" "$(if [[ $RC -eq 2 && "$OUT" == '{"hq": "goto", "ok": false'* ]]; then echo 0; else echo 1; fi)" "$OUT"
 OUT="$(HQ_REX_BIN="$KIT/bin/hq.sh" HQ_REX_SERVER=unix://"$T"/none.sock "$HQ" home 2>&1)"; RC=$?
-check "a rex binary that is not Rex is reported, exit 1" "$([[ $RC -eq 1 ]]; echo $?)" "$OUT"
+check "a rex binary that is not Rex is reported, exit 1" "$(if [[ $RC -eq 1 ]]; then echo 0; else echo 1; fi)" "$OUT"
 CALLS="$(grep -ohE '"fleet-(task|ctl)\.sh"\), "[a-z-]+"' "$KIT"/hq/*.py | sed -E 's/.*, "([a-z-]+)"/\1/' | sort -u | tr '\n' ' ')"
-check "hq sources run only: fleet-task.sh list, show; fleet-ctl.sh state" "$([[ "$CALLS" == "list show state " && "$(grep -cE 'fleet-(task|ctl)\.sh"' "$KIT"/hq/hq_status.py)" == 3 ]]; echo $?)" "$CALLS"
+check "hq sources run only: fleet-task.sh list, show; fleet-ctl.sh state" "$(if [[ "$CALLS" == "list show state " && "$(grep -cE 'fleet-(task|ctl)\.sh"' "$KIT"/hq/hq_status.py)" == 3 ]]; then echo 0; else echo 1; fi)" "$CALLS"
 
 echo "== 5. Rex: private server (layout, focus, return to HQ)"
 REAL="${HQ_TEST_REX_BIN:-}"
@@ -310,10 +310,10 @@ exec "$REAL" "\$@"
 EOF
     chmod +x "$FAKE"
     export HQ_REX_BIN="$FAKE" HQ_REX_SERVER="$ADDR" HQ_INTERVAL=5
-    # drivers/rex.sh resolves its own CLI (FLEET_REX_BIN, else PATH); give it the same one.
-    export FLEET_REX_BIN="$REAL"
+    # FLEET_REX_BIN stays UNSET on purpose: drivers/rex.sh must get the Rex CLI from HQ's
+    # own state queries (hq_status.driver_env), as on a Mac with no `rex` on PATH.
 
-    OUT="$("$HQ" home 2>&1)"; check "home with no HQ open: error, exit 1" "$([[ $? -eq 1 ]] && has "$OUT" "not open"; echo $?)" "$OUT"
+    OUT="$("$HQ" home 2>&1)"; RC=$?; check "home with no HQ open: error, exit 1" "$(if [[ $RC -eq 1 ]] && has "$OUT" "not open"; then echo 0; else echo 1; fi)" "$OUT"
 
     # --adopt: an existing "orchestrator" session is extended, never duplicated.
     ORCH="$(rx new my-orchestrator -c "$T" --json -- sh -c 'echo ORCH-RUNNING; exec sleep 600')"
@@ -322,21 +322,21 @@ EOF
     OUT="$(REX_SESSION="$OSID" REX_BLOCK="$OBID" "$HQ" open --adopt 2>&1)"; check "open --adopt: exit 0" $? "$OUT"
     L1="$(labels "$OSID")"
     OUT="$(REX_SESSION="$OSID" REX_BLOCK="$OBID" "$HQ" open --adopt 2>&1)"; check "open --adopt again: exit 0" $? "$OUT"
-    OUT3="$("$HQ" open 2>&1)"
+    "$HQ" open >/dev/null 2>&1
     L2="$(labels "$OSID")"
-    check "adopt: reopening (with and without --adopt) reuses the same panes" "$([[ "$L1" == "$L2" ]]; echo $?)" "$L1 / $L2"
-    check "adopt: one session, three panes, orchestrator pane label untouched" "$([[ "$(nsess)" == 1 && "$(rx block ls -s "$OSID" --json | jq1 'len(d["blocks"])')" == 3 ]] && has "$L2" "'$OLABEL', '$OBID'"; echo $?)" "$L2"
-    check "adopt: the orchestrator's program was not restarted or typed into" "$(C="$(rx capture -s "$OSID" -b "$OBID" --trim)"; [[ "$C" == "ORCH-RUNNING" ]]; echo $?)"
-    check "adopt: focus stayed on the orchestrator pane" "$([[ "$(rx session inspect "$OSID" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$OBID" ]]; echo $?)"
-    check "adopt: session label untouched" "$([[ "$(rx ls --json | jq1 'd["sessions"][0]["label"]')" == my-orchestrator ]]; echo $?)"
+    check "adopt: reopening (with and without --adopt) reuses the same panes" "$(if [[ "$L1" == "$L2" ]]; then echo 0; else echo 1; fi)" "$L1 / $L2"
+    check "adopt: one session, three panes, orchestrator pane label untouched" "$(if [[ "$(nsess)" == 1 && "$(rx block ls -s "$OSID" --json | jq1 'len(d["blocks"])')" == 3 ]] && has "$L2" "'$OLABEL', '$OBID'"; then echo 0; else echo 1; fi)" "$L2"
+    check "adopt: the orchestrator's program was not restarted or typed into" "$(if C="$(rx capture -s "$OSID" -b "$OBID" --trim)"; [[ "$C" == "ORCH-RUNNING" ]]; then echo 0; else echo 1; fi)"
+    check "adopt: focus stayed on the orchestrator pane" "$(if [[ "$(rx session inspect "$OSID" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$OBID" ]]; then echo 0; else echo 1; fi)"
+    check "adopt: session label untouched" "$(if [[ "$(rx ls --json | jq1 'd["sessions"][0]["label"]')" == my-orchestrator ]]; then echo 0; else echo 1; fi)"
     export HQ_REX_CLIENT=fake-app
-    OUT="$("$HQ" home 2>&1)"; check "home: asks the app for exactly the HQ session" "$([[ $? -eq 0 ]] && grep -q -- "-C fake-app do session.select session_id=$OSID window_id=window:" "$SELECT_LOG"; echo $?)" "$OUT $(cat "$SELECT_LOG")"
-    LUA="$(rx do "$KIT/hq/init.lua" --action lysten_hq_home --json 2>&1)"
-    check "init.lua lysten_hq_home (as a script) finds the same session (no app here: shown false)" "$([[ "$(printf '%s' "$LUA" | jq1 'd["session_id"], d["shown"]' 2>&1)" == "('$OSID', False)" ]]; echo $?)" "$LUA"
+    OUT="$("$HQ" home 2>&1)"; RC=$?; check "home: asks the app for exactly the HQ session" "$(if [[ $RC -eq 0 ]] && grep -q -- "-C fake-app do session.select session_id=$OSID window_id=window:" "$SELECT_LOG"; then echo 0; else echo 1; fi)" "$OUT $(cat "$SELECT_LOG")"
+    LUA="$(rx "do" "$KIT/hq/init.lua" --action lysten_hq_home --json 2>&1)"
+    check "init.lua lysten_hq_home (as a script) finds the same session (no app here: shown false)" "$(if [[ "$(printf '%s' "$LUA" | jq1 'd["session_id"], d["shown"]' 2>&1)" == "('$OSID', False)" ]]; then echo 0; else echo 1; fi)" "$LUA"
     # Run by the server, the session switch IS queued for "the client that ran the action";
     # the CLI has none, and says so on stderr — which shows the hand-off was attempted.
-    LUA="$(rx do lysten_hq_home --json 2>"$T/lua.err")"
-    check "lysten_hq_home run by the server from its config: the same session, session.select queued" "$([[ "$(printf '%s' "$LUA" | jq1 'd["session_id"], d["shown"]' 2>&1)" == "('$OSID', True)" ]] && grep -q 'client action was not delivered' "$T/lua.err"; echo $?)" "$LUA $(cat "$T/lua.err")"
+    LUA="$(rx "do" lysten_hq_home --json 2>"$T/lua.err")"
+    check "lysten_hq_home run by the server from its config: the same session, session.select queued" "$(if [[ "$(printf '%s' "$LUA" | jq1 'd["session_id"], d["shown"]' 2>&1)" == "('$OSID', True)" ]] && grep -q 'client action was not delivered' "$T/lua.err"; then echo 0; else echo 1; fi)" "$LUA $(cat "$T/lua.err")"
     rx kill "$OSID" >/dev/null 2>&1
 
     # A fresh HQ session.
@@ -345,23 +345,23 @@ EOF
     L1="$(labels "$HSID")"
     OUT="$("$HQ" open 2>&1)"; check "open again: exit 0" $? "$OUT"
     L2="$(labels "$HSID")"
-    check "open twice: one session, the same three labelled panes" "$([[ "$(nsess)" == 1 && "$L1" == "$L2" ]] && has "$L1" hq-orchestrator && has "$L1" hq-monitor && has "$L1" hq-shell; echo $?)" "$L1"
+    check "open twice: one session, the same three labelled panes" "$(if [[ "$(nsess)" == 1 && "$L1" == "$L2" ]] && has "$L1" hq-orchestrator && has "$L1" hq-monitor && has "$L1" hq-shell; then echo 0; else echo 1; fi)" "$L1"
     rx kill "$HSID" >/dev/null 2>&1
     # Simultaneous open: four at the same instant must still make ONE HQ.
     for i in 1 2 3 4; do "$HQ" open > "$T/open.$i.out" 2>&1 & eval "OP$i=\$!"; done
     ORC=0; for i in 1 2 3 4; do eval "wait \$OP$i" || ORC=1; done
     HSID="$(rx ls --json | jq1 'd["sessions"][0]["session_id"]')"
-    check "four simultaneous opens: all exit 0, one session, exactly three panes, one of each label" "$([[ $ORC -eq 0 && "$(nsess)" == 1 && "$(rx block ls -s "$HSID" --json | jq1 'sorted(b["label"] for b in d["blocks"])')" == "['hq-monitor', 'hq-orchestrator', 'hq-shell']" && "$(cat "$T"/open.?.out | grep -c '^created HQ session')" == 1 ]]; echo $?)" "$(cat "$T"/open.?.out; labels "$HSID")"
+    check "four simultaneous opens: all exit 0, one session, exactly three panes, one of each label" "$(if [[ $ORC -eq 0 && "$(nsess)" == 1 && "$(rx block ls -s "$HSID" --json | jq1 'sorted(b["label"] for b in d["blocks"])')" == "['hq-monitor', 'hq-orchestrator', 'hq-shell']" && "$(cat "$T"/open.?.out | grep -c '^created HQ session')" == 1 ]]; then echo 0; else echo 1; fi)" "$(cat "$T"/open.?.out; labels "$HSID")"
     HORCH="$(rx block ls -s "$HSID" --json | jq1 '[b["block_id"] for b in d["blocks"] if b["label"]=="hq-orchestrator"][0]')"
     HMON="$(rx block ls -s "$HSID" --json | jq1 '[b["block_id"] for b in d["blocks"] if b["label"]=="hq-monitor"][0]')"
-    check "open: the orchestrator pane is a plain shell — no agent was launched" "$(P="$(rx block call -s "$HSID" -b "$HORCH" process 2>&1)"; ! has "$P" claude && ! has "$P" pi-orchestrator && ! has "$P" codex; echo $?)"
-    check "open: focus stayed on the first pane" "$([[ "$(rx session inspect "$HSID" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$HORCH" ]]; echo $?)"
+    check "open: the orchestrator pane is a plain shell — no agent was launched" "$(if P="$(rx block call -s "$HSID" -b "$HORCH" process 2>&1)"; ! has "$P" claude && ! has "$P" pi-orchestrator && ! has "$P" codex; then echo 0; else echo 1; fi)"
+    check "open: focus stayed on the first pane" "$(if [[ "$(rx session inspect "$HSID" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$HORCH" ]]; then echo 0; else echo 1; fi)"
     SEEN=1; for _ in 1 2 3 4 5 6 7 8 9 10; do C="$(rx capture -s "$HSID" -b "$HMON" --trim 2>/dev/null)"; has "$C" "LYSTEN HQ" && has "$C" "fleet/a-blocked" && { SEEN=0; break; }; sleep 1; done
     check "the monitor pane shows the synthetic fleet" $SEEN "$C"
     rx block close -s "$HSID" "$HMON" >/dev/null 2>&1
     OUT="$("$HQ" open 2>&1)"
     L3="$(labels "$HSID")"
-    check "monitor pane closed, then open: only the monitor is recreated" "$(has "$OUT" "created monitor pane" && has "$OUT" "shell pane exists" && has "$L3" "$HORCH" && [[ "$(nsess)" == 1 && "$(rx block ls -s "$HSID" --json | jq1 'len(d["blocks"])')" == 3 ]]; echo $?)" "$OUT"
+    check "monitor pane closed, then open: only the monitor is recreated" "$(if has "$OUT" "created monitor pane" && has "$OUT" "shell pane exists" && has "$L3" "$HORCH" && [[ "$(nsess)" == 1 && "$(rx block ls -s "$HSID" --json | jq1 'len(d["blocks"])')" == 3 ]]; then echo 0; else echo 1; fi)" "$OUT"
 
     HMON2="$(rx block ls -s "$HSID" --json | jq1 '[b["block_id"] for b in d["blocks"] if b["label"]=="hq-monitor"][0]')"
     # Two synthetic "workers": plain sessions with two panes each, no agent.
@@ -379,46 +379,46 @@ except Exception: print(0)')"
     HQ_FOCUS0="$(rx session inspect "$HSID" --json | jq1 'd["active_window_id"], d["windows"][0]["focused_block_id"]')"
     mkworker w-one LYS-9101; S1="$WSID"; B1="$WBID"; W1="$WWIN"
     mkworker w-two LYS-9102; S2="$WSID"; B2="$WBID"; W2="$WWIN"
-    check "background \`rex new\` (how drivers/rex.sh launches) left the HQ session's active window and focus alone (server side)" "$([[ "$(rx session inspect "$HSID" --json | jq1 'd["active_window_id"], d["windows"][0]["focused_block_id"]')" == "$HQ_FOCUS0" ]]; echo $?)"
+    check "background \`rex new\` (how drivers/rex.sh launches) left the HQ session's active window and focus alone (server side)" "$(if [[ "$(rx session inspect "$HSID" --json | jq1 'd["active_window_id"], d["windows"][0]["focused_block_id"]')" == "$HQ_FOCUS0" ]]; then echo 0; else echo 1; fi)"
     N0="$(nsess)"; LB="$(tree_sum "$FLEET_TASK_DIR")"; : > "$SELECT_LOG"
     snap
-    exp "rex handles read through fleet-ctl.sh and drivers/rex.sh: a backend state, not unknown" 't["fleet/w-one"]["worker"], t["fleet/w-one"]["backend"]' "('working', 'rex')"
+    exp "rex handles read through fleet-ctl.sh and drivers/rex.sh with HQ's own FLEET_REX_BIN: a backend state, not unknown" 't["fleet/w-one"]["worker"], t["fleet/w-one"]["backend"]' "('working', 'rex')"
     OUT="$("$HQ" goto fleet/w-one 2>&1)"; check "goto worker one: exit 0" $? "$OUT"
-    check "goto one: the app is asked for exactly that session and window" "$(grep -qx -- ".* -C fake-app do session.select session_id=$S1 window_id=$W1" "$SELECT_LOG"; echo $?)" "$(cat "$SELECT_LOG")"
-    check "goto one: the worker's own block has focus in its session" "$([[ "$(rx session inspect "$S1" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$B1" ]]; echo $?)"
-    OUT="$(printf 'q\n' | "$HQ" pick 2>&1)"; check "pick, q: nothing chosen, exit 1" "$([[ $? -eq 1 ]] && has "$OUT" "nothing chosen"; echo $?)" "$OUT"
+    check "goto one: the app is asked for exactly that session and window" "$(if grep -qx -- ".* -C fake-app do session.select session_id=$S1 window_id=$W1" "$SELECT_LOG"; then echo 0; else echo 1; fi)" "$(cat "$SELECT_LOG")"
+    check "goto one: the worker's own block has focus in its session" "$(if [[ "$(rx session inspect "$S1" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$B1" ]]; then echo 0; else echo 1; fi)"
+    OUT="$(printf 'q\n' | "$HQ" pick 2>&1)"; RC=$?; check "pick, q: nothing chosen, exit 1" "$(if [[ $RC -eq 1 ]] && has "$OUT" "nothing chosen"; then echo 0; else echo 1; fi)" "$OUT"
     KEY="$(COLUMNS=200 "$HQ" pick </dev/null 2>/dev/null | awk '$2=="fleet/w-two"{print $1}')"
     OUT="$(printf '%s\n' "$KEY" | "$HQ" pick 2>&1)"; check "pick worker two by its key ($KEY): exit 0" $? "$OUT"
-    check "pick two: exactly that session and window, block focused" "$(tail -1 "$SELECT_LOG" | grep -q -- "session_id=$S2 window_id=$W2\$" && [[ "$(rx session inspect "$S2" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$B2" ]]; echo $?)" "$(cat "$SELECT_LOG")"
+    check "pick two: exactly that session and window, block focused" "$(if tail -1 "$SELECT_LOG" | grep -q -- "session_id=$S2 window_id=$W2\$" && [[ "$(rx session inspect "$S2" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$B2" ]]; then echo 0; else echo 1; fi)" "$(cat "$SELECT_LOG")"
     # The native action. `rex do FILE --action` is a script, where rex.ui.pick answers
     # "unsupported" and there is no app: this proves the action's wiring and its
     # fallback, not the palette (that needs the config line and the Rex app).
     NSEL="$(grep -c 'session.select' "$SELECT_LOG")"
     rx focus -s "$S1" "$(rx block ls -s "$S1" --json | jq1 '[b["block_id"] for b in d["blocks"] if b["block_id"] != "'"$B1"'"][0]')" >/dev/null 2>&1
-    LUA="$(rx do "$KIT/hq/init.lua" --action lysten_hq_pick task=fleet/w-one --json 2>&1)"
-    check "init.lua lysten_hq_pick task=…: native path, exact session / block / window, block focused (no app here: shown false)" "$([[ "$(printf '%s' "$LUA" | jq1 'd["picker"], d["session_id"], d["block_id"], d["window_id"], d["shown"]' 2>&1)" == "('native', '$S1', '$B1', '$W1', False)" && "$(rx session inspect "$S1" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$B1" ]]; echo $?)" "$LUA"
-    LUA="$(rx do "$KIT/hq/init.lua" --action lysten_hq_pick --json 2>&1)"
-    check "init.lua lysten_hq_pick with no palette: falls back to the terminal picker — HQ session, monitor pane focused" "$([[ "$(printf '%s' "$LUA" | jq1 'd["picker"], d["fallback"], d["session_id"], d["monitor_id"]' 2>&1)" == "('terminal', 'unsupported', '$HSID', '$HMON2')" && "$(rx session inspect "$HSID" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$HMON2" ]]; echo $?)" "$LUA"
+    LUA="$(rx "do" "$KIT/hq/init.lua" --action lysten_hq_pick task=fleet/w-one --json 2>&1)"
+    check "init.lua lysten_hq_pick task=…: native path, exact session / block / window, block focused (no app here: shown false)" "$(if [[ "$(printf '%s' "$LUA" | jq1 'd["picker"], d["session_id"], d["block_id"], d["window_id"], d["shown"]' 2>&1)" == "('native', '$S1', '$B1', '$W1', False)" && "$(rx session inspect "$S1" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$B1" ]]; then echo 0; else echo 1; fi)" "$LUA"
+    LUA="$(rx "do" "$KIT/hq/init.lua" --action lysten_hq_pick --json 2>&1)"
+    check "init.lua lysten_hq_pick with no palette: falls back to the terminal picker — HQ session, monitor pane focused" "$(if [[ "$(printf '%s' "$LUA" | jq1 'd["picker"], d["fallback"], d["session_id"], d["monitor_id"]' 2>&1)" == "('terminal', 'unsupported', '$HSID', '$HMON2')" && "$(rx session inspect "$HSID" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$HMON2" ]]; then echo 0; else echo 1; fi)" "$LUA"
     rx focus -s "$HSID" "$HORCH" >/dev/null 2>&1
-    LUA="$(rx do lysten_hq_pick --json 2>/dev/null)"
-    check "lysten_hq_pick run by the server from its config: rex.ui.pick is asked, no app answers (no_client), terminal fallback" "$([[ "$(printf '%s' "$LUA" | jq1 'd["picker"], d["fallback"], d["session_id"], d["monitor_id"]' 2>&1)" == "('terminal', 'no_client', '$HSID', '$HMON2')" && "$(rx session inspect "$HSID" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$HMON2" ]]; echo $?)" "$LUA"
+    LUA="$(rx "do" lysten_hq_pick --json 2>/dev/null)"
+    check "lysten_hq_pick run by the server from its config: rex.ui.pick is asked, no app answers (no_client), terminal fallback" "$(if [[ "$(printf '%s' "$LUA" | jq1 'd["picker"], d["fallback"], d["session_id"], d["monitor_id"]' 2>&1)" == "('terminal', 'no_client', '$HSID', '$HMON2')" && "$(rx session inspect "$HSID" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$HMON2" ]]; then echo 0; else echo 1; fi)" "$LUA"
     rx focus -s "$S2" "$(rx block ls -s "$S2" --json | jq1 '[b["block_id"] for b in d["blocks"] if b["block_id"] != "'"$B2"'"][0]')" >/dev/null 2>&1
-    LUA="$(rx do lysten_hq_pick task=fleet/w-two --json 2>/dev/null)"
-    check "lysten_hq_pick task=… run by the server: exact session / block / window, block focused" "$([[ "$(printf '%s' "$LUA" | jq1 'd["picker"], d["session_id"], d["block_id"], d["window_id"]' 2>&1)" == "('native', '$S2', '$B2', '$W2')" && "$(rx session inspect "$S2" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$B2" ]]; echo $?)" "$LUA"
-    LUA="$(rx do "$KIT/hq/init.lua" --action lysten_hq_pick task=fleet/b-working --json 2>&1)"; RC=$?
-    check "init.lua lysten_hq_pick on a task with no Rex session: the action fails with the reason" "$([[ $RC -ne 0 ]] && has "$LUA" "Nothing was started"; echo $?)" "$LUA"
-    check "the native action asked the app nothing through the CLI and created no session" "$([[ "$(grep -c 'session.select' "$SELECT_LOG")" == "$NSEL" && "$(nsess)" == "$N0" ]]; echo $?)" "$(cat "$SELECT_LOG")"
-    OUT="$("$HQ" home 2>&1)"; check "home: back to the HQ session" "$([[ $? -eq 0 ]] && tail -1 "$SELECT_LOG" | grep -q -- "session_id=$HSID "; echo $?)" "$OUT"
-    check "navigation created no session and changed no ledger byte" "$([[ "$(nsess)" == "$N0" && "$(tree_sum "$FLEET_TASK_DIR")" == "$LB" ]]; echo $?)"
+    LUA="$(rx "do" lysten_hq_pick task=fleet/w-two --json 2>/dev/null)"
+    check "lysten_hq_pick task=… run by the server: exact session / block / window, block focused" "$(if [[ "$(printf '%s' "$LUA" | jq1 'd["picker"], d["session_id"], d["block_id"], d["window_id"]' 2>&1)" == "('native', '$S2', '$B2', '$W2')" && "$(rx session inspect "$S2" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$B2" ]]; then echo 0; else echo 1; fi)" "$LUA"
+    LUA="$(rx "do" "$KIT/hq/init.lua" --action lysten_hq_pick task=fleet/b-working --json 2>&1)"; RC=$?
+    check "init.lua lysten_hq_pick on a task with no Rex session: the action fails with the reason" "$(if [[ $RC -ne 0 ]] && has "$LUA" "Nothing was started"; then echo 0; else echo 1; fi)" "$LUA"
+    check "the native action asked the app nothing through the CLI and created no session" "$(if [[ "$(grep -c 'session.select' "$SELECT_LOG")" == "$NSEL" && "$(nsess)" == "$N0" ]]; then echo 0; else echo 1; fi)" "$(cat "$SELECT_LOG")"
+    OUT="$("$HQ" home 2>&1)"; RC=$?; check "home: back to the HQ session" "$(if [[ $RC -eq 0 ]] && tail -1 "$SELECT_LOG" | grep -q -- "session_id=$HSID "; then echo 0; else echo 1; fi)" "$OUT"
+    check "navigation created no session and changed no ledger byte" "$(if [[ "$(nsess)" == "$N0" && "$(tree_sum "$FLEET_TASK_DIR")" == "$LB" ]]; then echo 0; else echo 1; fi)"
     rx kill "$S2" >/dev/null 2>&1; : > "$SELECT_LOG"
     OUT="$("$HQ" goto fleet/w-two 2>&1)"; RC=$?
-    check "goto a worker whose session is gone: error, exit 1, app not asked, nothing created" "$([[ $RC -eq 1 ]] && has "$OUT" "no longer exists" && has "$OUT" "Nothing was started" && [[ ! -s "$SELECT_LOG" && "$(nsess)" == $((N0 - 1)) ]]; echo $?)" "$OUT"
+    check "goto a worker whose session is gone: error, exit 1, app not asked, nothing created" "$(if [[ $RC -eq 1 ]] && has "$OUT" "no longer exists" && has "$OUT" "Nothing was started" && [[ ! -s "$SELECT_LOG" && "$(nsess)" == $((N0 - 1)) ]]; then echo 0; else echo 1; fi)" "$OUT"
     rx block close -s "$S1" "$B1" >/dev/null 2>&1
     OUT="$("$HQ" goto fleet/w-one 2>&1)"; RC=$?
-    check "goto a worker whose block is gone: error, exit 1, app not asked" "$([[ $RC -eq 1 ]] && has "$OUT" "is gone" && [[ ! -s "$SELECT_LOG" ]]; echo $?)" "$OUT"
+    check "goto a worker whose block is gone: error, exit 1, app not asked" "$(if [[ $RC -eq 1 ]] && has "$OUT" "is gone" && [[ ! -s "$SELECT_LOG" ]]; then echo 0; else echo 1; fi)" "$OUT"
     unset HQ_REX_CLIENT
     OUT="$(HQ_REX_BIN="$REAL" "$HQ" home 2>&1)"; RC=$?
-    check "no Rex app connected: home says so, exit 1" "$([[ $RC -eq 1 ]] && has "$OUT" "no Rex app is connected"; echo $?)" "$OUT"
+    check "no Rex app connected: home says so, exit 1" "$(if [[ $RC -eq 1 ]] && has "$OUT" "no Rex app is connected"; then echo 0; else echo 1; fi)" "$OUT"
     OUT="$("$HQ" doctor 2>&1)"; check "doctor: exit 0 on the private server" $? "$OUT"
 fi
 

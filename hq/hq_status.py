@@ -252,7 +252,7 @@ def read_worker_state(root, handle, timeout):
     """`fleet-ctl.sh state <handle>` -> (state, detail). Never raises."""
     if handle == "-":
         return "no-handle", "the ledger has no handle for this task"
-    rc, out, _ = _run([os.path.join(root, "bin", "fleet-ctl.sh"), "state", handle], timeout)
+    rc, out, _ = _run([os.path.join(root, "bin", "fleet-ctl.sh"), "state", handle], timeout, env=driver_env())
     if rc is None:
         return "unknown", "state query timed out after %gs" % timeout
     word = out.strip()
@@ -263,6 +263,31 @@ def read_worker_state(root, handle, timeout):
     if rc == 0:
         return "unknown", "state query returned a word outside the vocabulary"
     return "unknown", "state query failed (exit %d)" % rc
+
+
+_DRIVER_ENV = []
+
+
+def driver_env():
+    """The environment of HQ's own `fleet-ctl.sh state` calls.
+
+    drivers/rex.sh finds the Rex CLI as FLEET_REX_BIN, else `rex` on PATH, else
+    one app bundle path. Where none of those holds (this Mac: no `rex` on PATH,
+    the app is Rex.app) every rex worker would read `unknown`. So when
+    FLEET_REX_BIN is not set, HQ passes the CLI it resolved itself — to its own
+    read-only state queries only. Nothing is exported, no file is written and
+    the driver is not changed; an explicit FLEET_REX_BIN always wins.
+    """
+    if not _DRIVER_ENV:
+        env = None
+        if not os.environ.get("FLEET_REX_BIN"):
+            try:
+                import hq_rex
+                env = dict(os.environ, FLEET_REX_BIN=hq_rex.resolve_bin())
+            except Exception:           # no Rex CLI at all: the driver reports that itself
+                env = None
+        _DRIVER_ENV.append(env)
+    return _DRIVER_ENV[0]
 
 
 def marker_name(client, slug):
