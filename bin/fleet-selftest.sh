@@ -6465,12 +6465,16 @@ alive28() {   # prints the recorded fake-query pids still running
     done < "$WORK/hang28.pids"
     return 0
 }
+# poll28 CMD... — the 1 s the fixed `sleep 1` gave, as a 0.1 s poll that
+# returns as soon as CMD holds (LYS-808). The assertions after it are unchanged.
+poll28() { local i; for ((i = 0; i < 10; i++)); do "$@" && return 0; sleep 0.1; done; return 0; }
+gone28() { [[ -z "$(alive28)" ]]; }
 H28="$(wsess28 t28k "$REC28W")"
 mkrec28 t28k dispatched "$OWN28" "$H28" LYS-2810
 rm -f "$WORK/hang28.pids"
 KIT28="$SB28H" wd28 12 1 -- --once --state-timeout 1
 [[ ! -s "$WORK/w28.out" ]] || fail "28: a hanging query produced output: $(cat "$WORK/w28.out")"
-sleep 1
+poll28 gone28
 [[ -s "$WORK/hang28.pids" && -z "$(alive28)" ]] || fail "28: the expired query left processes running: $(alive28)"
 : > "$IN28/selftest--t28k.finished"
 KIT28="$SB28H" wd28 12 0 -- --once --state-timeout 1
@@ -6478,7 +6482,7 @@ expect28 "fleet-event selftest/t28k state=unknown marker=finished issue=LYS-2810
 rm "$IN28/selftest--t28k.finished"
 KIT28="$SB28H" wd28 14 0 -- --max-wait 1
 expect28 "fleet-event timeout"
-sleep 1
+poll28 gone28
 [[ -z "$(alive28)" ]] || fail "28: processes left after --max-wait: $(alive28)"
 for bad in "--state-timeout 0" "--state-timeout 601" "--state-timeout x"; do
     # shellcheck disable=SC2086  # split on purpose: option and value
@@ -6605,7 +6609,17 @@ rm -f "$WORK/o28.list" "$WORK/o28.pids"
 KIT28="$SB28O" wd28 15 1 TMPDIR="$CT28" -- --once --state-timeout 1
 KIT28="$SB28O" wd28 20 0 TMPDIR="$CT28" -- --max-wait 3 --interval 1 --state-timeout 1
 expect28 "fleet-event timeout"
-sleep 1
+# quiet28o — every recorded temp file gone, the caller's TMPDIR empty, every recorded child gone.
+quiet28o() {
+    local f p
+    [[ -z "$(ls -A "$CT28")" ]] || return 1
+    while IFS= read -r f; do [[ ! -e "$f" ]] || return 1; done < "$WORK/o28.list"
+    while IFS= read -r p; do
+        if [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null; then return 1; fi
+    done < "$WORK/o28.pids"
+    return 0
+}
+poll28 quiet28o 2>/dev/null
 [[ -s "$WORK/o28.list" ]] || fail "28: the fake query created no temp file"
 while IFS= read -r f; do
     [[ "$f" == "$CT28"/fleet-watch.*/q/ctl28.* ]] || fail "28: a state query's temp file was created outside the watcher's directory: $f"
