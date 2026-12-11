@@ -51,6 +51,16 @@ PASSES=0
 
 fail() { echo "SELFTEST FAIL: $*" >&2; exit 1; }
 ok()   { PASSES=$((PASSES + 1)); echo "   ok: $*" >&2; }
+# Per-section wall time (LYS-808). section_time N closes the running section
+# with one stderr line and starts N; section_time end closes the last one.
+# SECONDS is bash's whole-second clock, so a section under 1s reports 0s.
+SECTION_NOW="" SECTION_T0=0
+section_time() {
+    if [[ -n "$SECTION_NOW" ]]; then
+        echo "   time: section $SECTION_NOW $((SECONDS - SECTION_T0))s" >&2
+    fi
+    SECTION_NOW="$1" SECTION_T0=$SECONDS
+}
 
 FAKE_PID="" SOCK_PID="" HSOCK=""
 cleanup() {
@@ -115,6 +125,7 @@ route_agent() {
     esac
 }
 
+section_time 1
 echo "== 1. launch-worker.sh has no backend-specific call" >&2
 LW="$KIT_ROOT/bin/launch-worker.sh"
 if grep -nE 'ws-client|dispatch\.sh|T3_WS_URL|T3CODE_THREADS_TOKEN|T3_PORT|websocket|api/auth|curl|start-turn' "$LW" >&2; then
@@ -126,6 +137,7 @@ if grep -vE '^[[:space:]]*#' "$LW" | grep -nE '(^|[;&|(]|\$\()[[:space:]]*cmux[[
 fi
 ok "no ws-client / dispatch.sh / T3 URL+token / cmux call"
 
+section_time 2
 echo "== 2. sandbox kit with tripwire drivers" >&2
 SB="$WORK/kit"
 mkdir -p "$SB/bin" "$SB/drivers" "$SB/t3" "$SB/routing"
@@ -147,6 +159,7 @@ SB_LW="$SB/bin/launch-worker.sh"
 SB_CTL="$SB/bin/fleet-ctl.sh"
 ok "sandbox at $SB"
 
+section_time 3
 echo "== 3. scratch repo" >&2
 # make_scratch_repo DIR — a one-commit repo on main.
 make_scratch_repo() {
@@ -162,6 +175,7 @@ printf '# selftest spec\nSPEC-MARKER-7f3a\n' > "$SPEC"
 LAUNCH_ARGS=(--client selftest --task-slug seam --tier T3 --spec "$SPEC" --repo "$REPO")
 ok "scratch repo at $REPO"
 
+section_time 4
 echo "== 4. --plan is side-effect free" >&2
 snapshot() {
     git -C "$REPO" for-each-ref --format='%(refname) %(objectname)'
@@ -179,6 +193,7 @@ grep -qx 'branch: agent/selftest-seam' <<<"$PLAN_OUT" || fail "--plan branch lin
 [[ ! -e "$FLEET_MOCK_DIR" ]] || fail "--plan created the mock state dir"
 ok "--plan touched nothing and resolved backend mock"
 
+section_time 5
 echo "== 5. backend selection order (--plan only)" >&2
 # plan_backend [VAR=value ...] — the backend a clean environment plus the
 # given variables resolves to; prints 'exit:<rc>' when it fails.
@@ -271,6 +286,7 @@ mv "$SB/drivers/mock.sh" "$SB/drivers/mock.sh.away"
 expect_backend exit:2 FLEET_BACKEND=mock
 mv "$SB/drivers/mock.sh.away" "$SB/drivers/mock.sh"
 
+section_time 6
 echo "== 6. spawn via launch-worker.sh (FLEET_BACKEND=mock)" >&2
 SPAWN_OUT="$(FLEET_BACKEND=mock "$SB_LW" "${LAUNCH_ARGS[@]}")" || fail "mock spawn exited non-zero: $SPAWN_OUT"
 echo "$SPAWN_OUT" | sed 's/^/   | /' >&2
@@ -295,6 +311,7 @@ fi
 grep -q 'branch already exists' "$WORK/respawn.err" || fail "second spawn refused for the wrong reason: $(cat "$WORK/respawn.err")"
 ok "spawn refuses an existing branch"
 
+section_time 6b
 echo "== 6b. inherited GIT_DIR / GIT_WORK_TREE cannot reach another repo" >&2
 # Decoys are throwaway repos in this temp dir — never a real repository.
 # decoy_fingerprint DIR — HEAD, every ref, and the index bytes.
@@ -335,6 +352,7 @@ GIT_DIR="$DECOY/.git" GIT_WORK_TREE="$DECOY" FLEET_BACKEND=mock \
 git -C "$REPO" show-ref --verify --quiet refs/heads/agent/selftest-gitenv || fail "mock spawn did not branch in the target repo"
 ok "mock spawn with inherited GIT_DIR/GIT_WORK_TREE branched the target repo, not the decoy"
 
+section_time 6c
 echo "== 6c. stale-kit warning (LYS-728; sandbox kit with its own git + local bare origin)" >&2
 # The kit copies above have no .git, so they never warn; this section gives a
 # copy of the mock sandbox kit its own history and a bare origin in $WORK.
@@ -512,6 +530,7 @@ grep -q "^WARNING: FLEET KIT IS STALE — $WORK/kit-partial is behind origin/mai
     || fail "partial-clone kit: expected 'behind' without a count: $(cat "$WORK/kpartial.err")"
 ok "partial-clone kit (blob:none) behind its origin -> 'behind' (count unknown), and --plan adds no objects or packs (control: plain cat-file lazy-fetches there)"
 
+section_time 7
 echo "== 7. prompt / state / output / kill via fleet-ctl.sh" >&2
 MOCK_STATE="$FLEET_MOCK_DIR/${HANDLE#mock:}/state"
 expect_state() {
@@ -550,6 +569,7 @@ expect_state_handle() {
 }
 expect_state_handle mock:w.doesnotexist dead
 
+section_time 8
 echo "== 8. entry-point and refusal rules" >&2
 expect_rc() {   # expect_rc WANT DESCRIPTION CMD...
     local want="$1" desc="$2" rc=0; shift 2
@@ -573,6 +593,7 @@ grep -qx 'unsupported: mock output — selftest' "$WORK/rc.err" || fail "unsuppo
 [[ ! -e "$WORK/TRIPPED" ]] || fail "a real driver (t3code/cmux) tripwire fired"
 ok "no real driver was invoked"
 
+section_time 9
 echo "== 9. t3code state mapping (pure function, no socket)" >&2
 # Every OrchestrationV2ShellThreadStatus at the t3 pin ("idle" + RunStatus).
 T3_STATUSES="idle preparing queued starting running waiting completed interrupted failed cancelled rolled_back"
@@ -636,6 +657,7 @@ ok "missing / archived / deleted thread -> dead, whatever its status"
   exit 0 ) || fail "fleet_valid_port accepts a non-canonical port or rejects a valid one"
 ok "fleet_valid_port: canonical decimal 1-65535 only (03773, 0x.., +n, spaces rejected)"
 
+section_time 9b
 echo "== 9b. herdr state mapping (pure function, no herdr)" >&2
 # Every herdr 0.9.5 AgentStatus (src/api/schema/common.rs).
 HERDR_STATUSES="idle working blocked done unknown"
@@ -684,6 +706,7 @@ done
 [[ "${NA:0:23}" == "fleet-implement-long-ru" ]] || fail "long agent name lost its readable prefix: $NA"
 ok "herdr_agent_name: short names unchanged; long names keep a 23-char prefix + 8-hex hash (alpha/beta differ: $NA, $NB); always valid and stable"
 
+section_time 10
 echo "== 10. drivers/t3code.sh against a stub ws-client (sandbox, no socket)" >&2
 # Real launch-worker.sh / fleet-ctl.sh / t3code.sh; t3/ws-client.mjs replaced by
 # a stub that answers from files. T3_WS_URL points at the discard port so even
@@ -854,6 +877,7 @@ ok "output renders a ${BIG_BYTES}-byte transcript (control: the same JSON as arg
 expect_rc 2 "t3code handle with a malformed id" t3run "$SB3/bin/fleet-ctl.sh" state 't3code:bad id;rm'
 expect_rc 4 "t3code driver state invoked directly" env -u FLEET_DRIVER_CALLER "$SB3/drivers/t3code.sh" state "$H3"
 
+section_time 11
 echo "== 11. prompt '-' streams stdin through fleet-ctl (no ARG_MAX)" >&2
 BIGP="$WORK/big-prompt.txt"
 python3 -c 'import sys; sys.stdout.write("p" * 1_600_000 + "\nBIG-PROMPT-END-MARKER")' > "$BIGP"
@@ -871,6 +895,7 @@ grep -q 'BIG-PROMPT-END-MARKER' "$STUB/calls" || fail "t3code prompt did not pas
 ok "t3code prompt '-' reads stdin straight into its temp file (1.6 MB)"
 [[ ! -e "$WORK/TRIPPED" ]] || fail "a real driver (t3code/cmux) tripwire fired"
 
+section_time 12
 echo "== 12. t3code kill: real ws-client stop-thread against a fake T3 server" >&2
 # The fake server (node built-ins only) speaks just enough of the 0.1.8 wire
 # protocol — ticket, /ws upgrade with orchestrationProtocol=2, effect/rpc JSON
@@ -1019,6 +1044,7 @@ fake_kill || fail "kill on a server without threadStop failed"
 ok "server without threadStop: run.interrupt on the active run, then archive"
 kill "$FAKE_PID" 2>/dev/null; wait "$FAKE_PID" 2>/dev/null || true; FAKE_PID=""
 
+section_time 13
 echo "== 13. drivers/herdr.sh against a fake herdr (sandbox, temp HOME, no real herdr)" >&2
 # Real launch-worker.sh / fleet-ctl.sh / herdr.sh / dispatch.sh; `herdr` on PATH
 # is a stateful python fake (state in HSTUB_DIR), and the session socket is a
@@ -1555,6 +1581,7 @@ ok "kill in a split workspace closes only our pane; other tasks' panes untouched
 kill "$SOCK_PID" 2>/dev/null; wait "$SOCK_PID" 2>/dev/null || true; rm -f "$HSOCK"; SOCK_PID="" HSOCK=""
 [[ ! -e "$WORK/TRIPPED" ]] || fail "a tripwire driver fired in the herdr sandbox"
 
+section_time 14
 echo "== 14. bin/t3-bump.sh herdr section (fake herdr, no ssh, no live T3)" >&2
 SB6="$WORK/kit-bump"
 mkdir -p "$SB6/bin" "$SB6/drivers" "$SB6/t3"
@@ -1642,6 +1669,7 @@ if [[ -z "${FLEET_SELFTEST_NESTED:-}" ]]; then
     ok "t3-bump herdr-to 0.9.6 (protocol $NEW7P) passes the REAL nested self-test on a full kit copy (was pinned $OLD7)"
 fi
 
+section_time 15
 echo "== 15. Rex contract pieces (pure functions, no rex)" >&2
 # shellcheck source=../drivers/_contract.sh
 rmap() { ( source "$KIT_ROOT/drivers/_contract.sh"; rex_map_state "$@" ); }
@@ -1738,6 +1766,7 @@ if [[ -f "$KIT_ROOT/computers.md" ]]; then
 fi
 ok "pin: program_status known from API revision 7 (a lower bound); no doc or message says revision 7 lacks it or that a restart is required for state"
 
+section_time 16
 echo "== 16. drivers/rex-status.sh hook (real pty, no Rex)" >&2
 HOOK="$KIT_ROOT/drivers/rex-status.sh"
 # hookrun MODE JSON [ENV=VAL...] — run the hook with FLEET_REX_TTY = a fresh
@@ -1839,6 +1868,7 @@ assert "permission_prompt" in nm and "idle_prompt" not in nm and "auth_success" 
 PY
 ok "rex-claude-settings.json: hooks only; prompt/tool events -> working, PermissionRequest -> permission, Notification (permission/elicitation/agent input, never idle_prompt) -> notify, Elicitation -> elicitation, Stop -> stop, StopFailure -> stop-failure; inert without FLEET_REX_HOOK"
 
+section_time 17
 echo "== 17. drivers/rex.sh against a fake rex (sandbox, temp HOME, no real Rex)" >&2
 # Real launch-worker.sh / fleet-ctl.sh / rex.sh / dispatch.sh; FLEET_REX_BIN is
 # a stateful python fake (state in RSTUB). HOME is a temp dir, so dispatch.sh
@@ -2513,6 +2543,7 @@ ok "kill closes the worker's block, then removes the emptied session; record rem
 [[ ! -e "$RSTUB/rex-server-env" ]] || fail "drivers/rex.sh let the caller's REX_SERVER reach rex: $(head -3 "$RSTUB/rex-server-env")"
 ok "no rex call from drivers/rex.sh ever saw the caller's REX_SERVER"
 
+section_time 18
 echo "== 18. bin/t3-bump.sh rex section and rex-refresh (fake rex, no ssh, no live T3/herdr/Rex)" >&2
 SB9="$WORK/kit-bump-rex"
 mkdir -p "$SB9/bin" "$SB9/drivers" "$SB9/t3"
@@ -2618,6 +2649,7 @@ rc=0; T3_BUMP_SELFTEST=true rbump rex-to 0.1.0-preview.19 >/dev/null 2>&1 || rc=
 # covers them with a fake that plays the probe program.
 ok "t3-bump rex-refresh: no version argument (rex-to gone); refuses with the server down or its API list unreadable (green / red record paths: section 23, behind rex-verify)"
 
+section_time 19
 echo "== 19. bin/pi-orchestrator.sh against a fake pi (sandbox kit, temp HOME, env -i, no keychain, no network)" >&2
 # The Pi orchestrator launcher (LYS-750). Runs under `env -i` with PATH =
 # fake bin + /usr/bin:/bin, so `bash` is the system bash (3.2 on macOS), `pi`
@@ -2785,6 +2817,7 @@ pi_home_same "passthrough"
 grep -q 'GLOBAL-SENTINEL' "$PH/.pi/agent/auth.json" || fail "the global auth.json sentinel changed"
 ok "pi-orchestrator: extra args after -- reach pi; sandbox \$HOME/.pi byte-identical after every case"
 
+section_time 19b
 echo "== 19b. pi-orchestrator audit fixes (FOLLOWUP-1: key never in argv, case/identity containment, unclean HOME, session-path args, symlinks)" >&2
 # F1 — the key is never an argument of ANY process. A recording `env` sits
 # first on PATH: if the launcher hands Pi its environment through
@@ -2867,6 +2900,7 @@ pio_refused "F5 sessions/<cwd> symlink" FLEET_PI_HOME="$D5"
 pio_refused "F5 --plan sessions symlink" FLEET_PI_HOME="$WORK/pihome5-sessions" -- --plan
 ok "pi-orchestrator F5: a symlinked sessions / auth.json / mcp-auth.json / settings.json / mcp.json or sessions/<cwd> in the agent dir -> REFUSED (launch and --plan)"
 
+section_time 19c
 echo "== 19c. pi-orchestrator audit pass 2 (FOLLOWUP-2: xtrace, symlinks at any depth, dangling symlinks on protected paths)" >&2
 # X1 — a traced shell never prints the key: `bash -x` and an inherited
 # SHELLOPTS=xtrace, for --plan and a fake-pi launch (key from env and from the
@@ -2922,6 +2956,7 @@ pio_refused "X3 dangling component in caller PI_CODING_AGENT_DIR" PI_CODING_AGEN
 [[ ! -e "$WORK/nowhere8" ]] || fail "X3: a dangling component's target was created"
 ok "pi-orchestrator X3: dangling symlink as ~/.pi (launch and --plan) or inside the agent dir / caller PI_CODING_AGENT_DIR path -> REFUSED; targets never created"
 
+section_time 19d
 echo "== 19d. pi-orchestrator audit pass 3 (FOLLOWUP-3: no message echoes a credential-bearing argument)" >&2
 # A1 — --api-key's value never appears in any message, on either side of --
 # (a forgotten separator hits the outer parser's unknown-argument branch).
@@ -2939,6 +2974,7 @@ done
 pi_home_same "A1"
 ok "pi-orchestrator A1: --api-key=K / --api-key K, before and after --, with and without --plan -> exit 2, the value on neither stdout nor stderr"
 
+section_time 20
 echo "== 20. route table (routing/routes.tsv, LYS-769: unchanged T2/T3/X spawn args on every backend, fail-closed parsing, T0/T1 refused, X override, never executed)" >&2
 # Sandbox kit whose five drivers are recorders: each writes the exact argv it
 # received (one per line) to $R20/argv and reports a handle; drivers/mock.sh
@@ -3137,6 +3173,7 @@ if grep -rn 'T3_TIER_' "$KIT_ROOT/bin" "$KIT_ROOT/drivers" "$KIT_ROOT/t3" | grep
 fi
 ok "t3/t3.env has no tier pins; only the T3_TIER_X_MODEL environment override remains"
 
+section_time 21
 echo "== 21. data classes and the eligibility gate (LYS-770: policy tables, launcher gate, decision log, codex-audit.sh, never executed)" >&2
 # Sandbox kit with the REAL policy tables (no `selftest` row: the clients here
 # are fleet, betterblend and unknown ones) and a recorder mock driver: it
@@ -3579,6 +3616,7 @@ CX21_ENV="FLEET_ROUTING_LOG=$LOG21"
 ok "codex-audit.sh: log path /dev/null, a directory, an unreadable file or a symlink -> exit 5, one DENIED: line, nothing sent; --data-class with no record -> exit 0 and one note: line naming the log path used"
 ok "codex-audit.sh (fake codex, env -i, temp HOME): no record and no flag -> exit 5 asking for --data-class; restricted (flag or launch record) and a flag below the record -> exit 5, one DENIED: line, codex never given a prompt (doctor only); internal by flag and by the launcher's own launched record -> exit 0, verdict unchanged"
 
+section_time 22
 echo "== 22. Pi worker on the rex backend (LYS-771: fake rex, fake pi, fake security, fake curl, temp HOME, env -i)" >&2
 # Real launch-worker.sh / fleet-ctl.sh / rex.sh / dispatch.sh / pi-worker.sh in
 # a sandbox kit; rex is section 17's stateful fake (its own state dir here).
@@ -4186,6 +4224,7 @@ set --
 pi22_same "FOLLOWUP-1"
 ok "pi-worker agent dir <client>/<slug>: a--b/c and a/b--c differ; '.', '..', a leading dot or a '/' in client or slug -> exit 2"
 
+section_time 23
 echo "== 23. bin/t3-bump.sh rex-verify, the live contract probe, and rex-refresh behind it (LYS-788: fake rex that plays the probe program, temp HOME/TMPDIR, no real Rex)" >&2
 # Real t3-bump.sh / fleet-ctl.sh / rex.sh / rex-status.sh in a sandbox kit. The
 # fake rex keeps the probe session's state in a file and answers each input
@@ -4574,6 +4613,7 @@ for tdir in . rel/tmp; do
 done
 ok "rex-verify refuses a relative TMPDIR (., rel/tmp) with one line, exit 3, nothing created"
 
+section_time 24
 echo "== 24. codex-audit.sh logs every audit decision (LYS-790: fake codex, scratch FLEET_ROUTING_LOG, env -i, temp HOME)" >&2
 # Its own sandbox kit (codex-audit.sh, fleet-policy.sh, the real tables), a
 # fake codex that records each call and, on `exec`, a copy of the decision log
@@ -4915,6 +4955,7 @@ env -i HOME="$CXH24" PATH="$WCB24:$CXB24:/usr/bin:/bin" TMPDIR="$WORK" CXREC="$C
     || fail "24: NUL check with a log appended to between reads: exit $RC24, want allowed: $(cat "$CXR24.err")"
 ok "codex-audit.sh NUL check: one read of the log; an append after each wc call (a racing launcher) does not refuse a clean log"
 
+section_time 27
 echo "== 27. pi-orchestrator credential selection (LYS-787: keychain only, one table, stray credentials removed; fake pi, fake security, recording env, temp HOME, env -i)" >&2
 # Reuses section 19's sandbox kit ($PK), fake pi / security ($WORK/pibin) and
 # pio. Markers: INH27 = an inherited value, KC27 = the keychain value, STRAY27
@@ -5160,6 +5201,7 @@ done
 pi_home_same "27l"
 ok "pi-orchestrator: REDIS_URL, HTTPS_PROXY and QUERY_URL (password + query) with a URL password, and APP_DSN, removed and named (launch and --plan); passwords reach neither pi nor any output; HOMEPAGE_URL, NO_PROXY and a URL with a port and an @ in its query pass"
 
+section_time 25
 echo "== 25. task ledger (LYS-789: bin/fleet-task.sh and launch-worker.sh --issue; mock + rex-stub drivers, temp FLEET_TASK_DIR, stub rex for liveness, never the real ledger)" >&2
 # Sandbox kit with a recorder mock driver (argv, then the real mock driver) and
 # tripwires for t3code / cmux / herdr. Every ledger lives under $WORK; the
@@ -5725,6 +5767,7 @@ rm -f "$R25/worker-commits" "$R25/base-at"
     || fail "25: base fallback without a reflog: $(rec25 bs25c base): $(tail -1 "$T25/selftest/bs25c.events")"
 ok "FOLLOWUP-1 #4 / FOLLOWUP-2 #2: base = the branch's creation commit from its reflog, not the worker's HEAD; a disagreeing driver 'base: <ref> @ <short sha>' line is noted in the event, not stored; without a reflog the line is the fallback, expanded to the full SHA"
 
+section_time 26
 echo "== 26. worker push restrictions and credentials (LYS-786: dispatch.sh push block, the drivers' credential block, the orchestrator's push, the Pi key out of the environment, bin/fleet-gh-token.sh with fakes; local bare repos only)" >&2
 # Every push goes to a local bare repo or to a URL that git must refuse before
 # connecting. No real remote, keychain, GitHub API, rex, herdr or pi.
@@ -6318,6 +6361,7 @@ for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/README.md"; do
 done
 ok "F2: the skill and README limit sentences name git send-pack (works over ssh with the unencrypted key) and a worker-set pushurl"
 
+section_time 29
 echo "== 29. reconcile and host-verified close-out (LYS-793: bin/fleet-reconcile.sh, bin/closeout.sh; stub gh, stub rex, local bare repos, temp ledger / inbox / HOME, never the real ones)" >&2
 # Sandbox kit: closeout, reconcile, the ledger, fleet-ctl with the mock driver
 # (tripwires for the rest). gh is a stub that answers from fixture files and
@@ -6755,6 +6799,7 @@ rc=0; co29 -- r29r --discard > "$R29/co.out" 2>&1 || rc=$?
 { [[ $rc -eq 0 ]] && grep -q "^  $SV29 saved by tag$" "$R29/co.out" && ! kept29 r29r; } || fail "29l: --discard did not list the tagged commit: $(cat "$R29/co.out")"
 ok "29l: a commit reachable only through an annotated tag in refs/worktree/* refuses close-out (named) and is listed by --discard; a fatal show-ref (exit 128) in the discard listing refuses and removes nothing"
 
+section_time 28
 echo "== 28. completion watch (LYS-792: bin/fleet-watch.sh on the ledger, section-17 rex stub for worker state, a wrapper stub for the owner's block, bin/announce-done.sh with a stale .surface-ref; temp ledger, inbox and HOME)" >&2
 # Sandbox kit: the real watcher, ledger, fleet-ctl.sh and drivers/rex.sh (with
 # section 17's pinned rex.env); tripwires for the other drivers. Worker state
@@ -7302,6 +7347,7 @@ done
 ok "the dispatch skill, orchestrator/AGENTS.md and README.md name bin/fleet-watch.sh"
 [[ ! -e "$WORK/TRIPPED" ]] || fail "28: a tripwire driver ran"
 
+section_time 30
 echo "== 30. block kind and bounded retry (LYS-794: fleet-ctl.sh blockinfo / retry, drivers/rex.sh against the section-17 fake rex behind a state-flipping wrapper, temp FLEET_TASK_DIR and launch records, never the real ledger or a real Rex)" >&2
 # Sandbox kit: the real fleet-ctl.sh, fleet-task.sh and rex driver; tripwires
 # for every other driver (blockinfo / retry must answer exit 3 without them).
@@ -7637,6 +7683,7 @@ for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/README.md" "$KIT_ROOT/d
 done
 ok "the transient list is one token line in drivers/rex.sh, with no text patterns left; the skill, README, driver header and fleet-ctl header document blockinfo, retry and the residual Enter risk"
 
+section_time 31
 echo "== 31. agent identities (LYS-796: fleet-gh-token.sh token charset + --git-credential, bin/fleet-push.sh, bin/fleet-linear.sh, closeout.sh bot logins, docs; fake security / openssl / curl / git, local bare repos, temp HOME and log, never a real credential or service)" >&2
 K31="$WORK/kit31" T31="$WORK/tools31" R31="$WORK/rec31" S31="$WORK/sec31" H31="$WORK/home31" O31="$WORK/out31" B31="$WORK/bare31"
 mkdir -p "$K31/bin" "$T31" "$R31" "$S31" "$H31" "$O31" "$B31"
@@ -8767,4 +8814,6 @@ grep -q 'disabled: the item holds an OAuth client secret, not an API key; Pi rea
     || fail "31l: the pi-orchestrator linear-engineering row reason"
 ok "31l: README, orchestrator/AGENTS.md (identities and approval provenance), linear-intake.md (Merged; Done = delivered by a human), the dispatch skill (fleet-push.sh, fleet-linear.sh, Merged) and the Pi row's reason are updated"
 
+section_time end
+echo "   time: total ${SECONDS}s" >&2
 echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection, task ledger, push restrictions, reconcile + host-verified close-out, completion watch, bounded retry, agent identities) verified" >&2
