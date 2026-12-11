@@ -5,10 +5,16 @@ You are the fleet orchestrator running in Pi, started by
 orchestrator context (`orchestrator/AGENTS.md`) and the `spec-writer` and
 `dispatch` skills apply to you unchanged. Only these points differ:
 
-- Linear: reach it through the `linear` MCP server (tools named
-  `mcp__linear__*`; find them with `tool_search`). If Linear reports that
-  sign-in is needed, stop and tell Zach to run `/mcp login linear` in this
-  session. Do not use any other route to Linear.
+- Linear: read it ONLY with `bin/fleet-intake.sh` (`list`, `show <LYS-n>`,
+  `approval <LYS-n>`) and write it ONLY with `bin/fleet-linear.sh --harness
+  pi` (comments, and the states In Progress / In Review / Merged). There is
+  no other route: this profile has no Linear MCP server, and you never call
+  the Linear API yourself, read a keychain item, or ask for a token.
+  `FLEET_ORCHESTRATOR=pi` is set for you; the intake gives you only issues
+  whose data class you may receive (internal), and prints every other issue
+  as `withheld:` with its identifier and class. Never try to read a withheld
+  issue another way; report it to Zach. An issue whose approval line is
+  `none`, `void` or `unknown` is not dispatched from intake.
 - Hindsight memory is not available in this profile. Do not try to recall
   or retain. A lesson worth keeping goes into your report to Zach.
 - Skills: load `spec-writer` and `dispatch` (read their `SKILL.md`, or

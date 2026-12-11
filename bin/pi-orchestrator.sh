@@ -22,6 +22,18 @@ for _f in $(builtin compgen -A function); do builtin unset -f "$_f"; done; unset
 # bin/launch-worker.sh (from a Rex terminal that picks the rex backend).
 # Design, install, live checks and rollback: patches/pi-rex-migration.md.
 #
+# Linear (LYS-791): the profile has NO MCP server (pi/orchestrator/mcp.json
+# is empty). Pi reads Linear only through bin/fleet-intake.sh and writes only
+# through bin/fleet-linear.sh --harness pi. Pi is started with
+# FLEET_ORCHESTRATOR=pi in its environment, so the intake and the launcher
+# apply the pi row of routing/orchestrators.tsv (highest class: the max class
+# of its provider/key row in routing/providers.tsv, internal today). The
+# launcher refuses to start (exit 1, one line; --plan too) when the tables do
+# not load or that row does not match PI_MODEL / PI_PROVIDER and the enabled
+# openrouter credential row's keychain item. An agent dir still holding an
+# earlier Linear sign-in (mcp-auth.json) gets one line asking Zach to delete
+# it; the file is never read or deleted here.
+#
 # Isolation: Pi runs with its own agent dir (settings, auth, MCP OAuth,
 # sessions), materialized from the committed profile in pi/orchestrator/ at
 #   ${FLEET_PI_HOME:-~/.local/state/fleet-pi-orchestrator}
@@ -302,6 +314,27 @@ for row in "${CREDENTIALS[@]}"; do
     esac
     CRED_NAMES+=("$c_name") CRED_VARS+=("$c_var") CRED_ITEMS+=("$c_item") CRED_STATES+=("$c_state")
 done
+# The orchestrator row (LYS-791): routing/orchestrators.tsv must name exactly
+# this launcher's harness, provider, model and the enabled openrouter row's
+# keychain item, or Pi is not started (--plan too).
+POLICY="$KIT_ROOT/bin/fleet-policy.sh"
+[[ -f "$POLICY" && -r "$POLICY" ]] || die "the data-class policy $POLICY is missing or unreadable; Pi was not started."
+# shellcheck source=bin/fleet-policy.sh
+source "$POLICY"
+PMSG="$(fleet_policy_load 2>&1)" || die "the routing tables do not load: ${PMSG##*$'\n'}; Pi was not started."
+fleet_policy_load 2>/dev/null || die "the routing tables do not load; Pi was not started."
+[[ -z "$PMSG" ]] || printf '%s\n' "$PMSG" >&2
+OR_ITEM=""
+for j in "${!CRED_NAMES[@]}"; do
+    [[ "${CRED_NAMES[$j]}" == openrouter && "${CRED_ON[$j]}" == 1 ]] && OR_ITEM="${CRED_ITEMS[$j]}"
+done
+[[ -n "$OR_ITEM" ]] || die "internal: no enabled openrouter credential row; Pi was not started."
+fleet_policy_orchestrator_row pi || die "routing/orchestrators.tsv has no pi row; Pi was not started."
+if [[ "$FP_ORCH_HARNESS/$FP_ORCH_PROVIDER/$FP_ORCH_MODEL/$FP_ORCH_KEY" != "pi/$PI_PROVIDER/$PI_MODEL/$OR_ITEM" ]]; then
+    die "the pi row of routing/orchestrators.tsv ($FP_ORCH_HARNESS $FP_ORCH_PROVIDER $FP_ORCH_MODEL $FP_ORCH_KEY) does not match this launcher (pi $PI_PROVIDER $PI_MODEL $OR_ITEM); Pi was not started."
+fi
+ORCH_LINE="orchestrator: pi (harness $FP_ORCH_HARNESS, provider $FP_ORCH_PROVIDER, model $FP_ORCH_MODEL, key $FP_ORCH_KEY; highest class ${FP_ORCH_MAX/#-/none (no providers.tsv row)}); FLEET_ORCHESTRATOR=pi is set for Pi"
+
 # enabled_var NAME — NAME is the variable of an enabled row.
 enabled_var() {
     local j
@@ -452,6 +485,12 @@ context_files() {
     printf '%s\n' "${found[@]+"${found[@]}"}"
 }
 
+# An earlier Linear sign-in (the removed MCP server's OAuth state): named,
+# never read, never deleted here.
+if [[ -f "$AGENT_DIR/mcp-auth.json" ]]; then
+    echo "pi-orchestrator: $AGENT_DIR/mcp-auth.json holds an earlier Linear sign-in from the removed MCP server; Zach should delete it (Pi reads Linear only through bin/fleet-intake.sh)." >&2
+fi
+
 if [[ $PLAN -eq 1 ]]; then
     echo "pi-orchestrator plan (nothing started, nothing created, keychain not read)"
     echo "kit: $KIT_ROOT"
@@ -460,6 +499,8 @@ if [[ $PLAN -eq 1 ]]; then
     echo "agent-dir: $AGENT_DIR ($st; settings.json + mcp.json rewritten from $PROFILE each launch, auth/sessions kept)"
     echo "pi: $(command -v pi || echo 'NOT FOUND on PATH')"
     echo "model: $PI_PROVIDER/$PI_MODEL"
+    echo "$ORCH_LINE"
+    echo "linear: read only with bin/fleet-intake.sh, written only with bin/fleet-linear.sh --harness pi (no MCP server)"
     for p in "${PACKAGES_IN[@]}"; do
         if [[ -d "$EXT_DIR/$p" ]]; then st=ok; else st=MISSING; fi
         echo "package-in: $EXT_DIR/$p ($st)"
@@ -468,8 +509,10 @@ if [[ $PLAN -eq 1 ]]; then
     if command -v python3 >/dev/null 2>&1; then
         python3 -c '
 import json, sys
-for name, cfg in json.load(open(sys.argv[1]))["mcpServers"].items():
+s = json.load(open(sys.argv[1]))["mcpServers"]
+for name, cfg in s.items():
     print("mcp-server: %s %s (built-in MCP, exposure %s, OAuth state in the agent dir)" % (name, cfg.get("url", cfg.get("command", "?")), cfg.get("exposure", "codemode")))
+if not s: print("mcp-server: none")
 ' "$PROFILE/mcp.json"
     else
         echo "mcp-server: see $PROFILE/mcp.json"
@@ -580,4 +623,5 @@ for j in "${!CRED_VARS[@]}"; do
     KEYS[j]=""
 done
 export PI_CODING_AGENT_DIR="$AGENT_DIR"
+export FLEET_ORCHESTRATOR=pi
 exec "$PI_BIN" "${PI_ARGV[@]}"

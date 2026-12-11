@@ -59,8 +59,10 @@ claude / codex through `bin/launch-worker.sh`, which picks the rex backend
 because Pi runs in Rex. Launch from a Rex terminal with
 `bin/pi-orchestrator.sh` (`--plan` shows what it resolved without starting
 anything). Its profile is committed in `pi/orchestrator/` and materialized
-at `${FLEET_PI_HOME:-~/.local/state/fleet-pi-orchestrator}` (auth, Linear
-OAuth, sessions); the global Pi profile in `~/.pi/agent` is not used. The
+at `${FLEET_PI_HOME:-~/.local/state/fleet-pi-orchestrator}` (auth,
+sessions; no Linear MCP server since LYS-791: Pi reads Linear only through
+`bin/fleet-intake.sh`, internal-class issues only, and Pi's environment
+carries `FLEET_ORCHESTRATOR=pi`); the global Pi profile in `~/.pi/agent` is not used. The
 OpenRouter key comes from keychain item `fleet-openrouter-key` and from
 nowhere else (LYS-787): an `OPENROUTER_API_KEY` in the launching shell is
 ignored (one line names it), a missing item refuses the launch, and every
@@ -186,6 +188,22 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   commands are spaced automatically — Linear can hand out a dead token right
   after a revoke; a token rejected on its first request with 401 is replaced
   once; 403 / FORBIDDEN is final)
+- `bin/fleet-intake.sh` — the gated intake (LYS-791), the only kit path to
+  Linear issue content, read-only: `list` (agent-intake in Todo, then
+  pending-artifact in Backlog), `show <LYS-n>`, `approval <LYS-n> [--scope
+  <hash>]`. Per issue it asks first for project, labels and state only,
+  resolves the class (`routing/projects.tsv` -> client ->
+  `routing/classes.tsv`, raised by a `data-class-client-confidential` /
+  `data-class-restricted` label; no project or no row = withheld as
+  `unmapped`) and fetches content only when the asking orchestrator
+  (`FLEET_ORCHESTRATOR`, `routing/orchestrators.tsv`) may receive that class;
+  a withheld issue prints identifier, class and reason only. Every decision
+  is an `intake` line in the decision log. The approval line comes from the
+  issue history (the newest human move to Todo; a later title or description
+  edit voids it) and prints the four `--approval-*` values for
+  `launch-worker.sh`. Key: keychain item `fleet-linear-intake-read` (a
+  read-only personal key), on curl's stdin only. Limits: `orchestrator/AGENTS.md`,
+  "Gated intake".
 - `bin/fleet-task.sh` — the shared task ledger (LYS-789): one private
   `key=value` record per dispatched task under
   `${FLEET_TASK_DIR:-~/.local/state/fleet-tasks}`, claimed by
@@ -217,7 +235,7 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   the remote (`git ls-remote`, or unknown), inbox marker names, the pull
   request from the host through `gh` (unknown when `gh` fails, never
   "none"), one suggested next action and the Linear issue to check — it
-  does not read Linear (LYS-791). Also lists records whose worktree is
+  does not read Linear (read the issue with `bin/fleet-intake.sh`, LYS-791). Also lists records whose worktree is
   missing, fleet worktrees with no record, and Rex launch records with no
   live session. Changes nothing in the ledger, the inbox, any worktree or
   repository, any Rex or herdr session, or on GitHub; the backend state
@@ -231,7 +249,8 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   are the OSC 7501 status hooks a Rex claude worker runs. The Grok Bot cloud
   path is intentionally not a driver; `drivers/_contract.sh` says why.
 - `pi/orchestrator/` — the Pi orchestrator's committed profile:
-  `settings.json` (model, extension packages), `mcp.json` (`linear` only),
+  `settings.json` (model, extension packages), `mcp.json` (no server since
+  LYS-791: Linear is read only through `bin/fleet-intake.sh`),
   `APPEND_SYSTEM.md` (the Pi-only differences)
 - `grokbot/` — phone orchestrator: `workflow.yaml` (Linear states, clients,
   review policy, digest), `cloud-worker-prompt.md` (appended to every Cursor
@@ -363,7 +382,8 @@ is one `note:` line).
    created automatically by `launch-worker.sh` on first dispatch). In cmux:
    the stable `orchestrator` workspace, plus one stable workspace per
    client from the table in `orchestrator/AGENTS.md`. The alternative Pi
-   orchestrator has its own one-time install (keychain key, Linear login):
+   orchestrator has its own one-time install (keychain key; no Linear login
+   since LYS-791):
    §6 of `patches/pi-rex-migration.md`.
 
 7. Linear: do the 5-minute label setup in `orchestrator/linear-intake.md`.

@@ -31,5 +31,9 @@ openrouter  fleet-openrouter-internal      internal             -         https:
 # OpenRouter, confidential key: its guardrail enforces zero data retention and
 # a provider allowlist, so upstreams that train on or retain data are refused.
 openrouter  fleet-openrouter-confidential  client-confidential  -         https://openrouter.ai/docs/guides/privacy/zero-data-retention        2026-12-01
+# OpenRouter, the Pi orchestrator's key (bin/pi-orchestrator.sh, routing/
+# orchestrators.tsv): no upstream pin and no zero-data-retention guardrail on
+# this key, so internal data only (decision D-5, LYS-791).
+openrouter  fleet-openrouter-key           internal             -         https://openrouter.ai/docs/guides/privacy/zero-data-retention        2026-12-11
 # LM Studio on this Mac: no training, no retention; data never leaves the Mac.
 lmstudio    -                              restricted           -         -                                                                    2026-12-01
