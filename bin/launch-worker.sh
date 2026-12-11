@@ -84,6 +84,12 @@
 # environment: FLEET_ROUTE_HARNESS, FLEET_ROUTE_PROVIDER, FLEET_ROUTE_UPSTREAM,
 # FLEET_ROUTE_KEY (a keychain item NAME or `-`) and FLEET_DATA_CLASS; its
 # spawn arguments are unchanged.
+# Orchestrator eligibility (LYS-791): when the environment declares the
+# orchestrator (FLEET_ORCHESTRATOR, PI_CODING_AGENT_DIR, CLAUDECODE; see
+# bin/fleet-policy.sh fleet_policy_orchestrator), a task class higher than
+# that orchestrator's highest class is denied the same way (exit 5, the
+# DENIED line, one decision-log line; --plan shows it and exits 0). None
+# declared: no check, one stderr `note:` line. An unknown name exits 2.
 #
 # stdout (for the orchestrator's ledger): `control-plane:` and `backend:`
 # from this script, then the route lines `harness:`, `provider:`,
@@ -505,6 +511,24 @@ source "$POLICY"
 POLICY_RC=0
 fleet_policy_decide "$CLIENT" "$SPEC" "" "$PROVIDER" "$KEY_NAME" || POLICY_RC=$?
 [[ $POLICY_RC -eq 0 || $POLICY_RC -eq 5 ]] || exit 2
+# Orchestrator eligibility (LYS-791): the orchestrator that launches reads the
+# spec, so a class higher than its highest class (routing/orchestrators.tsv ->
+# routing/providers.tsv) is denied like a provider denial. Which orchestrator
+# is DECLARED by the environment (fleet_policy_orchestrator); none declared
+# (a plain terminal) is no check and one note; an unknown name exits 2.
+ORCH_RC=0
+fleet_policy_orchestrator || ORCH_RC=$?
+if [[ $ORCH_RC -eq 0 ]]; then
+    if [[ "$FP_DECISION" == allowed ]]; then
+        POLICY_RC=0
+        fleet_policy_decide_orchestrator "$FP_CLASS" "$FP_SOURCE" || POLICY_RC=$?
+        [[ $POLICY_RC -eq 0 || $POLICY_RC -eq 5 ]] || exit 2
+    fi
+elif [[ $ORCH_RC -eq 5 ]]; then
+    echo "note: no orchestrator declared (FLEET_ORCHESTRATOR, PI_CODING_AGENT_DIR, CLAUDECODE unset): the orchestrator data-class check is skipped." >&2
+else
+    exit 2
+fi
 
 # Stale-kit warning (LYS-728): stderr only, before any driver output; never
 # changes stdout or the exit code.

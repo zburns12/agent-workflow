@@ -20,6 +20,15 @@
 #   providers.tsv  (provider, key) -> max class, plan, source, checked date.
 #                  Allowed if and only if the pair has a row and the class is
 #                  not higher than its max class.
+#   projects.tsv   Linear project id -> client (LYS-791, bin/fleet-intake.sh).
+#                  One row per project id; the client must have a row in
+#                  classes.tsv. A project with no row is unmapped: never a
+#                  default.
+#   orchestrators.tsv
+#                  name -> harness, provider, model, key (LYS-791). The
+#                  orchestrator's highest class is the max class of its
+#                  (provider, key) row in providers.tsv, exactly as for a
+#                  worker; no row there = it may receive nothing.
 # Classes, lowest to highest: internal < client-confidential < restricted.
 #
 # The tables are DATA, parsed field by field exactly like routes.tsv: never
@@ -35,7 +44,7 @@
 # can split a line). No spec text and no secret is ever written to it.
 #
 # Library API (bash 3.2 safe; never exits, returns 0 / 5 / 2):
-#   fleet_policy_load                 validate both tables (once)
+#   fleet_policy_load                 validate all four tables (once)
 #   fleet_policy_decide CLIENT SPEC CLASS PROVIDER KEY
 #                                     SPEC and CLASS may be empty; sets
 #                                     FP_CLASS FP_SOURCE FP_DECISION FP_REASON
@@ -46,13 +55,44 @@
 #   fleet_policy_rank CLASS           1 / 2 / 3 on stdout; non-zero if unknown
 #   fleet_policy_log FIELD...         append one sanitised line
 #   fleet_policy_log_path             the log path on stdout
+#   fleet_policy_orchestrator         which orchestrator is asking (below);
+#                                     0 resolved, 5 no signal at all, 2 an
+#                                     unknown name or a table error. Sets
+#                                     FP_ORCH FP_ORCH_HARNESS FP_ORCH_PROVIDER
+#                                     FP_ORCH_KEY FP_ORCH_MAX (`-`: none)
+#                                     FP_ORCH_SIGNALS
+#   fleet_policy_orchestrator_row NAME
+#                                     the row for NAME: sets the FP_ORCH_*
+#                                     values above; 0, or 5 when no row
+#   fleet_policy_project_client PROJECT_ID
+#                                     the client on stdout (0), or 5 when the
+#                                     project has no row (unmapped)
+#   fleet_policy_client_class CLIENT  the client's class on stdout, or 5
+#   fleet_policy_decide_orchestrator CLASS SOURCE
+#                                     the pair decision (fleet_policy_decide_class)
+#                                     for the resolved orchestrator's provider
+#                                     and key; FP_REASON names the orchestrator
+# Which orchestrator is asking (fleet_policy_orchestrator). Signals, each
+# DECLARED by the environment, none proven:
+#   FLEET_ORCHESTRATOR=<name>   a row of orchestrators.tsv (bin/pi-orchestrator.sh
+#                               exports pi)
+#   PI_CODING_AGENT_DIR set     pi (what bin/pi-orchestrator.sh exports)
+#   CLAUDECODE=1                claude (Claude Code sets it)
+# Every signal present counts: when they disagree, the profile with the LOWER
+# highest class wins (a profile whose pair has no providers.tsv row is the
+# lowest of all). No signal: no decision (5); callers fail closed or, for the
+# launcher, say so. A FLEET_ORCHESTRATOR name with no row: 2.
 # Errors are one `error: data-class policy: ...` line on stderr.
 
 FP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../routing" 2>/dev/null && pwd)" || FP_DIR=""
 FP_LOADED=0
 FP_C_CLIENT=() FP_C_CLASS=()
 FP_P_PROVIDER=() FP_P_KEY=() FP_P_MAX=()
+FP_J_PROJECT=() FP_J_CLIENT=()
+FP_O_NAME=() FP_O_HARNESS=() FP_O_PROVIDER=() FP_O_MODEL=() FP_O_KEY=()
 FP_CLASS="-" FP_SOURCE="unresolved" FP_DECISION="denied" FP_REASON="no decision"
+# shellcheck disable=SC2034  # FP_ORCH_HARNESS / FP_ORCH_MODEL are read by callers
+FP_ORCH="-" FP_ORCH_HARNESS="-" FP_ORCH_PROVIDER="-" FP_ORCH_MODEL="-" FP_ORCH_KEY="-" FP_ORCH_MAX="-" FP_ORCH_SIGNALS=""
 
 fp_err() { echo "error: data-class policy: $* — fail closed, no decision." >&2; }
 
@@ -165,11 +205,51 @@ fp_check_provider_row() {
     return 0
 }
 
-# fleet_policy_load — read and validate both tables, once. 0 or 2.
+fp_check_project_row() {
+    local i p="${FP_FIELDS[0]}" c="${FP_FIELDS[1]}" known=0
+    [[ "$p" =~ ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$ ]] \
+        || { fp_err "$FP_WHERE: project '$p' is not a Linear project id (a lowercase UUID)"; return 2; }
+    for ((i = 0; i < ${#FP_C_CLIENT[@]}; i++)); do
+        [[ "${FP_C_CLIENT[$i]}" == "$c" ]] && known=1
+    done
+    [[ $known == 1 ]] || { fp_err "$FP_WHERE: client '$c' has no row in routing/classes.tsv"; return 2; }
+    for ((i = 0; i < ${#FP_J_PROJECT[@]}; i++)); do
+        [[ "${FP_J_PROJECT[$i]}" != "$p" ]] \
+            || { fp_err "$FP_WHERE: project '$p' appears twice (exactly one row per project)"; return 2; }
+    done
+    FP_J_PROJECT[${#FP_J_PROJECT[@]}]="$p"
+    FP_J_CLIENT[${#FP_J_CLIENT[@]}]="$c"
+}
+
+fp_check_orchestrator_row() {
+    local i n="${FP_FIELDS[0]}" h="${FP_FIELDS[1]}" p="${FP_FIELDS[2]}" k="${FP_FIELDS[4]}"
+    [[ "$n" =~ ^[a-z][a-z0-9-]{0,31}$ ]] || { fp_err "$FP_WHERE: name '$n' must match [a-z][a-z0-9-]{0,31}"; return 2; }
+    case "$h/$p" in
+        claude/anthropic | codex/openai | pi/openrouter | pi/lmstudio) ;;
+        *) fp_err "$FP_WHERE: harness '$h' cannot use provider '$p' (claude: anthropic; codex: openai; pi: openrouter|lmstudio)"; return 2 ;;
+    esac
+    if [[ "$p" == openrouter ]]; then
+        [[ "$k" != "-" ]] || { fp_err "$FP_WHERE: provider openrouter needs a key name (not '-')"; return 2; }
+    else
+        [[ "$k" == "-" ]] || { fp_err "$FP_WHERE: provider '$p' takes no key (key must be '-')"; return 2; }
+    fi
+    for ((i = 0; i < ${#FP_O_NAME[@]}; i++)); do
+        [[ "${FP_O_NAME[$i]}" != "$n" ]] \
+            || { fp_err "$FP_WHERE: orchestrator '$n' appears twice (exactly one row per name)"; return 2; }
+    done
+    FP_O_NAME[${#FP_O_NAME[@]}]="$n"
+    FP_O_HARNESS[${#FP_O_HARNESS[@]}]="$h"
+    FP_O_PROVIDER[${#FP_O_PROVIDER[@]}]="$p"
+    FP_O_MODEL[${#FP_O_MODEL[@]}]="${FP_FIELDS[3]}"
+    FP_O_KEY[${#FP_O_KEY[@]}]="$k"
+}
+
+# fleet_policy_load — read and validate all four tables, once. 0 or 2.
 fleet_policy_load() {
     local today
     [[ "$FP_LOADED" == 1 ]] && return 0
     FP_C_CLIENT=() FP_C_CLASS=() FP_P_PROVIDER=() FP_P_KEY=() FP_P_MAX=() FP_STALE=""
+    FP_J_PROJECT=() FP_J_CLIENT=() FP_O_NAME=() FP_O_HARNESS=() FP_O_PROVIDER=() FP_O_MODEL=() FP_O_KEY=()
     [[ -n "$FP_DIR" && -d "$FP_DIR" ]] || { fp_err "the routing/ directory next to bin/fleet-policy.sh is missing"; return 2; }
     FP_MAX_AGE="${FLEET_POLICY_MAX_AGE_DAYS:-180}"
     [[ "$FP_MAX_AGE" =~ ^[0-9]{1,6}$ ]] \
@@ -181,6 +261,10 @@ fleet_policy_load() {
     [[ ${#FP_C_CLIENT[@]} -gt 0 ]] || { fp_err "routing/classes.tsv has no rows"; return 2; }
     fp_read_table "$FP_DIR/providers.tsv" 6 fp_check_provider_row || return 2
     [[ ${#FP_P_PROVIDER[@]} -gt 0 ]] || { fp_err "routing/providers.tsv has no rows"; return 2; }
+    fp_read_table "$FP_DIR/projects.tsv" 2 fp_check_project_row || return 2
+    [[ ${#FP_J_PROJECT[@]} -gt 0 ]] || { fp_err "routing/projects.tsv has no rows"; return 2; }
+    fp_read_table "$FP_DIR/orchestrators.tsv" 5 fp_check_orchestrator_row || return 2
+    [[ ${#FP_O_NAME[@]} -gt 0 ]] || { fp_err "routing/orchestrators.tsv has no rows"; return 2; }
     [[ -z "$FP_STALE" ]] || printf '%s' "$FP_STALE" >&2
     FP_LOADED=1
     return 0
@@ -272,6 +356,95 @@ fleet_policy_decide() {
     [[ "$(fleet_policy_rank "$value")" -ge "$(fleet_policy_rank "$floor")" ]] \
         || { fp_deny "the $via names class $value, lower than client '$client' floor $floor"; return 5; }
     fleet_policy_decide_class "$value" "$provider" "$key" "$via"
+}
+
+# fleet_policy_client_class CLIENT — the client's class on stdout; 5 when the
+# client has no row, 2 on a table error.
+fleet_policy_client_class() {
+    local i
+    fleet_policy_load || return 2
+    for ((i = 0; i < ${#FP_C_CLIENT[@]}; i++)); do
+        if [[ "${FP_C_CLIENT[$i]}" == "$1" ]]; then printf '%s\n' "${FP_C_CLASS[$i]}"; return 0; fi
+    done
+    return 5
+}
+
+# fleet_policy_project_client PROJECT_ID — the client on stdout; 5 when the
+# project has no row (unmapped: never a default), 2 on a table error.
+fleet_policy_project_client() {
+    local i
+    fleet_policy_load || return 2
+    for ((i = 0; i < ${#FP_J_PROJECT[@]}; i++)); do
+        if [[ "${FP_J_PROJECT[$i]}" == "$1" ]]; then printf '%s\n' "${FP_J_CLIENT[$i]}"; return 0; fi
+    done
+    return 5
+}
+
+# fp_pair_max PROVIDER KEY — the pair's max class on stdout, `-` when it has
+# no row in providers.tsv (it may receive nothing).
+fp_pair_max() {
+    local i max="-"
+    for ((i = 0; i < ${#FP_P_PROVIDER[@]}; i++)); do
+        if [[ "${FP_P_PROVIDER[$i]}" == "$1" && "${FP_P_KEY[$i]}" == "$2" ]]; then max="${FP_P_MAX[$i]}"; fi
+    done
+    printf '%s\n' "$max"
+}
+
+# fleet_policy_orchestrator_row NAME — the FP_ORCH_* values of NAME's row;
+# 0, 5 (no row) or 2 (a table error).
+fleet_policy_orchestrator_row() {
+    local i
+    fleet_policy_load || return 2
+    for ((i = 0; i < ${#FP_O_NAME[@]}; i++)); do
+        if [[ "${FP_O_NAME[$i]}" == "$1" ]]; then
+            FP_ORCH="${FP_O_NAME[$i]}" FP_ORCH_HARNESS="${FP_O_HARNESS[$i]}" FP_ORCH_PROVIDER="${FP_O_PROVIDER[$i]}"
+            FP_ORCH_MODEL="${FP_O_MODEL[$i]}" FP_ORCH_KEY="${FP_O_KEY[$i]}"
+            FP_ORCH_MAX="$(fp_pair_max "$FP_ORCH_PROVIDER" "$FP_ORCH_KEY")"
+            return 0
+        fi
+    done
+    return 5
+}
+
+# fleet_policy_orchestrator — which orchestrator is asking (see the header):
+# every signal present is a candidate, the one with the lowest highest class
+# wins (ties: the first in the order FLEET_ORCHESTRATOR, PI_CODING_AGENT_DIR,
+# CLAUDECODE). 0 resolved, 5 no signal, 2 an unknown name or a table error.
+fleet_policy_orchestrator() {
+    local cands=() c best="" best_rank=99 r
+    # shellcheck disable=SC2034  # FP_ORCH_HARNESS / FP_ORCH_MODEL are read by callers
+    FP_ORCH="-" FP_ORCH_HARNESS="-" FP_ORCH_PROVIDER="-" FP_ORCH_MODEL="-" FP_ORCH_KEY="-" FP_ORCH_MAX="-" FP_ORCH_SIGNALS=""
+    fleet_policy_load || return 2
+    if [[ -n "${FLEET_ORCHESTRATOR:-}" ]]; then
+        cands[${#cands[@]}]="$FLEET_ORCHESTRATOR"; FP_ORCH_SIGNALS="FLEET_ORCHESTRATOR=$(fp_clean "$FLEET_ORCHESTRATOR")"
+    fi
+    if [[ -n "${PI_CODING_AGENT_DIR:-}" ]]; then
+        cands[${#cands[@]}]=pi; FP_ORCH_SIGNALS="${FP_ORCH_SIGNALS:+$FP_ORCH_SIGNALS }PI_CODING_AGENT_DIR"
+    fi
+    if [[ "${CLAUDECODE:-}" == 1 ]]; then
+        cands[${#cands[@]}]=claude; FP_ORCH_SIGNALS="${FP_ORCH_SIGNALS:+$FP_ORCH_SIGNALS }CLAUDECODE=1"
+    fi
+    [[ ${#cands[@]} -gt 0 ]] || return 5
+    for c in "${cands[@]}"; do
+        fleet_policy_orchestrator_row "$c" \
+            || { fp_err "orchestrator '$(fp_clean "$c")' (from $FP_ORCH_SIGNALS) has no row in routing/orchestrators.tsv"; FP_ORCH="-"; return 2; }
+        r=0
+        [[ "$FP_ORCH_MAX" == "-" ]] || r="$(fleet_policy_rank "$FP_ORCH_MAX")"
+        if [[ $r -lt $best_rank ]]; then best="$c" best_rank=$r; fi
+    done
+    fleet_policy_orchestrator_row "$best" || return 2
+    return 0
+}
+
+# fleet_policy_decide_orchestrator CLASS SOURCE — may the resolved
+# orchestrator (fleet_policy_orchestrator) receive CLASS? The pair decision
+# of fleet_policy_decide_class for its provider and key. 0 / 5 / 2.
+fleet_policy_decide_orchestrator() {
+    local rc=0
+    [[ "$FP_ORCH" != "-" ]] || { FP_DECISION="denied" FP_REASON="no orchestrator resolved"; return 5; }
+    fleet_policy_decide_class "$1" "$FP_ORCH_PROVIDER" "$FP_ORCH_KEY" "$2" || rc=$?
+    [[ $rc -ne 5 ]] || FP_REASON="orchestrator $FP_ORCH: $FP_REASON"
+    return $rc
 }
 
 fleet_policy_print() {

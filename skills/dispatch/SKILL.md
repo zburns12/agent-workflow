@@ -66,7 +66,15 @@ scripts so they cannot drift.
    all four of `--approval-event <linear-event-id> --approval-by <approver>
    --approval-time <YYYY-MM-DDTHH:MM:SSZ> --approval-scope <scope-hash>`;
    without them one `note:` says none is recorded (a reference, never an
-   approval; nothing is refused for it). **Exit 6 with one `REFUSED:` line**
+   approval; nothing is refused for it). An intake dispatch (LYS-791) takes
+   the four values from the `approval-args:` line of
+   `bin/fleet-intake.sh approval <LYS-n>` (run it right before the launch,
+   with `--scope <hash>` from the `show` you specced from); an issue reported
+   `approval: none`, `approval void` or `approval: unknown`, or `withheld:`,
+   is NOT dispatched from intake: report it to Zach. The launcher also
+   checks the declared orchestrator (`FLEET_ORCHESTRATOR`, LYS-791) against
+   the task's class: a Pi session cannot launch a client-confidential task
+   (exit 5, `eligibility: DENIED (orchestrator pi: …)`). **Exit 6 with one `REFUSED:` line**
    means an open ledger record already exists for that issue or that
    client/slug — another orchestrator (or you, earlier) owns it. Nothing
    was created; do not relaunch: run `bin/fleet-task.sh show
