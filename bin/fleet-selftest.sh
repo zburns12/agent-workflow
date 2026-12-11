@@ -6364,10 +6364,11 @@ reset28
 H28="$(wsess28 t28g "$REC28W")"
 mkrec28 t28g follow-up "$OWN28" "$H28" LYS-2809
 B28="$(sum28)"
-SECONDS=0
+T28G=$SECONDS   # a saved value, not SECONDS=0: the per-section timing reads SECONDS (LYS-808)
 run28 0 -- --max-wait 2 --interval 1
 expect28 "fleet-event timeout"
-(( SECONDS >= 2 && SECONDS < 15 )) || fail "28: --max-wait 2 took ${SECONDS}s"
+E28G=$((SECONDS - T28G))
+(( E28G >= 2 && E28G < 15 )) || fail "28: --max-wait 2 took ${E28G}s"
 run28 0 -- --max-wait 0
 expect28 "fleet-event timeout"
 run28 1 -- --once
@@ -6571,12 +6572,13 @@ EOF
 chmod +x "$SB28N/bin/fleet-ctl.sh"
 for k in 1 2 3 4; do mkrec28 "t28n$k" dispatched "$OWN28" "mock:n28-$k" "LYS-285$k"; done
 : > "$WORK/n28.calls"   # exists even when the budget is spent before the first query (loaded machine)
-SECONDS=0
+T28N=$SECONDS   # a saved value, not SECONDS=0 (LYS-808)
 KIT28="$SB28N" wd28 30 0 -- --max-wait 1 --interval 1
 expect28 "fleet-event timeout"
 N28="$(wc -l < "$WORK/n28.calls" | tr -d ' ')"
 (( N28 <= 2 )) || fail "28: --max-wait 1 with four hung tasks started $N28 state queries (want at most 2: the budget is spent after the first)"
-(( SECONDS < 20 )) || fail "28: --max-wait 1 with four hung tasks took ${SECONDS}s"
+E28N=$((SECONDS - T28N))
+(( E28N < 20 )) || fail "28: --max-wait 1 with four hung tasks took ${E28N}s"
 : > "$IN28/selftest--t28n4.finished"
 : > "$WORK/n28.calls"   # exists even when the budget is spent before the first query (loaded machine)
 KIT28="$SB28N" wd28 30 0 -- --max-wait 1 --interval 1
