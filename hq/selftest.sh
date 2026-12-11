@@ -335,6 +335,9 @@ import threading
 os.write(w_fd, b"\x1b[")                                  # ...also when it arrives in pieces
 threading.Timer(0.3, lambda: os.write(w_fd, b"5~7")).start()
 assert rk.read(1) == "" and rk.read(1) == "7", "a late escape suffix was read as a key"
+os.write(w_fd, b"\x1b")                                   # ...and when the gap is right after ESC
+threading.Timer(0.3, lambda: os.write(w_fd, b"[5~8")).start()
+assert rk.read(1) == "" and rk.read(1) == "8", "a late escape introducer was read as keys"
 # 4b. a block list without placement, or a placed block without a window, is not an inventory
 class P(RealRex):
     def __init__(self): self.bin, self.server = "/bin/true", ""

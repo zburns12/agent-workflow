@@ -300,8 +300,11 @@ class RawKeys(object):
           ESC [ params... final(0x40-0x7E)    CSI
           ESC O x                             SS3
           ESC x                               Alt-x
-        A lone ESC (nothing follows at once) is just ignored."""
-        b = self._byte(0.05)
+        The byte after ESC gets the same 2 s allowance as the rest (the monitor has no use
+        for a lone Esc key, so waiting costs nothing): a lone ESC is ignored after that.
+        What no terminal program can tell apart is an Esc followed by a deliberate key
+        more than 2 s later — then that key is simply a key."""
+        b = self._byte(2.0)
         if b == b"[":
             while True:
                 b = self._byte(2.0)             # the rest may lag behind on a slow link
