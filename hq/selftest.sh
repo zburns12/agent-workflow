@@ -318,6 +318,12 @@ for bad in ('{"blocks": [{"block_id": "block:%s", "label": "hq-monitor"}]}', '{"
         r.blocks("session:x"); raise SystemExit("accepted " + bad)
     except hq_rex.RexError:
         pass
+# 4c. a PR reference as long as the ledger allows is a PR; an unreadable one is `?`, not "no PR"
+long_pr = "https://gitlab.example.com/" + "g/" * 170 + "-/merge_requests/1"
+for pr, want, err in ((long_pr, long_pr, None), ("-", "-", None), ("javascript:x", "?", "pr reference unreadable")):
+    hq_status._run = lambda argv, timeout, want_stderr=False, env=None, pr=pr: (0, "class=internal\npr=%s\n" % pr, "")
+    f, e = hq_status.read_ledger_show("/kit", "fleet/x")
+    assert (f["pr"], e) == (want, err), (f["pr"], e)
 # 5. markers are judged over every row, also those past the display limit
 hq_status._run = lambda argv, timeout, want_stderr=False, env=None: (
     (0, "\n".join(["a/b--c\tLYS-1\tdispatched\tnot-required\to\tmock:x"] + [line(i) for i in range(1, 200)]
@@ -474,6 +480,10 @@ EOF
     check "monitor pane closed, then open: only the monitor is recreated" "$(if has "$OUT" "created monitor pane" && has "$OUT" "shell pane exists" && has "$L3" "$HORCH" && [[ "$(nsess)" == 1 && "$(rx block ls -s "$HSID" --json | jq1 'len(d["blocks"])')" == 3 ]]; then echo 0; else echo 1; fi)" "$OUT"
 
     HMON2="$(rx block ls -s "$HSID" --json | jq1 '[b["block_id"] for b in d["blocks"] if b["label"]=="hq-monitor"][0]')"
+    rx block close -s "$HSID" "$HORCH" >/dev/null 2>&1
+    OUT="$("$HQ" open 2>&1)"; RC=$?
+    check "standalone HQ with its left pane closed: open puts a plain shell back, three panes, one of each label" "$(if [[ $RC -eq 0 && "$(rx block ls -s "$HSID" --json | jq1 'sorted(b["label"] for b in d["blocks"])')" == "['hq-monitor', 'hq-orchestrator', 'hq-shell']" ]] && has "$OUT" "created orchestrator shell pane"; then echo 0; else echo 1; fi)" "$OUT"
+    HORCH="$(rx block ls -s "$HSID" --json | jq1 '[b["block_id"] for b in d["blocks"] if b["label"]=="hq-orchestrator"][0]')"
     # Two synthetic "workers": plain sessions with two panes each, no agent.
     mkworker() {   # NAME ISSUE -> sets WSID WBID WWIN WPID
         local c; c="$(rx new "fleet/$1" -c "$T" --json -- sleep 600)"

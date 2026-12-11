@@ -475,6 +475,7 @@ def _open_hq(kit, adopt=False):
                 raise RexError("label the orchestrator pane: rex exit %d: %s. %s" % (rc, clean(err), again))
             mine[L_ORCH] = {"block_id": first}
             lines.append("created HQ session %s — the left pane is a shell in orchestrator/; HQ never starts an orchestrator" % sid)
+    standalone = any(s["session_id"] == sid and s["label"] == HQ_SESSION_LABEL for s in rex.sessions())
     if L_MONITOR not in mine:
         if L_SHELL in mine:
             bid = _split(rex, sid, mine[L_SHELL]["block_id"], "above", 62, L_MONITOR, kit, monitor_argv(kit))
@@ -491,5 +492,10 @@ def _open_hq(kit, adopt=False):
         lines.append("created shell pane %s" % bid)
     else:
         lines.append("shell pane exists: %s" % mine[L_SHELL]["block_id"])
+    if L_ORCH not in mine and standalone and "_anchor" not in mine:
+        # HQ's own session (not an adopted one, whose orchestrator pane is never labelled):
+        # the left pane was closed. Put a plain shell back; HQ still starts no orchestrator.
+        bid = _split(rex, sid, mine[L_MONITOR]["block_id"], "left", 55, L_ORCH, orch_dir, None)
+        lines.append("created orchestrator shell pane %s (a plain shell; HQ never starts an orchestrator)" % bid)
     lines.append("session: %s" % sid)
     return lines

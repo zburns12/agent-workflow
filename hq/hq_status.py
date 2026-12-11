@@ -55,7 +55,7 @@ TASK_RE = re.compile(r"([A-Za-z0-9][A-Za-z0-9_-]{0,63})/([A-Za-z0-9][A-Za-z0-9_-
 ISSUE_RE = re.compile(r"[A-Z][A-Z0-9]{0,9}-[1-9][0-9]{0,8}")
 HANDLE_RE = re.compile(r"(t3code|cmux|herdr|rex|mock):[!-~]{1,500}")
 TIME_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
-PR_RE = re.compile(r"https://[!-~]{1,300}")
+PR_RE = re.compile(r"https://[A-Za-z0-9._/:@+-]{1,500}")       # the ledger's own shape (fleet-task.sh PR_RE)
 
 # The record keys the snapshot carries (a subset of the ledger's; approval,
 # evidence, worktree and branch are deliberately left out of the display model).
@@ -239,10 +239,12 @@ def read_ledger_show(root, task):
     for k in ("created", "updated"):
         f[k] = got.get(k) if parse_time(got.get(k)) is not None else "?"
     pr = got.get("pr", "-")
-    f["pr"] = pr if PR_RE.fullmatch(pr) else "-"
+    # "-" is the ledger's "no PR". Anything else that is not a PR reference is `?`:
+    # unreadable, which is not the same as absent (and must not show as no-pr).
+    f["pr"] = pr if (pr == "-" or PR_RE.fullmatch(pr)) else "?"
     m = re.fullmatch(r"([0-9]{1,3}) \S+", got.get("retry", "-"))
     f["retries"] = int(m.group(1)) if m else 0
-    return f, None
+    return f, ("pr reference unreadable" if f["pr"] == "?" else None)
 
 
 def read_worker_state(root, handle, timeout):
