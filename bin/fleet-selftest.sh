@@ -8774,7 +8774,8 @@ done
 GHT33="ghs_CANARY33.$$-app-tok_x"
 REALGIT33="$(command -v git)"
 # The stub helper: `--git-credential get` answers the canary for https +
-# github.com + a lystening/ path, as the real one does; mode files in rec33:
+# github.com + a path lystening/<1-100 of [A-Za-z0-9._-]> (".git" included), as
+# the real one does; mode files in rec33:
 # helper-fail (a fleet-gh-token: line, exit 1, nothing on stdout) and
 # helper-wrong (another password). It records each call, never the token.
 cat > "$SB33/bin/fleet-gh-token.sh" <<EOF
@@ -8786,7 +8787,8 @@ req="\$(cat)"
 if [ -f "$R33/helper-fail" ]; then echo "fleet-gh-token: stub: no installation token" >&2; exit 1; fi
 case "\$req" in *protocol=https*) ;; *) exit 0 ;; esac
 case "\$req" in *host=github.com*) ;; *) exit 0 ;; esac
-case "\$req" in *path=lystening/*) ;; *) exit 0 ;; esac
+# the real helper's path rule: lystening/ + 1-100 of [A-Za-z0-9._-], ".git" included
+printf '%s\n' "\$req" | grep -qxE 'path=lystening/[A-Za-z0-9._-]{1,100}' || exit 0
 echo username=x-access-token
 if [ -f "$R33/helper-wrong" ]; then echo password=ghs_wrong33; else echo "password=$GHT33"; fi
 EOF
@@ -8814,6 +8816,8 @@ def mode(name):
     except OSError: return ""
 rec("argv-all", json.dumps(a))
 rec("child-env", json.dumps(dict(os.environ)))
+if a and a[-1] == "version" and mode("old-git"):
+    print("git version 2.45.2"); sys.exit(0)
 if "fetch" in a:
     i = a.index("fetch")
     pre, post = a[:i], a[i + 1:]
@@ -8838,20 +8842,26 @@ if "fetch" in a:
     cfg = []
     for j, x in enumerate(pre):
         if x in ("-c", "-C"): cfg += [x, pre[j + 1]]
-    req = "protocol=https\nhost=github.com\n"
-    if "credential.useHttpPath=true" in pre:
-        req += "path=" + url[len("https://github.com/"):] + "\n"
-    if "credential.username=x-access-token" in pre:
-        req += "username=x-access-token\n"
-    p = subprocess.run([G] + cfg + ["credential", "fill"], input=(req + "\n").encode(), capture_output=True)
-    got = dict(l.split("=", 1) for l in p.stdout.decode().splitlines() if "=" in l)
-    if p.returncode != 0:
-        rec("git-cred", "cred-none")
-        sys.stderr.write(p.stderr.decode()); sys.exit(128)
-    ok = got.get("username") == "x-access-token" and got.get("password") == C["ghtok"]
-    rec("git-cred", ("cred-ok" if ok else "cred-bad") + ("+path" if "path=" in req else ""))
-    if not ok:
-        sys.stderr.write("remote: Invalid username or token.\nfatal: Authentication failed for '%s'\n" % url); sys.exit(128)
+    # Like a host that also answers anonymously (a public repository): git
+    # asks a helper up front only with http.proactiveAuth; without it the
+    # fetch goes through with no credential at all (and 33a fails).
+    if "http.proactiveAuth=basic" not in pre:
+        rec("git-cred", "not-asked")
+    else:
+        req = "protocol=https\nhost=github.com\n"
+        if "credential.useHttpPath=true" in pre:
+            req += "path=" + url[len("https://github.com/"):] + "\n"
+        if "credential.username=x-access-token" in pre:
+            req += "username=x-access-token\n"
+        p = subprocess.run([G] + cfg + ["credential", "fill"], input=(req + "\n").encode(), capture_output=True)
+        got = dict(l.split("=", 1) for l in p.stdout.decode().splitlines() if "=" in l)
+        if p.returncode != 0:
+            rec("git-cred", "cred-none")
+            sys.stderr.write(p.stderr.decode()); sys.exit(128)
+        ok = got.get("username") == "x-access-token" and got.get("password") == C["ghtok"]
+        rec("git-cred", ("cred-ok" if ok else "cred-bad") + ("+path" if "path=" in req else ""))
+        if not ok:
+            sys.stderr.write("remote: Invalid username or token.\nfatal: Authentication failed for '%s'\n" % url); sys.exit(128)
     d = pre[pre.index("-C") + 1] if "-C" in pre else "."
     rec("fetch-dir", d)
     target = mode("map-to") or url.replace("https://github.com/lystening/", C["bare"] + "/")
@@ -8859,6 +8869,9 @@ if "fetch" in a:
     a = a[:i] + ["-c", "protocol.file.allow=always"] + a[i:]
     if any("github.com" in x for x in a if not x.startswith("credential.helper")): sys.exit(97)
     p = subprocess.run([G] + a, capture_output=True)
+    if mode("plant-symref"):
+        # another process of the same user makes origin/main a link to the local main
+        subprocess.run([G, "-C", mode("plant-symref"), "symbolic-ref", "refs/remotes/origin/main", "refs/heads/main"], check=True)
     sys.stdout.write(p.stdout.decode()); sys.stderr.write(p.stderr.decode()); sys.exit(p.returncode)
 if any("github.com" in x for x in a): sys.exit(97)
 os.execv(G, [G] + a)
@@ -8971,7 +8984,8 @@ for f in ("--no-tags", "--no-recurse-submodules", "--no-write-fetch-head"):
     assert f in post, f
 h = [c for c in cs if c.startswith("credential.helper=")]
 assert h == ["credential.helper=", "credential.helper=%s --git-credential" % helper], h
-for want in ("credential.username=x-access-token", "credential.useHttpPath=true", "core.sshCommand=/usr/bin/false", "core.askPass=",
+for want in ("credential.username=x-access-token", "credential.useHttpPath=true", "http.proactiveAuth=basic",
+             "core.sshCommand=/usr/bin/false", "core.askPass=",
              "core.hooksPath=/dev/null", "protocol.allow=never", "protocol.https.allow=always", "http.proxy=", "http.extraHeader=",
              "http.sslVerify=true", "fetch.recurseSubmodules=false", "submodule.recurse=false"):
     assert want in cs, want
@@ -9019,6 +9033,63 @@ refused33 "helper missing" b33 "helper missing or not executable"
 mv "$SB33/bin/fleet-gh-token.sh.off" "$SB33/bin/fleet-gh-token.sh"; chmod +x "$SB33/bin/fleet-gh-token.sh"
 [[ "$(calls33 trip-ssh)" == 0 ]] || fail "33b: the ssh origin was used"
 ok "33b: refused with one REFUSED: line naming lystening/repo33 and the class, exit 4, no fallback or note line, worktree / branch / refs / ledger unchanged, nothing left in TMPDIR: the helper failing (token helper failed), a wrong token and the network down (network or authentication failure), no default branch on the host (ref not found), the helper not executable or missing (no fetch at all); the ssh origin never used"
+
+# h. FOLLOWUP-1 #1: refs/remotes/origin/main a symbolic ref (to the local
+# main) refuses before anything moves; planted during the fetch, the guard
+# before update-ref refuses and the local main still does not move.
+OM33="$(git -C "$REPO33" rev-parse --verify refs/remotes/origin/main)"
+MAIN33="$(git -C "$REPO33" rev-parse --verify refs/heads/main)"
+unsym33() { git -C "$REPO33" update-ref -d --no-deref refs/remotes/origin/main; git -C "$REPO33" update-ref refs/remotes/origin/main "$OM33"; }
+reset33; git -C "$REPO33" symbolic-ref refs/remotes/origin/main refs/heads/main
+refused33 "origin/main a symbolic ref" b33 "local setup failure: refs/remotes/origin/main is a symbolic ref"
+{ [[ "$(git -C "$REPO33" symbolic-ref refs/remotes/origin/main)" == refs/heads/main && "$(git -C "$REPO33" rev-parse refs/heads/main)" == "$MAIN33" \
+    && "$(calls33 fetch-argv)" == 0 ]]; } || fail "33h: the symbolic ref or the local main changed, or a fetch ran"
+unsym33
+reset33; echo "$REPO33" > "$R33/plant-symref"
+cp "$TK33/selftest/b33.task" "$O33/task.before"
+rc=0; co33 -- b33 > "$O33/out" 2> "$O33/err" || rc=$?
+{ [[ $rc -eq 4 && "$(calls33 fetch-argv)" == 1 ]] && grep -q '^REFUSED: .*failed (local setup failure: refs/remotes/origin/main is a symbolic ref)' "$O33/err" \
+    && [[ "$(git -C "$REPO33" rev-parse refs/heads/main)" == "$MAIN33" ]] && kept33 b33 && cmp -s "$O33/task.before" "$TK33/selftest/b33.task" \
+    && ! grep -q 'fetched as the App' "$O33/out"; } || fail "33h: a symbolic ref planted during the fetch -> exit $rc: $(cat "$O33/out" "$O33/err")"
+notmp33 h; unsym33; reset33
+ok "33h: refs/remotes/origin/main as a symbolic ref to refs/heads/main: refused (local setup failure: ... is a symbolic ref) before any fetch, the link, the local main, every ref, worktree, branch and ledger unchanged; planted while the fetch runs, the check before update-ref (--no-deref) refuses and the local main does not move"
+
+# i. FOLLOWUP-1 #2: the fetch asks the helper up front (http.proactiveAuth);
+# a git older than 2.46 refuses before any fetch; and the fake catches a
+# close-out without the option (the anonymous fetch it allowed).
+reset33; echo 1 > "$R33/old-git"
+refused33 "git 2.45" b33 "local setup failure: $T33/git is not git 2.46 or later (git version 2.45.2)"
+[[ "$(calls33 fetch-argv)" == 0 ]] || fail "33i: a fetch ran with git 2.45"
+reset33
+SBN33="$WORK/kit33n"; mkdir -p "$SBN33"; cp -R "$SB33/bin" "$SB33/drivers" "$SBN33/"
+grep -v '^ *-c http.proactiveAuth=basic \\$' "$SB33/bin/closeout.sh" > "$SBN33/bin/closeout.sh"
+[[ "$(grep -c 'proactiveAuth=basic' "$SBN33/bin/closeout.sh")" == 0 ]] || fail "33i: could not build the regression copy"
+task33 i33n
+rc=0; env -u FLEET_GH_REPO "${ENV33[@]}" "$SBN33/bin/closeout.sh" "$REPO33" selftest i33n > "$O33/out" 2> "$O33/err" || rc=$?
+{ [[ $rc -eq 0 && "$(cat "$R33/git-cred")" == not-asked && "$(calls33 helper-calls)" == 0 ]] && grep -q 'fetched as the App' "$O33/out"; } \
+    || fail "33i: the regression copy: exit $rc, cred $(cat "$R33/git-cred" 2>/dev/null): $(cat "$O33/out" "$O33/err")"
+notmp33 i; reset33
+rm -f "$SBN33/bin/fleet-gh-token.sh"   # the copy of the stub (it holds the canary; 33d scans the work tree)
+ok "33i: git 2.45 refuses (local setup failure: not git 2.46 or later) with no fetch; a close-out copy without http.proactiveAuth=basic fetches with the helper never asked yet prints 'fetched as the App' against this fake (the anonymous-fetch defect), which is what 33a's cred-ok+path check now catches"
+
+# j. FOLLOWUP-1 #3: a 97-character repository name refuses before any fetch
+# (lystening/<name>.git would exceed the helper's 100-character path rule);
+# 96 characters authenticate and close out.
+N96="$(printf 'r%.0s' $(seq 1 96))" N97="$(printf 'r%.0s' $(seq 1 97))"
+prrepo33() { sed -i.bak "s|github.com/[A-Za-z0-9._-]*/[A-Za-z0-9._-]*/pull|github.com/$2/pull|" "$GH33/pr-agent_selftest-$1.json"; rm -f "$GH33/pr-agent_selftest-$1.json.bak"; }
+reset33; prrepo33 b33 "lystening/$N97"; cp "$TK33/selftest/b33.task" "$O33/task.before"
+rc=0; co33 FLEET_GH_REPO="lystening/$N97" -- b33 > "$O33/out" 2> "$O33/err" || rc=$?
+{ [[ $rc -eq 4 && "$(calls33 fetch-argv)" == 0 ]] && grep -q "^REFUSED: .*failed (local setup failure: the repository name is longer than 96 characters" "$O33/err" \
+    && kept33 b33 && cmp -s "$O33/task.before" "$TK33/selftest/b33.task"; } || fail "33j: a 97-character name -> exit $rc: $(cat "$O33/out" "$O33/err")"
+prrepo33 b33 lystening/repo33; notmp33 j97
+reset33; task33 j96; ln -s "$B33/repo33.git" "$B33/$N96.git"; prrepo33 j96 "lystening/$N96"
+rc=0; co33 FLEET_GH_REPO="lystening/$N96" -- j96 > "$O33/out" 2> "$O33/err" || rc=$?
+{ [[ $rc -eq 0 && "$(cat "$R33/git-cred")" == cred-ok+path ]] && grep -qx "fetch: lystening/$N96 main fetched as the App (fleet-gh-token.sh), $M33" "$O33/out"; } \
+    || fail "33j: a 96-character name -> exit $rc, cred $(cat "$R33/git-cred" 2>/dev/null): $(cat "$O33/out" "$O33/err")"
+REQ33="$(printf 'protocol=https\nhost=github.com\npath=lystening/%s.git\n' "$N97")"
+[[ -z "$(printf '%s\n\n' "$REQ33" | "$SB33/bin/fleet-gh-token.sh" --git-credential get)" ]] || fail "33j: the stub helper answers a 101-character path"
+notmp33 j96; reset33
+ok "33j: a 97-character repository name refuses (local setup failure) before any fetch; 96 characters (path lystening/<96>.git = 100) authenticate and close out; the stub helper enforces the real one's path rule (a 101-character path gets no answer)"
 
 # f. A signal mid-fetch: close-out exits, the throwaway directory is gone, nothing moved.
 reset33; echo 1 > "$R33/signal"

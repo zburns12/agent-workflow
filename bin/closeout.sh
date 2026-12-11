@@ -34,7 +34,10 @@
 #        the remote name origin: an ssh origin, a pushurl or an insteadOf rule
 #        decides nothing), with `-c credential.helper= -c credential.helper=
 #        <this kit>/bin/fleet-gh-token.sh --git-credential`,
-#        credential.username=x-access-token, credential.useHttpPath=true, and
+#        credential.username=x-access-token, credential.useHttpPath=true,
+#        http.proactiveAuth=basic (git asks the helper before the first
+#        request, so the App token is sent even where the host would answer
+#        anonymously; a git older than 2.46, which lacks it, refuses), and
 #        the guard set of bin/fleet-push.sh on every git command: `env -i`,
 #        HOME and XDG_CONFIG_HOME /var/empty (checked empty and unwritable),
 #        GIT_CONFIG_GLOBAL=/dev/null, GIT_CONFIG_NOSYSTEM=1,
@@ -48,7 +51,11 @@
 #        objects/info/alternates borrows the main checkout's object store. The
 #        objects the fetch added reach the main checkout through
 #        `pack-objects --local | index-pack --stdin`, and only
-#        refs/remotes/origin/<default> moves (`update-ref`): no URL is ever
+#        refs/remotes/origin/<default> moves (`update-ref --no-deref`; a
+#        symbolic refs/remotes/origin/<default>, which could point at a local
+#        branch, refuses, checked before the fetch and again just before the
+#        update). The repository name is at most 96 characters (the helper's
+#        path rule, lystening/<name>.git, allows 100). No URL is ever
 #        resolved in the main checkout, so no entry in its config (insteadOf,
 #        credential helper, include, proxy, extra header, ssh command) can
 #        choose the destination or the credential. The host is only read. The
@@ -652,10 +659,27 @@ app_refuse() {
 # refs/remotes/origin/<default> (update-ref). No URL is resolved in the main
 # checkout, so nothing in its config can choose the destination or the
 # credential. Any failure refuses; there is no fallback.
+# app_symref_guard — refs/remotes/origin/<default> in the main checkout must not
+# be a symbolic ref: update-ref (even with --no-deref, which would replace the
+# link) must never move a ref it points at, such as a local branch. Checked
+# before the fetch and again immediately before update-ref.
+app_symref_guard() {
+    local symrc=0
+    # symbolic-ref -q: 0 = symbolic, 1 = not symbolic (or absent); anything else fails closed.
+    "${APP_GITC[@]}" -C "$REPO_ROOT" symbolic-ref -q "refs/remotes/origin/$H_DEFAULT" </dev/null >/dev/null 2>&1 || symrc=$?
+    case $symrc in
+        1) return 0 ;;
+        0) app_refuse "local setup failure: refs/remotes/origin/$H_DEFAULT is a symbolic ref" ;;
+        *) app_refuse "local setup failure: cannot tell whether refs/remotes/origin/$H_DEFAULT is a symbolic ref (git symbolic-ref exited $symrc)" ;;
+    esac
+}
 app_fetch() {
-    local name url obj fetch_git errf new cnt pk rc=0 line why
+    local name url obj fetch_git errf new cnt pk rc=0 line why ver vre
     name="${GH_REPO#*/}"
     [[ "$name" =~ ^[A-Za-z0-9._-]{1,100}$ && "$name" != . && "$name" != .. ]] || app_refuse "local setup failure: no usable repository name"
+    # The helper answers only for a path lystening/<1-100 of [A-Za-z0-9._-]>,
+    # and the path carries ".git": a longer name could never authenticate.
+    [[ ${#name} -le 96 ]] || app_refuse "local setup failure: the repository name is longer than 96 characters, which the token helper's path rule cannot carry"
     url="https://github.com/lystening/$name.git"
     # git runs the helper through a shell: its path must need no quoting.
     [[ "$HELPER" =~ ^/[A-Za-z0-9/._-]+$ ]] \
@@ -669,6 +693,15 @@ app_fetch() {
     done
     "${APP_GITC[@]}" check-ref-format "refs/heads/$H_DEFAULT" >/dev/null 2>&1 \
         || app_refuse "ref not found: '$(clean "$H_DEFAULT")' is not a usable branch name"
+    # http.proactiveAuth (git 2.46+) makes git ask the helper BEFORE the first
+    # request, so the fetch carries the App token even where the host would
+    # also answer anonymously (a public repository): "as the App" is then true.
+    ver="$("${APP_GITC[@]}" version </dev/null 2>/dev/null)" || ver=""
+    vre='^git version ([0-9]{1,4})\.([0-9]{1,4})([. ]|$)'
+    if [[ "$ver" =~ $vre ]] && (( BASH_REMATCH[1] > 2 || ( BASH_REMATCH[1] == 2 && BASH_REMATCH[2] >= 46 ) )); then :; else
+        app_refuse "local setup failure: $APP_GIT is not git 2.46 or later ($(clean "${ver:-no version}")); without http.proactiveAuth the fetch could run unauthenticated"
+    fi
+    app_symref_guard
     # The main checkout's object store (data only, checked before use).
     obj="$("${APP_GITC[@]}" -C "$REPO_ROOT" rev-parse --path-format=absolute --git-path objects </dev/null 2>/dev/null)" || obj=""
     if [[ "$obj" == /* && "$obj" != *[[:cntrl:]]* ]]; then obj="$(cd "$obj" 2>/dev/null && pwd -P)" || obj=""; else obj=""; fi
@@ -689,6 +722,7 @@ app_fetch() {
     "${APP_GITC[@]}" -C "$fetch_git" \
         -c "credential.helper=$HELPER --git-credential" \
         -c credential.username=x-access-token -c credential.useHttpPath=true \
+        -c http.proactiveAuth=basic \
         -c http.proxy= -c http.sslVerify=true -c http.extraHeader= \
         fetch --quiet --no-tags --no-recurse-submodules --no-write-fetch-head --no-auto-maintenance \
         "$url" "+refs/heads/$H_DEFAULT:refs/remotes/origin/$H_DEFAULT" </dev/null >/dev/null 2>"$errf" || rc=$?
@@ -719,7 +753,8 @@ app_fetch() {
     fi
     "${APP_GITC[@]}" -C "$REPO_ROOT" cat-file -e "$new^{commit}" </dev/null >/dev/null 2>&1 \
         || app_refuse "local setup failure: the fetched commit $new is not readable in the main checkout"
-    "${APP_GITC[@]}" -C "$REPO_ROOT" update-ref -m "closeout: fetched $GH_REPO $H_DEFAULT as the App" \
+    app_symref_guard
+    "${APP_GITC[@]}" -C "$REPO_ROOT" update-ref --no-deref -m "closeout: fetched $GH_REPO $H_DEFAULT as the App" \
         "refs/remotes/origin/$H_DEFAULT" "$new" </dev/null >/dev/null 2>&1 \
         || app_refuse "local setup failure: cannot update refs/remotes/origin/$H_DEFAULT in the main checkout"
     app_tmp_rm
