@@ -61,7 +61,7 @@ hidden) and say so when chosen. **Lysten HQ: Return to HQ** brings you back.
 | --- | --- | --- |
 | PHASE | ledger (`fleet-task.sh list`) | workflow phase: dispatched, verifying, follow-up, in-review, merged — or `unknown` (a phase word HQ does not know) / `error` (a ledger line HQ cannot read) |
 | WORKER | backend (`fleet-ctl.sh state`) | live state: working, blocked, done, dead — or `no-handle`, `unsupported`, `unknown` when there is no usable answer |
-| REVIEW | derived | `ready` (in-review with a PR), `no-pr`, `claimed` (worker says done, not yet verified), `gates-failed`, `verifying`, `merged` |
+| REVIEW | derived | `ready` (in-review with a PR), `no-pr`, `unknown` (in-review, the PR reference could not be read), `claimed` (worker says done, not yet verified), `gates-failed`, `verifying`, `merged` |
 | AGE | ledger `updated` | time since the record last changed |
 | AGENT / ISSUE | ledger (`fleet-task.sh show`) | harness/model, Linear id |
 | NOTE | adapter | why it needs attention, `STALE`, what was last known, retries, delivery |
@@ -245,6 +245,18 @@ workaround was added.
   whatever the server, `$TMPDIR` or `$HOME` say), while it runs, so the second one
   waits, then finds the panes by label and creates nothing (tested with four
   at once). The file holds no data and a crashed `open` leaves no stale lock.
+- **A half-made HQ is completed, never cleaned up.** `rex new` sets the
+  session label `lysten-hq` and the window label `Lysten HQ` in one call. If
+  anything after that fails (a lost answer, the pane label), the next `open`
+  finds the session by those two marks and finishes it. `open` never closes
+  or kills a session. If Rex's answer to a listing is not a complete
+  inventory, `open` stops and changes nothing rather than assume "no HQ yet".
+  In HQ's own session a closed left pane is put back as a plain shell; an
+  adopted session's orchestrator pane is never recreated.
+- **Keys in the monitor** mean the row on screen: a key typed while a frame
+  is being redrawn is dropped (press it again), escape sequences (arrows,
+  PageUp) are ignored, and the frame never outgrows the pane — rows that do
+  not fit have no key and are counted in a "… more" line.
   What it cannot cover: a pane created by hand, or by an `open` from another
   user account — then `open` / `home` stop on "more than one session holds HQ
   panes" as before.
@@ -275,7 +287,7 @@ kit scripts, and a private `rex server run` (own socket and state directory,
 `bin/hq.sh`.
 
 **Passed on macOS** (Darwin 27, bash 3.2.57, Python 3.15, Rex
-1.0.2-preview.2, server API revision 37) — 99 checks, 0 failed, 0 skipped.
+1.0.2-preview.2, server API revision 37) — 107 checks, 0 failed, 0 skipped.
 The NUC prototype's 71 checks passed unchanged on this Mac before anything
 was edited; on Linux (Debian 13, API revision 14) only those 71 have been run.
 
@@ -306,19 +318,28 @@ was edited; on Linux (Debian 13, API revision 14) only those 71 have been run.
 - a key in the monitor re-reads the ledger before it goes anywhere: a task
   closed since the last refresh is refused, a changed handle is the one used.
 
-**Independent audit** (2026-12-11): `bin/codex-audit.sh` (gpt-6-astra) over
-the whole branch against `origin/main`, class `internal`. Verdict `fail`,
-three findings, all confirmed and fixed with a test each: restricted slugs in
-navigation messages and in the ledger-error text; the open lock keyed by the
-server address's spelling; the monitor navigating by the handle of its last
-refresh. It was not re-run after the fixes. Its decision line went to a
-scratch `FLEET_ROUTING_LOG`, not the shared decision log, so nothing was
-appended to a file Phase C's acceptance may be reading — say so if that line
-should be in the real log.
+**Independent audit** (2026-12-11): `bin/codex-audit.sh` (gpt-6-astra, class
+`internal`) over the whole branch against `origin/main`, re-run after every
+round of fixes — 16 passes. Every finding was reproduced, fixed and
+given a test before the next pass; none is open. The verdicts:
 
-In those tests there is no Rex app (a private server has none), so they prove
-*what HQ asks for*, not what the app does. The real server, the real ledger,
-the running orchestrator and its workers were not read or touched.
+| Passes | Verdict | What was found |
+| --- | --- | --- |
+| 1 | fail / high | restricted slug in navigation and ledger-error text; open lock keyed by address spelling; monitor navigating by a remembered handle |
+| 2–8 | fail / medium (5: high) | the open path: lock location, sessions left half-made, a cleanup of mine that could have killed a session that was not HQ's (pass 5 — replaced by "complete it on the next open", no kill at all), listings that were not complete inventories; plus unreadable inbox, display limit used for lookup, panes narrower than the table |
+| 9–15 | concerns / low | one or two minor items each: closed left pane, PR reference bounds and "unknown" review, stale keypress, short panes, escape sequences (three rounds), adopted session named `lysten-hq`, terminal picker without a monitor pane |
+| 16 | **pass** / low | no findings, on commit `db09eb9` (the code as it stands; only this README changed after it) |
+
+The final pass is clean. It reviewed the code by reading and in-memory
+probes; it did not run `hq/selftest.sh` or the Rex app (those are the 107
+checks above and the app list below).
+
+Audit trail: every pass's decision line is in
+`~/.local/state/lysten-hq/audit/decisions.log`, with `passN/verdict.json` and
+`codex.log` beside it and the context given to the reviewer in
+`context-latest.md`. They were deliberately not appended to the shared
+`~/.local/state/fleet-routing/decisions.log` while Phase C runs (integration
+step 3a).
 
 **Run against the real Rex app** (2026-12-11; isolated sessions only — an HQ
 session `lysten-hq` and two `hq-test-*` sessions running `sleep`, a scratch
