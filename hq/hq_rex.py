@@ -127,12 +127,17 @@ class Rex(object):
         return d
 
     def sessions(self):
+        # Strict: an answer that is not the expected inventory RAISES. HQ decides "there is
+        # no HQ yet" from these lists, so an incomplete one must never read as an empty one.
         d = self.json(["ls", "--json"], "list sessions")
+        if not isinstance(d.get("sessions"), list):
+            raise RexError("list sessions: unexpected JSON from rex (no sessions list)")
         out = []
-        for s in d.get("sessions") or []:
+        for s in d["sessions"]:
             sid = s.get("session_id", "") if isinstance(s, dict) else ""
-            if SESSION_ID_RE.fullmatch(sid):
-                out.append({"session_id": sid, "label": clean(s.get("label"), 64)})
+            if not isinstance(sid, str) or not SESSION_ID_RE.fullmatch(sid):
+                raise RexError("list sessions: unexpected JSON from rex (an entry without a session id)")
+            out.append({"session_id": sid, "label": clean(s.get("label"), 64)})
         return out
 
     def blocks(self, session_id):
@@ -146,13 +151,17 @@ class Rex(object):
             d = json.loads(out)
         except ValueError:
             raise RexError("list blocks of %s: rex did not print JSON" % session_id)
+        if not isinstance(d, dict) or not isinstance(d.get("blocks"), list):
+            raise RexError("list blocks of %s: unexpected JSON from rex (no blocks list)" % session_id)
         res = []
-        for b in (d.get("blocks") or []) if isinstance(d, dict) else []:
-            if isinstance(b, dict) and BLOCK_ID_RE.fullmatch(b.get("block_id", "")):
-                w = b.get("window_id", "")
-                res.append({"block_id": b["block_id"], "label": b.get("label", "") if isinstance(b.get("label"), str) else "",
-                            "window_id": w if WINDOW_ID_RE.fullmatch(w) else "",
-                            "placed": b.get("placement") == "placed"})
+        for b in d["blocks"]:
+            bid = b.get("block_id", "") if isinstance(b, dict) else ""
+            if not isinstance(bid, str) or not BLOCK_ID_RE.fullmatch(bid):
+                raise RexError("list blocks of %s: unexpected JSON from rex (an entry without a block id)" % session_id)
+            w = b.get("window_id", "")
+            res.append({"block_id": bid, "label": b.get("label", "") if isinstance(b.get("label"), str) else "",
+                        "window_id": w if isinstance(w, str) and WINDOW_ID_RE.fullmatch(w) else "",
+                        "placed": b.get("placement") == "placed"})
         return res
 
     def window_labels(self, session_id):
@@ -163,8 +172,10 @@ class Rex(object):
             raise RexError("list windows of %s: unexpected JSON from rex" % session_id)
         res = {}
         for w in d["windows"]:
-            if isinstance(w, dict) and WINDOW_ID_RE.fullmatch(w.get("window_id", "")) and isinstance(w.get("label"), str):
-                res[w["window_id"]] = w["label"]
+            wid = w.get("window_id", "") if isinstance(w, dict) else ""
+            if not isinstance(wid, str) or not WINDOW_ID_RE.fullmatch(wid):
+                raise RexError("list windows of %s: unexpected JSON from rex (an entry without a window id)" % session_id)
+            res[wid] = w["label"] if isinstance(w.get("label"), str) else ""     # a window may have no label
         return res
 
     def app_clients(self):

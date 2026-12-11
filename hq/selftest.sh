@@ -433,6 +433,17 @@ EOF
     chmod +x "$NOWIN"
     OUT="$(HQ_REX_BIN="$NOWIN" "$HQ" open 2>&1)"; RC=$?
     check "open that cannot read the window labels stops: it does not take 'unreadable' for 'no HQ' and create another" "$(if [[ $RC -ne 0 && "$(nsess)" == 2 ]] && has "$OUT" "list windows"; then echo 0; else echo 1; fi)" "$OUT"
+    for shape in '{}' '{"sessions": [{"label": "x"}]}'; do
+        BADLS="$T/badls-rex"
+        cat > "$BADLS" <<EOF
+#!/usr/bin/env bash
+[[ "\$*" == *" ls --json" ]] && { printf '%s\n' '$shape'; exit 0; }
+exec "$REAL" "\$@"
+EOF
+        chmod +x "$BADLS"
+        OUT="$(HQ_REX_BIN="$BADLS" "$HQ" open 2>&1)"; RC=$?
+        check "open on a session list that is not an inventory ($shape) stops and creates nothing" "$(if [[ $RC -ne 0 && "$(nsess)" == 2 ]] && has "$OUT" "unexpected JSON"; then echo 0; else echo 1; fi)" "$OUT"
+    done
     OUT="$("$HQ" open 2>&1)"; RC=$?
     check "the next open completes the half-made session: still two sessions, the bystander named lysten-hq untouched" "$(if [[ $RC -eq 0 && "$(nsess)" == 2 ]] && has "$OUT" "completing a half-made HQ session" && [[ "$(rx block ls -s "$BYSTANDER" --json | jq1 'len(d["blocks"])')" == 1 ]]; then echo 0; else echo 1; fi)" "$OUT"
     rx kill "$BYSTANDER" >/dev/null 2>&1
