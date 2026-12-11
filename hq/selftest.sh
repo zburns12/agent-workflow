@@ -570,6 +570,28 @@ except Exception: print(0)')"
     check "lysten_hq_pick task=… run by the server: exact session / block / window, block focused" "$(if [[ "$(printf '%s' "$LUA" | jq1 'd["picker"], d["session_id"], d["block_id"], d["window_id"]' 2>&1)" == "('native', '$S2', '$B2', '$W2')" && "$(rx session inspect "$S2" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$B2" ]]; then echo 0; else echo 1; fi)" "$LUA"
     LUA="$(rx "do" "$KIT/hq/init.lua" --action lysten_hq_pick task=fleet/b-working --json 2>&1)"; RC=$?
     check "init.lua lysten_hq_pick on a task with no Rex session: the action fails with the reason" "$(if [[ $RC -ne 0 ]] && has "$LUA" "Nothing was started"; then echo 0; else echo 1; fi)" "$LUA"
+    # The palette loop itself, with the app's answers scripted: rex.ui.pick is replaced by a
+    # stub that first chooses a row with no Rex session, then worker one; the adapter's
+    # warning is injected into the pick answer. Everything else (bin/hq.sh, the server) is real.
+    cat > "$T/pickloop.lua" <<LUAEOF
+local acts, titles, n = {}, {}, 0
+local seq = { "fleet/b-working", "fleet/w-one" }
+local real_exec = rex.exec
+rex.action = function(t) acts[t.name] = t end
+rex.exec = function(argv, o)
+  local r, e = real_exec(argv, o)
+  if r and argv[#argv - 1] == "pick" then
+    return { code = r.code, stdout = (r.stdout:gsub('"note": ""', '"note": "first 200 of 201 shown"')) }
+  end
+  return r, e
+end
+rex.ui = { pick = function(o) n = n + 1; titles[n] = o.title; return seq[n] end }
+dofile("$KIT/hq/init.lua")
+local res = acts.lysten_hq_pick.run({}, {})
+return { asked = n, second = titles[2], task = res and res.task, block_id = res and res.block_id }
+LUAEOF
+    LUA="$(rx "do" "$T/pickloop.lua" --json 2>&1)"
+    check "palette loop: a row with no Rex session asks again (naming it, keeping the adapter's warning), then goes to the worker chosen next" "$(if [[ "$(printf '%s' "$LUA" | jq1 'd["asked"], d["second"], d["task"], d["block_id"]' 2>&1)" == "(2, 'fleet/b-working has no Rex session to go to. Pick another, or Esc [first 200 of 201 shown]', 'fleet/w-one', '$B1')" ]]; then echo 0; else echo 1; fi)" "$LUA"
     check "the native action asked the app nothing through the CLI and created no session" "$(if [[ "$(grep -c 'session.select' "$SELECT_LOG")" == "$NSEL" && "$(nsess)" == "$N0" ]]; then echo 0; else echo 1; fi)" "$(cat "$SELECT_LOG")"
     OUT="$("$HQ" home 2>&1)"; RC=$?; check "home: back to the HQ session" "$(if [[ $RC -eq 0 ]] && tail -1 "$SELECT_LOG" | grep -q -- "session_id=$HSID "; then echo 0; else echo 1; fi)" "$OUT"
     check "navigation created no session and changed no ledger byte" "$(if [[ "$(nsess)" == "$N0" && "$(tree_sum "$FLEET_TASK_DIR")" == "$LB" ]]; then echo 0; else echo 1; fi)"

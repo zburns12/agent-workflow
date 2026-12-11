@@ -145,6 +145,8 @@ rex.action({
         end
         if not nowhere[choice] then task = choice break end
         title = tostring(labels[choice] or choice) .. " has no Rex session to go to. Pick another, or Esc"
+        -- the adapter's warning (rows cut at the display limit, odd lines) stays on screen
+        if type(data.note) == "string" and data.note ~= "" then title = title .. " [" .. data.note .. "]" end
       end
       if task == nil then return end
     end
