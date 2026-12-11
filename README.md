@@ -138,7 +138,17 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   `orchestrator/inbox/`), `codex-audit.sh` (cross-vendor review pass;
   verdict schema in `codex-audit.schema.json`), `dispatch.sh` (cmux
   fallback worktree creation), `fleet-ctl.sh` (state / output / prompt /
-  kill on a launched worker, by handle), `fleet-selftest.sh` (mock-backend
+  kill on a launched worker, by handle; rex only: `fleet-ctl.sh blockinfo`
+  says why a worker is blocked — `kind=human|transient|unknown|none` plus a
+  fixed reason token — and `fleet-ctl.sh retry` sends one fixed continue turn
+  to a `transient` one (a class token the claude status hook derives from the
+  structured error fields: rate-limit, overloaded, unavailable, network; never
+  auth, 403, policy, quota, billing or a daily / weekly / monthly usage
+  window, never Pi or codex; a retry sends Enter, so a prompt appearing
+  between the last check and the end of the paste-and-Enter could take it —
+  unlikely, not impossible; a refused retry leaves no text behind),
+  bounded in the task ledger to 2 per task, `FLEET_RETRY_MIN_WAIT` (60 s)
+  apart; past that the task goes to Zach), `fleet-selftest.sh` (mock-backend
   proof of the driver seam, the t3code and herdr state mappings, the t3code
   driver against a stub WS client, the herdr driver against a fake
   `herdr`, the rex driver against a fake `rex` and the rex status hook on a

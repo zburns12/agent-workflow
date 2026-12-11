@@ -23,6 +23,10 @@
 #   fleet-task.sh launch-uncertain <task> --reason R [--handle H] [--worktree W] [--branch B]
 #                                  ANY failed spawn: record what was reported
 #                                  (or nothing), keep it dispatched
+# Kit-internal (bin/fleet-ctl.sh retry, LYS-794):
+#   fleet-task.sh retried --handle H --reason TOKEN
+#                                  count one bounded retry of the open task
+#                                  whose handle is H (see Retry counter)
 # Every command also takes --owner <id> (see Owner). A task is named
 # {client}/{slug}: client [A-Za-z0-9][A-Za-z0-9_-]{0,63}, slug
 # [A-Za-z0-9][A-Za-z0-9_-]{0,127}.
@@ -54,8 +58,8 @@
 # Record: `key=value` lines, written in this order, every value validated on
 # write AND on read (a record that fails is refused by every command):
 #   client slug issue class tier harness provider model handle worktree branch
-#   base phase delivery owner created updated pr approval, then zero or more
-#   evidence= lines. `-` means "not set"; no value is empty. Values are
+#   base phase delivery owner created updated pr approval, then retry= when
+#   set, then zero or more evidence= lines. `-` means "not set"; no value is empty. Values are
 #   printable ASCII; only worktree may hold a space; approval and evidence are
 #   space-separated fields with an exact count per kind. A NUL, a CR, a control
 #   or non-ASCII byte, an unknown or repeated key, an empty value or field, an
@@ -108,6 +112,19 @@
 # replaced by `?`, an empty field is `-`. The record is renamed into place
 # first, then its event line is appended.
 #
+# Retry counter (LYS-794): retry=<count> <time of the last retry>, optional —
+# absent (a record written before LYS-794, or one never retried) reads as
+# "-", no retries, and is written only once set. Only `retried` changes it,
+# for bin/fleet-ctl.sh retry, BEFORE the driver sends its fixed turn (a crash
+# or a failed send leaves the retry counted). `retried` finds the ONE open
+# record whose handle is H (none, or more than one: refused), takes its lock,
+# and refuses — exit 4, one REFUSED: line, nothing changed — when the caller
+# is not the owner, the task is closed / abandoned, the task already has
+# FLEET_RETRY_MAX_PER_TASK (2) retries, or fewer than
+# ${FLEET_RETRY_MIN_WAIT:-60} seconds have passed since its last retry. TOKEN
+# is the driver's matched pattern token ([a-z0-9-], never worker text); the
+# event line is `retry <old> -> <new>` with detail `reason <token>; handle <H>`.
+#
 # Evidence: references to RE-CHECK, never approvals. Nothing in the ledger is
 # an approval, and no command turns a reference into one.
 #   evidence <task> pr <https-url>                         sets pr=
@@ -159,7 +176,7 @@ FT_PY=""
 # The core, as one Python program: exclusive create (os.link), rename, fsync
 # and one read of every file's bytes. Never sourced or evaluated from data.
 read -r -d '' FT_PY <<'PY' || true
-import errno, fcntl, json, os, re, shutil, signal, stat, subprocess, sys, tempfile, time
+import calendar, errno, fcntl, json, os, re, shutil, signal, stat, subprocess, sys, tempfile, time
 
 os.umask(0o077)
 
@@ -232,6 +249,12 @@ FIELDS = ("client", "slug", "issue", "class", "tier", "harness", "provider", "mo
 # Evidence kinds stored as evidence= lines, and the fields after the kind.
 EVIDENCE_LINES = {"merge": (SHA_RE, TOKEN_RE, TIME_RE), "delivery": (TOKEN_RE, TOKEN_RE)}
 APPROVAL_FIELDS = (TOKEN_RE, TOKEN_RE, TIME_RE, TOKEN_RE)
+# The retry counter (LYS-794): optional, after approval, written only when set.
+OPTIONAL_FIELDS = ("retry",)
+RETRY_COUNT_RE = re.compile(r"[1-9][0-9]{0,2}")
+RETRY_FIELDS = (RETRY_COUNT_RE, TIME_RE)
+RETRY_REASON_RE = re.compile(r"[a-z][a-z0-9-]{0,31}")
+FLEET_RETRY_MAX_PER_TASK = 2
 
 def fields_ok(value, rxs):
     parts = value.split(" ")
@@ -255,6 +278,8 @@ def check_value(key, v):
         return fields_ok(v[len(kind) + 1:] if " " in v else "", EVIDENCE_LINES[kind])
     if key == "approval":
         return None if v == "-" else fields_ok(v, APPROVAL_FIELDS)
+    if key == "retry":
+        return None if v == "-" else fields_ok(v, RETRY_FIELDS)
     if " " in v and key != "worktree":
         return "has more than one field"
     simple = {
@@ -440,7 +465,7 @@ def parse_record(data, path, client=None, slug=None):
         if "=" not in line:
             bad(n, "not key=value")
         k, v = line.split("=", 1)
-        if k not in FIELDS and k != "evidence":
+        if k not in FIELDS and k not in OPTIONAL_FIELDS and k != "evidence":
             bad(n, "unknown key '%s'" % k)
         if k in rec:
             bad(n, "key '%s' appears twice" % k)
@@ -454,6 +479,8 @@ def parse_record(data, path, client=None, slug=None):
     missing = [k for k in FIELDS if k not in rec]
     if missing:
         bad(0, "missing key(s): %s" % " ".join(missing))
+    for k in OPTIONAL_FIELDS:
+        rec.setdefault(k, "-")
     if client is not None and (rec["client"], rec["slug"]) != (client, slug):
         bad(0, "names task %s/%s, not %s/%s" % (rec["client"], rec["slug"], client, slug))
     return rec, ev
@@ -465,6 +492,13 @@ def serialize(rec, ev):
         if why:
             err("refusing to write %s=%s: %s" % (k, rec[k], why))
         out.append("%s=%s\n" % (k, rec[k]))
+    for k in OPTIONAL_FIELDS:
+        v = rec.get(k, "-")
+        why = check_value(k, v)
+        if why:
+            err("refusing to write %s=%s: %s" % (k, v, why))
+        if v != "-":
+            out.append("%s=%s\n" % (k, v))
     for v in ev:
         why = check_value("evidence", v)
         if why:
@@ -996,7 +1030,7 @@ def cmd_show(L, pos, opts):
     client, slug = parse_task(pos[0])
     rec, ev = load(L, client, slug)
     print("task: %s/%s" % (client, slug))
-    for k in FIELDS:
+    for k in FIELDS + OPTIONAL_FIELDS:
         print("%s=%s" % (k, rec[k]))
     for v in ev:
         print("evidence=%s" % v)
@@ -1174,6 +1208,49 @@ def cmd_launch_uncertain(L, pos, opts):
             reason, "; ".join(kept + dropped) or "nothing (handle -, worktree -)")
     update(L, task, "launch-uncertain", opts.get("--owner"), m)
 
+def retry_min_wait():
+    v = os.environ.get("FLEET_RETRY_MIN_WAIT", "60")
+    if not re.fullmatch(r"[0-9]{1,6}", v):
+        err("FLEET_RETRY_MIN_WAIT must be 0-999999 seconds, got '%s'" % v)
+    return int(v)
+
+def cmd_retried(L, pos, opts):
+    need(pos, 0, "retried")
+    handle, reason = opts.get("--handle") or "", opts.get("--reason") or ""
+    if not HANDLE_RE.fullmatch(handle):
+        refuse_usage("retried needs --handle <backend:id>")
+    if not RETRY_REASON_RE.fullmatch(reason):
+        refuse_usage("retried needs --reason <token> ([a-z][a-z0-9-]{0,31})")
+    wait = retry_min_wait()
+    who = caller_id(opts.get("--owner"), True)
+    found = ["%s/%s" % (r["client"], r["slug"]) for p, r, e in all_records(L)
+             if r["handle"] == handle and r["phase"] not in TERMINAL]
+    if not found:
+        refuse("retry of %s: no open ledger task has that handle — a worker without a ledger record cannot be "
+               "retried (closed or abandoned tasks are not retried). Nothing was changed." % handle)
+    if len(found) > 1:
+        refuse("retry of %s: %d open ledger tasks have that handle (%s). Nothing was changed." % (
+            handle, len(found), " ".join(found)))
+    task = found[0]
+    def m(rec, ev, who_):
+        if rec["handle"] != handle:
+            refuse("retry on %s: its handle changed to %s while locking. Nothing was changed." % (task, rec["handle"]))
+        require_open(rec, "retry", task)
+        require_owner(rec, who_, "retry", task)
+        old = rec.get("retry", "-")
+        count, last = (0, None) if old == "-" else (int(old.split(" ")[0]), old.split(" ")[1])
+        if count >= FLEET_RETRY_MAX_PER_TASK:
+            refuse("retry on %s: the task already has %d retries (the bound is %d) — report it to Zach. Nothing was changed."
+                   % (task, count, FLEET_RETRY_MAX_PER_TASK))
+        if last is not None:
+            elapsed = int(time.time()) - calendar.timegm(time.strptime(last, "%Y-%m-%dT%H:%M:%SZ"))
+            if elapsed < wait:
+                refuse("retry on %s: the last retry was %ds ago (at %s); the minimum wait is %ds (FLEET_RETRY_MIN_WAIT). "
+                       "Nothing was changed." % (task, elapsed, last, wait))
+        rec["retry"] = "%d %s" % (count + 1, now())
+        return str(count), str(count + 1), "reason %s; handle %s" % (reason, handle)
+    update(L, task, "retry", opts.get("--owner"), m)
+
 def main(argv):
     if not argv or argv[0] in ("-h", "--help", "help"):
         say(USAGE)
@@ -1187,6 +1264,7 @@ def main(argv):
         "takeover": ((), ("--zach-override",)), "delivery": ((), ()), "evidence": ((), ()), "unlock": ((), ()),
         "launched": (("--handle", "--worktree", "--branch", "--base", "--note"), ()),
         "launch-uncertain": (("--reason", "--handle", "--worktree", "--branch"), ()),
+        "retried": (("--handle", "--reason"), ()),
     }
     if cmd not in names:
         refuse_usage("unknown command '%s'. %s" % (cmd, USAGE))
@@ -1194,7 +1272,7 @@ def main(argv):
     fn = {
         "list": cmd_list, "show": cmd_show, "phase": cmd_phase, "own": cmd_own, "release": cmd_release,
         "takeover": cmd_takeover, "delivery": cmd_delivery, "evidence": cmd_evidence, "unlock": cmd_unlock,
-        "launched": cmd_launched, "launch-uncertain": cmd_launch_uncertain,
+        "launched": cmd_launched, "launch-uncertain": cmd_launch_uncertain, "retried": cmd_retried,
     }[cmd]
     fn(L, pos, opts)
 
