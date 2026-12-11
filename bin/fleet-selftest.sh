@@ -7866,6 +7866,14 @@ if "push" in a:
     p = subprocess.run([G, "-C", d, "config", "--list", "--show-origin"], capture_output=True)
     with open(os.path.join(R, "push-config"), "a") as fh: fh.write(p.stdout.decode())
     with open(os.path.join(R, "push-dir"), "a") as fh: fh.write(d + "\n")
+    if os.path.exists(os.path.join(R, "git-rewrite-refs")):
+        # another process of the same user rewrites the throwaway repository's refs
+        other = open(os.path.join(R, "git-rewrite-refs")).read().strip()
+        refs = subprocess.run([G, "-C", d, "for-each-ref", "--format=%(refname)"], capture_output=True).stdout.decode().split()
+        br = [x for x in a[i + 1:] if ":refs/heads/" in x][0].split(":", 1)[1]
+        for ref in set(refs + [br]):
+            subprocess.run([G, "-C", d, "update-ref", ref, other], check=True)
+        with open(os.path.join(R, "git-rewrote"), "w") as fh: fh.write("rewrote\n")
     a = [x.replace("https://github.com/lystening/", C["bare"] + "/") for x in a]
     # the local bare repo stands in for github.com: allow the file protocol for it
     a = a[:i] + ["-c", "protocol.file.allow=always"] + a[i:]
@@ -8008,21 +8016,24 @@ P31="$(git -C "$REPO31" rev-parse agent/selftest-p31)"
 push: agent/selftest-p31 created on lystening/repo31 at $P31" ]] || fail "31c: push output: $(cat "$O31/out")"
 [[ "$(barerefs31)" == "$(printf 'refs/heads/agent/selftest-p31 %s\nrefs/heads/main %s' "$P31" "$(git -C "$REPO31" rev-parse main)" | sort)" ]] \
     || fail "31c: the bare repo holds more or less than the one branch: $(barerefs31)"
-python3 - "$R31/git-push-argv" "$WORK" "$K31/bin/fleet-gh-token.sh" <<'PY' || fail "31c: push argv: $(cat "$R31/git-push-argv")"
+python3 - "$R31/git-push-argv" "$WORK" "$K31/bin/fleet-gh-token.sh" "$P31" <<'PY' || fail "31c: push argv: $(cat "$R31/git-push-argv")"
 import json, re, sys
 lines = open(sys.argv[1]).read().splitlines()
 assert len(lines) == 1, lines
 a = json.loads(lines[0])
 # the push runs from the throwaway repository, never from the source checkout
-assert re.fullmatch(re.escape(sys.argv[2]) + r"/fleet-push\.[A-Za-z0-9]{8}/push\.git", a[1]), a[1]
-assert a == ["-C", a[1], "-c", "credential.helper=", "-c", "credential.helper=%s --git-credential" % sys.argv[3],
+guard = ["-c", "core.sshCommand=/usr/bin/false", "-c", "core.askPass=", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+         "-c", "core.pager=cat", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "credential.helper=",
+         "-c", "fetch.recurseSubmodules=false", "-c", "submodule.recurse=false"]
+assert a[:len(guard)] == guard, a
+d = a[len(guard) + 1]
+assert re.fullmatch(re.escape(sys.argv[2]) + r"/fleet-push\.[A-Za-z0-9]{8}/push\.git", d), d
+assert a[len(guard):] == ["-C", d, "-c", "credential.helper=%s --git-credential" % sys.argv[3],
              "-c", "credential.username=x-access-token", "-c", "credential.useHttpPath=true",
-             "-c", "core.hooksPath=/dev/null", "-c", "core.askPass=", "-c", "core.sshCommand=/usr/bin/false", "-c", "core.fsmonitor=false",
              "-c", "push.followTags=false", "-c", "http.proxy=", "-c", "http.sslVerify=true", "-c", "http.extraHeader=",
-             "-c", "protocol.allow=never", "-c", "protocol.https.allow=always",
              "push", "--porcelain", "--no-verify", "--no-follow-tags", "--no-recurse-submodules", "--no-signed",
              "https://github.com/lystening/repo31.git",
-             "refs/heads/agent/selftest-p31:refs/heads/agent/selftest-p31"], a
+             sys.argv[4] + ":refs/heads/agent/selftest-p31"], a
 PY
 [[ "$(cat "$R31/git-cred")" == cred-ok+path ]] || fail "31c: git did not get the App token from the one helper on the command line (with the lystening/ path): $(cat "$R31/git-cred")"
 notmp31 "31c: after a push"
@@ -8505,6 +8516,47 @@ reset31; echo 1 > "$R31/down"; rc=0; fp31 "$REPO31" agent/selftest-p31 >"$O31/ou
 [[ $rc -eq 1 ]] || fail "31m: no token -> exit $rc"; notmp31 "31m7: no token"
 [[ "$(barerefs31)" == "$BEFORE31" ]] || fail "31m7: a refused run pushed something"
 ok "31m7: a porcelain To line that is not the push URL is refused ('pushed to an unexpected destination'); the throwaway repository is removed after a success, that refusal, the default-branch refusal, an API error (HTTP 500), a SIGTERM during the API call (exit 143, nothing pushed) and a failed token mint"
+
+# m8. FOLLOWUP-4 item 1: a source read never starts a lazy fetch (promisor remote + ssh command + missing object).
+PRM31="$WORK/promisor31"
+make_scratch_repo "$PRM31"
+printf '#!/bin/sh\ntouch "%s/LAZYSSH31-ran"\nexit 1\n' "$WORK" > "$WORK/lazyssh31"; chmod +x "$WORK/lazyssh31"
+git -C "$PRM31" remote add origin git@github.com:lystening/repo31.git
+git -C "$PRM31" config remote.origin.promisor true
+git -C "$PRM31" config extensions.partialClone origin
+git -C "$PRM31" config core.sshCommand "$WORK/lazyssh31"
+mkdir -p "$PRM31/.git/refs/heads/agent"
+echo 1234567890abcdef1234567890abcdef12345678 > "$PRM31/.git/refs/heads/agent/selftest-promisor31"
+reset31; rc=0; fp31 "$PRM31" agent/selftest-promisor31 >"$O31/out" 2>"$O31/err" || rc=$?
+{ [[ $rc -eq 1 && "$(wc -l < "$O31/err" | tr -d ' ')" == 1 && ! -e "$WORK/LAZYSSH31-ran" && ! -e "$R31/curl-argv" && ! -e "$R31/security-calls" && ! -e "$R31/git-push-argv" ]] \
+    && grep -q 'commit 1234567890abcdef1234567890abcdef12345678 is not in the local object store' "$O31/err"; } \
+    || fail "31m: a branch naming a missing object in a promisor repository -> exit $rc, ssh command ran: $([[ -e "$WORK/LAZYSSH31-ran" ]] && echo yes || echo no), token $([[ -e "$R31/curl-argv" ]] && echo minted || echo not-minted): $(cat "$O31/err")"
+rm -f "$WORK/LAZYSSH31-ran"
+git -C "$PRM31" update-ref refs/heads/agent/selftest-promisor31 main
+reset31; rc=0; fp31 "$PRM31" agent/selftest-promisor31 >"$O31/out" 2>"$O31/err" || rc=$?
+{ [[ $rc -eq 0 && ! -e "$WORK/LAZYSSH31-ran" && "$(cat "$R31/git-cred")" == cred-ok+path ]] \
+    && [[ "$(git -C "$B31/repo31.git" rev-parse refs/heads/agent/selftest-promisor31)" == "$(git -C "$PRM31" rev-parse main)" ]]; } \
+    || fail "31m: the same promisor repository with a valid branch -> exit $rc: $(cat "$O31/err")"
+git -C "$B31/repo31.git" update-ref -d refs/heads/agent/selftest-promisor31
+notmp31 "31m8"
+ok "31m8: in a repository with remote.origin.promisor=true, extensions.partialClone=origin, an ssh origin and a core.sshCommand that writes a marker, a branch naming a missing object is refused ('is not in the local object store') before any token, without running the command; with a valid branch it pushes normally and the command never runs"
+
+# m9. FOLLOWUP-4 item 2: the push sends the captured commit id, not a ref another process can rewrite.
+g31 checkout -q agent/selftest-p31; echo cap > "$REPO31/cap31.txt"; g31 add cap31.txt; g31 commit -qm cap31 --no-verify; g31 checkout -q main
+CAP31="$(git -C "$REPO31" rev-parse agent/selftest-p31)"
+git -C "$REPO31" -c user.email=s@selftest -c user.name=s commit-tree -p "$CAP31" -m other31 "$(git -C "$REPO31" rev-parse "$CAP31^{tree}")" > "$WORK/other31.sha"
+OTHER31="$(cat "$WORK/other31.sha")"
+reset31; echo "$OTHER31" > "$R31/git-rewrite-refs"; rc=0; fp31 "$REPO31" agent/selftest-p31 >"$O31/out" 2>"$O31/err" || rc=$?
+{ [[ $rc -eq 0 && "$(git -C "$B31/repo31.git" rev-parse refs/heads/agent/selftest-p31)" == "$CAP31" ]] \
+    && grep -qx "push: agent/selftest-p31 updated on lystening/repo31 to $CAP31" "$O31/out" && [[ "$(cat "$R31/git-rewrote")" == rewrote ]]; } \
+    || fail "31m: refs rewritten in the throwaway repository before the push -> exit $rc, remote has $(git -C "$B31/repo31.git" rev-parse refs/heads/agent/selftest-p31), wanted $CAP31 (not $OTHER31): $(cat "$O31/out" "$O31/err")"
+python3 - "$R31/git-push-argv" "$CAP31" <<'PY' || fail "31m: the push argv does not carry the commit id on the left of the refspec: $(cat "$R31/git-push-argv")"
+import json, re, sys
+a = json.loads(open(sys.argv[1]).read().splitlines()[-1])
+assert re.fullmatch(r"[0-9a-f]{40}", a[-1].split(":")[0]) and a[-1] == sys.argv[2] + ":refs/heads/agent/selftest-p31", a[-1]
+PY
+notmp31 "31m9"
+ok "31m9: with every ref in the throwaway repository rewritten to another commit just before the push (and the branch ref created there pointing at it), the bare remote still receives the captured commit; the push argv's refspec is <40-hex commit id>:refs/heads/<branch>"
 
 # n. FOLLOWUP-1 items 5-6: fleet-linear.sh signal window, revoke spacing, dead-on-arrival token.
 # n1. SIGTERM while the mint request is in flight still ends in exactly one revoke

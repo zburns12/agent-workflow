@@ -25,14 +25,19 @@ set +xv
 #
 # The push never runs inside <repo_root>: a worker's linked worktree shares
 # that repository's config and hooks and can change them at any moment, so
-# they are untrusted. From <repo_root> the script only READS data, each value
+# they are untrusted. Every git command runs with one guard set (no lazy
+# fetch, no ssh command, askpass, hooks, fsmonitor, pager, submodule
+# recursion or credential helper from any config; https only), and the
+# commit must already be in the local object store: a read never reaches the
+# network. From <repo_root> the script only READS data, each value
 # checked by pattern before use and nothing from it executed: the origin URL
 # (the only source of the repository name), the branch's commit id,
 # origin/HEAD and the path of the object store. It then creates a throwaway
 # bare repository (`git init --bare --template=` in a 0700 `mktemp -d` under
 # $TMPDIR) whose objects/info/alternates borrows the source's object store,
-# sets refs/heads/<branch> there to that commit id, checks the commit is
-# readable, and pushes FROM IT. Its config is what `git init` wrote: no
+# checks the commit is readable there, and pushes FROM IT, naming the commit
+# id itself (`<sha>:refs/heads/<branch>`): the throwaway repository has no
+# ref another process could rewrite between the check and the push. Its config is what `git init` wrote: no
 # remotes, no hooks, no includes. The source repository's config and hooks
 # therefore cannot change who authenticates, where the token goes or what is
 # pushed. The throwaway repository is removed on every exit (success,
@@ -40,7 +45,7 @@ set +xv
 # uploaded; a repository that uses LFS needs the manual push.
 #
 # The push: `git -C <throwaway> push --porcelain https://github.com/lystening/<repo>.git
-# refs/heads/<branch>:refs/heads/<branch>` (explicit one-shot URL and refspec,
+# <sha>:refs/heads/<branch>` (explicit one-shot URL and refspec,
 # never forced), with `-c credential.helper= -c credential.helper=<this kit>/
 # bin/fleet-gh-token.sh --git-credential` for that one command (every other
 # helper cleared) and overrides for everything that could change who
@@ -100,7 +105,16 @@ usage() { echo "fleet-push: $*" >&2; echo "usage: fleet-push.sh <repo_root> <bra
 EMPTY_HOME=/var/empty
 RUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=$EMPTY_HOME")
 # GITRUN — git with no global/system config, no prompt, the empty HOME.
-GITRUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=$EMPTY_HOME" "XDG_CONFIG_HOME=$EMPTY_HOME" GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1)
+# No lazy fetch (a promisor remote would otherwise fetch a missing object, and
+# run the repository's ssh command, during a plain read), no optional locks,
+# no pager.
+GITRUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=$EMPTY_HOME" "XDG_CONFIG_HOME=$EMPTY_HOME" GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0 GIT_PAGER=cat)
+# GITC — EVERY git command (source reads, the throwaway repository, the push):
+# GITRUN plus one guard set that no repository's config can override, since
+# command-line -c wins. The push adds its helper and push-only options.
+GITC=("${GITRUN[@]}" "$GIT" -c core.sshCommand=/usr/bin/false -c core.askPass= -c core.hooksPath=/dev/null -c core.fsmonitor=false
+    -c core.pager=cat -c protocol.allow=never -c protocol.https.allow=always -c credential.helper=
+    -c fetch.recurseSubmodules=false -c submodule.recurse=false)
 # clean — untrusted text made printable, one line, at most 300 characters.
 clean() { printf '%s' "$1" | LC_ALL=C "${RUN[@]}" tr -c '[:print:]' '?' | "${RUN[@]}" cut -c1-300; }
 
@@ -145,9 +159,9 @@ done
 # ── the repository: a main checkout, not a linked worktree ──
 [[ -d "$REPO_ROOT" ]] || refuse "repo_root $(clean "$REPO_ROOT") is not a directory"
 REPO_ROOT="$(cd "$REPO_ROOT" && pwd -P)" || refuse "repo_root cannot be entered"
-TOP="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" rev-parse --show-toplevel 2>/dev/null)" || TOP=""
-GIT_DIR_ABS="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" rev-parse --path-format=absolute --git-dir 2>/dev/null)" || GIT_DIR_ABS=""
-COMMON_DIR="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || COMMON_DIR=""
+TOP="$("${GITC[@]}" -C "$REPO_ROOT" rev-parse --show-toplevel 2>/dev/null)" || TOP=""
+GIT_DIR_ABS="$("${GITC[@]}" -C "$REPO_ROOT" rev-parse --path-format=absolute --git-dir 2>/dev/null)" || GIT_DIR_ABS=""
+COMMON_DIR="$("${GITC[@]}" -C "$REPO_ROOT" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" || COMMON_DIR=""
 [[ -n "$TOP" && -n "$GIT_DIR_ABS" && -n "$COMMON_DIR" ]] || refuse "$REPO_ROOT is not a git working tree"
 TOP="$(cd "$TOP" && pwd -P)"
 [[ "$TOP" == "$REPO_ROOT" ]] || refuse "$REPO_ROOT is not the top of its working tree ($(clean "$TOP"))"
@@ -155,12 +169,16 @@ GIT_DIR_ABS="$(cd "$GIT_DIR_ABS" 2>/dev/null && pwd -P)" || GIT_DIR_ABS="?"
 COMMON_DIR="$(cd "$COMMON_DIR" 2>/dev/null && pwd -P)" || COMMON_DIR="!"
 [[ "$GIT_DIR_ABS" == "$COMMON_DIR" ]] \
     || refuse "$REPO_ROOT is a linked worktree; push from the repository's main checkout"
-"${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH" || refuse "branch $BRANCH does not exist in $REPO_ROOT"
-SHA="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" rev-parse --verify --quiet "refs/heads/$BRANCH^{commit}")" || refuse "branch $BRANCH does not name a commit"
+# The ref's value first (no object access), then the object, locally only:
+# the source reads never need the network.
+SHA="$("${GITC[@]}" -C "$REPO_ROOT" rev-parse --verify --quiet "refs/heads/$BRANCH" 2>/dev/null)" || refuse "branch $BRANCH does not exist in $REPO_ROOT"
+[[ "$SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || refuse "branch $BRANCH resolves to something that is not a commit id"
+"${GITC[@]}" -C "$REPO_ROOT" cat-file -e "$SHA^{commit}" >/dev/null 2>&1 || refuse "commit $SHA is not in the local object store (or is not a commit)"
+SHA="$("${GITC[@]}" -C "$REPO_ROOT" rev-parse --verify --quiet "$SHA^{commit}" 2>/dev/null)" || refuse "branch $BRANCH does not name a commit"
 [[ "$SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || refuse "branch $BRANCH resolves to something that is not a commit id"
 
 # ── origin: exactly one URL, github.com / lystening (data only) ──
-URLS="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" config --get-all remote.origin.url 2>/dev/null)" || URLS=""
+URLS="$("${GITC[@]}" -C "$REPO_ROOT" config --get-all remote.origin.url 2>/dev/null)" || URLS=""
 [[ -n "$URLS" ]] || refuse "$REPO_ROOT has no origin URL"
 n=0; while IFS= read -r line; do n=$((n + 1)); done <<<"$URLS"
 [[ $n -eq 1 ]] || refuse "origin has $n URLs; expected one"
@@ -178,10 +196,10 @@ fi
     || refuse "origin is $OWNER/$(clean "$REPO"): the fleet GitHub App is not installed there; use the documented manual push from the main checkout"
 [[ -n "$REPO" && "$REPO" != . && "$REPO" != .. && ${#REPO} -le 100 ]] || refuse "origin names no usable repository"
 PUSH_URL="https://github.com/lystening/$REPO.git"
-LOCAL_DEFAULT="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)" || LOCAL_DEFAULT=""
+LOCAL_DEFAULT="$("${GITC[@]}" -C "$REPO_ROOT" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)" || LOCAL_DEFAULT=""
 LOCAL_DEFAULT="${LOCAL_DEFAULT#origin/}"
 [[ -z "$LOCAL_DEFAULT" || "$LOCAL_DEFAULT" != "$BRANCH" ]] || refuse "$BRANCH is the repository's default branch"
-OBJ="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" rev-parse --path-format=absolute --git-path objects 2>/dev/null)" || OBJ=""
+OBJ="$("${GITC[@]}" -C "$REPO_ROOT" rev-parse --path-format=absolute --git-path objects 2>/dev/null)" || OBJ=""
 [[ "$OBJ" == /* && "$OBJ" != *[[:cntrl:]]* ]] || refuse "cannot find the repository's object store"
 OBJ="$(cd "$OBJ" 2>/dev/null && pwd -P)" || OBJ=""
 [[ "$OBJ" == /* && "$OBJ" != *[[:cntrl:]]* && -d "$OBJ" ]] || refuse "the repository's object store is not a directory"
@@ -202,12 +220,13 @@ trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 PUSH_TMP="$("${RUN[@]}" mktemp -d "$TMPBASE/fleet-push.XXXXXXXX")" || refuse "cannot create a temporary directory under $(clean "$TMPBASE")"
 "${RUN[@]}" chmod 700 "$PUSH_TMP" || refuse "cannot make the temporary directory private"
 PUSH_GIT="$PUSH_TMP/push.git"
-"${GITRUN[@]}" "$GIT" init --quiet --bare --template= "$PUSH_GIT" >/dev/null 2>&1 || refuse "cannot create the temporary push repository"
+"${GITC[@]}" init --quiet --bare --template= "$PUSH_GIT" >/dev/null 2>&1 || refuse "cannot create the temporary push repository"
 if ! { "${RUN[@]}" mkdir -p -- "$PUSH_GIT/objects/info" && printf '%s\n' "$OBJ" > "$PUSH_GIT/objects/info/alternates"; }; then
     refuse "cannot point the temporary push repository at the object store"
 fi
-if ! { "${GITRUN[@]}" "$GIT" -C "$PUSH_GIT" update-ref "refs/heads/$BRANCH" "$SHA" >/dev/null 2>&1 \
-    && "${GITRUN[@]}" "$GIT" -C "$PUSH_GIT" cat-file -e "$SHA^{commit}" >/dev/null 2>&1; }; then
+# No ref in the throwaway repository: the push names the commit id itself,
+# so nothing rewriting refs there can change what is sent.
+if ! "${GITC[@]}" -C "$PUSH_GIT" cat-file -e "$SHA^{commit}" >/dev/null 2>&1; then
     refuse "commit $SHA cannot be read through the object store"
 fi
 
@@ -263,17 +282,15 @@ echo "repo: lystening/$REPO (default branch $DEFAULT), branch $BRANCH at $SHA"
 
 # ── the push: one URL, one refspec, never forced, only this helper ──
 rc=0
-PORC="$("${GITRUN[@]}" "$GIT" -C "$PUSH_GIT" \
-    -c credential.helper= -c "credential.helper=$HELPER --git-credential" \
+PORC="$("${GITC[@]}" -C "$PUSH_GIT" \
+    -c "credential.helper=$HELPER --git-credential" \
     -c credential.username=x-access-token -c credential.useHttpPath=true \
-    -c core.hooksPath=/dev/null -c core.askPass= -c core.sshCommand=/usr/bin/false -c core.fsmonitor=false \
     -c push.followTags=false -c http.proxy= -c http.sslVerify=true -c http.extraHeader= \
-    -c protocol.allow=never -c protocol.https.allow=always \
     push --porcelain --no-verify --no-follow-tags --no-recurse-submodules --no-signed \
-    "$PUSH_URL" "refs/heads/$BRANCH:refs/heads/$BRANCH" 2>&1)" || rc=$?
+    "$PUSH_URL" "$SHA:refs/heads/$BRANCH" 2>&1)" || rc=$?
 FLAG="" OUT="" EXTRA="" TO=""
 while IFS= read -r line; do
-    if [[ "$line" == ?$'\t'"refs/heads/$BRANCH:refs/heads/$BRANCH"$'\t'* ]]; then FLAG="${line:0:1}"
+    if [[ -z "$FLAG" && "$line" == ?$'\t'"$SHA:refs/heads/$BRANCH"$'\t'* ]]; then FLAG="${line:0:1}"
     elif [[ "$line" == ?$'\t'*$'\t'* ]]; then EXTRA="${EXTRA:-$line}"
     elif [[ "$line" == To\ * ]]; then
         if [[ "$line" == "To $PUSH_URL" && -z "$TO" ]]; then TO=ok; else TO="${line#To }"; fi

@@ -308,6 +308,17 @@ Remaining gaps, plainly (each with what closes it):
   at that moment. Compare the commit id it prints with the verified one.
   Closes when `fleet-push.sh` takes the verified commit id as an argument
   and refuses any other.
+- A worker runs as the same macOS user as the orchestrator, so it can run
+  `bin/fleet-gh-token.sh` or read the keychain itself. These scripts stop
+  accidental and config-driven misuse of the orchestrator's push, not a
+  worker that goes looking for the credential. Closes when workers run under
+  a separate OS user or in a sandbox (deferred; Zach's decision).
+- The repository name comes from the checkout's origin URL, which a worker
+  can edit, so a push can land on a different `lystening/*` repository than
+  intended. It is still an `agent/*` branch the App cannot merge, and the
+  script prints the repository it pushed to (`repo: lystening/<name>`).
+  Closes when `fleet-push.sh` takes the expected repository as an argument
+  (or the ledger supplies it) and refuses any other.
 - Linear can return a token that is dead on arrival when it is minted right
   after a revoke (measured 2026-12-11): `bin/fleet-linear.sh` spaces mints
   after a revoke (`FLEET_LINEAR_REVOKE_SETTLE`, default 3 s) and replaces a
