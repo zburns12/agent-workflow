@@ -307,31 +307,20 @@ for w in (40, 52, 64, 80, 100, 160):
     lines, keymap = hq_view.render(snap, w)
     assert max(len(x) for x in lines) <= w, (w, max(len(x) for x in lines))
     assert len(keymap) == 12
-# 5. a `rex new` whose answer is lost must not leave an unlabelled lysten-hq session
-killed = []
-class R2(object):
-    server = ""
-    def __init__(self, server=None, binary=None): self.n = 0
-    def whoami(self): return {}
-    def sessions(self):
-        self.n += 1
-        return [] if self.n < 3 else [{"session_id": "session:new", "label": "lysten-hq"}, {"session_id": "session:other", "label": "x"}]
-    def blocks(self, sid): return []
-    def json(self, args, what): raise hq_rex.RexError("create the HQ session: rex exit 124: timed out")
-    def run(self, args, client=None): killed.append(args); return 0, "", ""
-hq_rex.Rex = R2
-hq_rex.OpenLock.__enter__ = lambda self: self
-hq_rex.OpenLock.__exit__ = lambda self, *a: None
-try:
-    hq_rex.open_hq("/kit")
-    raise SystemExit("open did not fail")
-except hq_rex.RexError as e:
-    assert "Nothing is left behind" in str(e), str(e)
-assert killed == [["kill", "session:new"]], killed
+# 5. markers are judged over every row, also those past the display limit
+hq_status._run = lambda argv, timeout, want_stderr=False, env=None: (
+    (0, "\n".join(["a/b--c\tLYS-1\tdispatched\tnot-required\to\tmock:x"] + [line(i) for i in range(1, 200)]
+                  + ["a--b/c\tLYS-2\tdispatched\tnot-required\to\tmock:x"]), "") if argv[-1] == "list" else (1, "", ""))
+os.lstat = lambda p, *a, **k: real("/bin/sh") if p.endswith("a--b--c.finished") else real(p, *a, **k)
+snap = hq_status.snapshot("/kit")
+os.lstat = real
+t = {x["task"]: x for x in snap["tasks"]}
+assert len(t) == 200 and "a--b/c" not in t and t["a/b--c"]["marker"] == "ambiguous" and t["a/b--c"]["rank"] == 0, t["a/b--c"]
+assert "first 200 of 201" in snap["ledger_error"]
 print("pass3-ok")
 EOF
 )"
-check "display limit is not a lookup limit; unreadable inbox is not 'no marker'; unsuffixed handle = default server; no line wider than the pane; a lost \`rex new\` answer leaves no session" "$(if [[ "$OUT" == pass3-ok ]]; then echo 0; else echo 1; fi)" "$OUT"
+check "display limit is not a lookup limit; unreadable inbox is not 'no marker'; unsuffixed handle = default server; no line wider than the pane; markers judged past the display limit" "$(if [[ "$OUT" == pass3-ok ]]; then echo 0; else echo 1; fi)" "$OUT"
 OUT="$("$HQ" goto --json '?line-4' 2>/dev/null)"; RC=$?
 check "goto --json an unreadable-line id: ok false, exit 2" "$(if [[ $RC -eq 2 && "$OUT" == '{"hq": "goto", "ok": false'* ]]; then echo 0; else echo 1; fi)" "$OUT"
 OUT="$(HQ_REX_BIN="$KIT/bin/hq.sh" HQ_REX_SERVER=unix://"$T"/none.sock "$HQ" home 2>&1)"; RC=$?
@@ -421,7 +410,8 @@ EOF
     HSID="$(rx ls --json | jq1 'd["sessions"][0]["session_id"]')"
     check "four simultaneous opens: all exit 0, one session, exactly three panes, one of each label" "$(if [[ $ORC -eq 0 && "$(nsess)" == 1 && "$(rx block ls -s "$HSID" --json | jq1 'sorted(b["label"] for b in d["blocks"])')" == "['hq-monitor', 'hq-orchestrator', 'hq-shell']" && "$(cat "$T"/open.?.out | grep -c '^created HQ session')" == 1 ]]; then echo 0; else echo 1; fi)" "$(cat "$T"/open.?.out; labels "$HSID")"
     HORCH="$(rx block ls -s "$HSID" --json | jq1 '[b["block_id"] for b in d["blocks"] if b["label"]=="hq-orchestrator"][0]')"
-    # A failed label on the first pane must not leave a session open that no later open can find.
+    # A create that fails half-way (here: the first pane cannot be labelled; a lost answer is
+    # the same state) leaves ONE session, which the next open finds and completes. Nothing is killed.
     NORENAME="$T/norename-rex"
     cat > "$NORENAME" <<EOF
 #!/usr/bin/env bash
@@ -429,8 +419,14 @@ for a in "\$@"; do [[ "\$a" == rename ]] && { echo "rename refused (test)" >&2; 
 exec "$REAL" "\$@"
 EOF
     chmod +x "$NORENAME"; rx kill "$HSID" >/dev/null 2>&1
+    BYSTANDER="$(rx new lysten-hq -c "$T" --json -- sleep 600 | jq1 'd["session_id"]')"     # same name, not HQ's
     OUT="$(HQ_REX_BIN="$NORENAME" "$HQ" open 2>&1)"; RC=$?
-    check "open whose first label fails: exit 1, the session it made is removed, says so" "$(if [[ $RC -eq 1 && "$(nsess)" == 0 ]] && has "$OUT" "removed again"; then echo 0; else echo 1; fi)" "$OUT"
+    check "open whose first label fails: exit 1, says to run open again, removes nothing" "$(if [[ $RC -eq 1 && "$(nsess)" == 2 ]] && has "$OUT" "Run bin/hq.sh open again"; then echo 0; else echo 1; fi)" "$OUT"
+    OUT="$(HQ_REX_BIN="$NORENAME" "$HQ" open 2>&1)"; RC=$?
+    check "open again while it still fails: no second half-made session" "$(if [[ $RC -eq 1 && "$(nsess)" == 2 ]]; then echo 0; else echo 1; fi)" "$OUT"
+    OUT="$("$HQ" open 2>&1)"; RC=$?
+    check "the next open completes the half-made session: still two sessions, the bystander named lysten-hq untouched" "$(if [[ $RC -eq 0 && "$(nsess)" == 2 ]] && has "$OUT" "completing a half-made HQ session" && [[ "$(rx block ls -s "$BYSTANDER" --json | jq1 'len(d["blocks"])')" == 1 ]]; then echo 0; else echo 1; fi)" "$OUT"
+    rx kill "$BYSTANDER" >/dev/null 2>&1
     OUT="$(TMPDIR="$T/other-tmp" "$HQ" open 2>&1)"; RC=$?
     check "the open lock does not depend on TMPDIR or the server's spelling (one file per account)" "$(if [[ $RC -eq 0 && "$(python3 -B -c 'import os,sys; sys.path.insert(0, sys.argv[1]); import hq_rex; a=hq_rex.OpenLock().path; os.environ["TMPDIR"]="/nonexistent"; os.environ["HOME"]="/nonexistent"; print(a == hq_rex.OpenLock().path and a.endswith("/.local/state/lysten-hq/open.lock"))' "$KIT/hq")" == True ]]; then echo 0; else echo 1; fi)" "$OUT"
     "$HQ" open >/dev/null 2>&1

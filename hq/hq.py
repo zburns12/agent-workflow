@@ -54,7 +54,10 @@ def cmd_pick_json():
     snap = hq_status.snapshot()
     emit("pick", {"ok": bool(snap["ledger_ok"]), "error": "" if snap["ledger_ok"] else snap["ledger_error"],
                   "note": snap["ledger_error"] if snap["ledger_ok"] else "",
-                  "title": hq_view.picker_title(snap), "items": hq_view.picker_items(snap)})
+                  # the palette shows only the title and the items, so a warning (rows cut at the
+                  # display limit, lines with an unexpected shape) has to be IN the title
+                  "title": hq_view.picker_title(snap) + (" [%s]" % snap["ledger_error"] if snap["ledger_ok"] and snap["ledger_error"] else ""),
+                  "items": hq_view.picker_items(snap)})
     return 0 if snap["ledger_ok"] else 1
 
 

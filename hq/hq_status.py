@@ -385,12 +385,12 @@ def snapshot(root=None, state_timeout=None, now=None):
     state_timeout = min(max(state_timeout, 1.0), 60.0)
     t0 = time.time()
     rows, locks, ledger_error, ledger_ok = read_ledger_list(root)
+    inbox = os.environ.get("FLEET_INBOX") or os.path.join(os.path.expanduser("~"), "code", "agent-workflow", "orchestrator", "inbox")
+    markers = read_markers(rows, inbox)     # over EVERY row: a marker name shared with a row past the limit is still ambiguous
     if len(rows) > MAX_TASKS:
         # A limit of the DISPLAY only: read_ledger_list (what goto looks a task up in) is never cut.
         ledger_error = "; ".join(x for x in ("showing the first %d of %d open tasks" % (MAX_TASKS, len(rows)), ledger_error) if x)
         rows = rows[:MAX_TASKS]
-    inbox = os.environ.get("FLEET_INBOX") or os.path.join(os.path.expanduser("~"), "code", "agent-workflow", "orchestrator", "inbox")
-    markers = read_markers(rows, inbox)
 
     def one(r):
         if not r["named"]:                  # nothing can be asked about a line with no usable name

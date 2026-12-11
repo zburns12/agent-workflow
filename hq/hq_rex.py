@@ -37,6 +37,7 @@ APP_BINS = tuple("/Applications/%s.app/Contents/Helpers/Rex Server.rex/Contents/
 L_ORCH, L_MONITOR, L_SHELL = "hq-orchestrator", "hq-monitor", "hq-shell"
 HQ_LABELS = (L_ORCH, L_MONITOR, L_SHELL)
 HQ_SESSION_LABEL = "lysten-hq"
+HQ_WINDOW_LABEL = "Lysten HQ"      # with the session label: set by the one `rex new` that creates HQ
 
 TIMEOUT = "5s"
 
@@ -154,6 +155,19 @@ class Rex(object):
                             "placed": b.get("placement") == "placed"})
         return res
 
+    def window_labels(self, session_id):
+        """window_id -> label for a session ({} when it cannot be read)."""
+        rc, out, _ = self.run(["window", "ls", "-s", session_id, "--json"])
+        try:
+            d = json.loads(out) if rc == 0 else {}
+        except ValueError:
+            d = {}
+        res = {}
+        for w in (d.get("windows") or []) if isinstance(d, dict) else []:
+            if isinstance(w, dict) and WINDOW_ID_RE.fullmatch(w.get("window_id", "")) and isinstance(w.get("label"), str):
+                res[w["window_id"]] = w["label"]
+        return res
+
     def app_clients(self):
         rc, out, err = self.run(["client", "ls", "--json"])
         if rc != 0:
@@ -255,8 +269,14 @@ def goto_worker(handle, task, app=True, label=None):
     return {"task": name, "label": task, "session_id": sid, "block_id": bid, "window_id": hit[0]["window_id"], "how": how}
 
 
-def find_hq(rex):
-    """Sessions holding HQ panes: [(session_id, {label: block})]. Found by block label only."""
+def find_hq(rex, half=False):
+    """Sessions holding HQ panes: [(session_id, {label: block})]. Found by block label.
+
+    half=True (only `open` asks) also returns a session HQ created but never finished
+    labelling: one named lysten-hq whose window carries the HQ window label — both are
+    set by the single `rex new` call that creates it, so even when that call's answer
+    is lost the session can be found and completed, instead of a second one being made.
+    Such an entry is {"_half": first block of that window}. Nothing is ever removed."""
     found = []
     for s in rex.sessions():
         blocks = rex.blocks(s["session_id"]) or []
@@ -264,6 +284,11 @@ def find_hq(rex):
         for b in blocks:
             if b["label"] in HQ_LABELS and b["placed"] and b["label"] not in mine:
                 mine[b["label"]] = b
+        if not mine and half and s["label"] == HQ_SESSION_LABEL:
+            wins = rex.window_labels(s["session_id"])
+            first = next((b for b in blocks if b["placed"] and wins.get(b["window_id"]) == HQ_WINDOW_LABEL), None)
+            if first:
+                mine["_half"] = first
         if mine:
             found.append((s["session_id"], mine))
     return found
@@ -389,13 +414,22 @@ def _open_hq(kit, adopt=False):
     orch_dir = os.path.join(kit, "orchestrator")
     home = os.path.expanduser("~")
     lines = []
-    found = find_hq(rex)
+    found = find_hq(rex, half=True)
     if len(found) > 1:
         raise RexError("more than one session holds HQ panes (%s). Close the extra panes; nothing was changed."
                        % ", ".join(f[0] for f in found))
     if found:
         sid, mine = found[0]
-        lines.append("HQ exists: %s" % sid)
+        if "_half" in mine:
+            first = mine.pop("_half")
+            rc, _, err = rex.run(["block", "rename", "-s", sid, first["block_id"], L_ORCH])
+            if rc != 0:
+                raise RexError("label the orchestrator pane of the half-made HQ session %s: rex exit %d: %s. "
+                               "Nothing else was changed." % (sid, rc, clean(err)))
+            mine[L_ORCH] = first
+            lines.append("completing a half-made HQ session: %s" % sid)
+        else:
+            lines.append("HQ exists: %s" % sid)
     else:
         mine = {}
         if adopt:
@@ -408,41 +442,24 @@ def _open_hq(kit, adopt=False):
             lines.append("HQ adopts this session: %s (orchestrator pane %s, untouched)" % (sid, anchor))
             mine["_anchor"] = {"block_id": anchor}
         else:
-            before = set(s["session_id"] for s in rex.sessions())
+            # One call creates the session with BOTH marks HQ can find it by again (session
+            # label and window label). Whatever fails after this point — a lost answer,
+            # missing ids, the pane label — the next open finds that session and completes
+            # it (find_hq half=True). Nothing is cleaned up by guessing; nothing is killed.
+            again = "Run bin/hq.sh open again: it completes a half-made HQ session instead of making a second one."
             try:
-                d = rex.json(["new", HQ_SESSION_LABEL, "-c", orch_dir, "--window", "HQ", "--json"], "create the HQ session")
+                d = rex.json(["new", HQ_SESSION_LABEL, "-c", orch_dir, "--window", HQ_WINDOW_LABEL, "--json"],
+                             "create the HQ session")
             except RexError as e:
-                # The server may have created the session although the answer was lost (a
-                # timeout). Unlabelled, no later open could find it. Under the open lock, a
-                # session named lysten-hq that did not exist a moment ago is this call's own.
-                left = []
-                try:
-                    for s in rex.sessions():
-                        if s["session_id"] not in before and s["label"] == HQ_SESSION_LABEL:
-                            if rex.run(["kill", s["session_id"]])[0] != 0:
-                                left.append(s["session_id"])
-                except RexError:
-                    left.append("unknown: the server could not be asked")
-                raise RexError("%s%s" % (e, " — a half-made HQ session may be left (%s): close it by hand before running "
-                                            "open again, or there will be two." % ", ".join(left) if left else
-                                         ". Nothing is left behind."), e.code)
+                raise RexError("%s. %s" % (e, again), e.code)
             sid = d.get("session_id", "")
             wins = d.get("initial_windows") or [{}]
-            first = (wins[0].get("block_ids") or [""])[0]
+            first = ((wins[0] if isinstance(wins[0], dict) else {}).get("block_ids") or [""])[0]
             if not SESSION_ID_RE.fullmatch(sid) or not BLOCK_ID_RE.fullmatch(first):
-                raise RexError("create the HQ session: rex returned no ids")
+                raise RexError("create the HQ session: rex returned no ids. %s" % again)
             rc, _, err = rex.run(["block", "rename", "-s", sid, first, L_ORCH])
             if rc != 0:
-                rc, _, err = rex.run(["block", "rename", "-s", sid, first, L_ORCH])
-            if rc != 0:
-                # Without its label the new session could never be found again, and the next
-                # open would make a second one. It is seconds old, empty and HQ's own: remove it.
-                krc, _, kerr = rex.run(["kill", sid])
-                raise RexError("label the orchestrator pane: rex exit %d: %s. %s" % (
-                    rc, clean(err),
-                    "The session just created for HQ was removed again; nothing is left behind." if krc == 0 else
-                    "The session just created for HQ (%s) could NOT be removed (%s): close it by hand before "
-                    "running open again, or there will be two." % (sid, clean(kerr))))
+                raise RexError("label the orchestrator pane: rex exit %d: %s. %s" % (rc, clean(err), again))
             mine[L_ORCH] = {"block_id": first}
             lines.append("created HQ session %s — the left pane is a shell in orchestrator/; HQ never starts an orchestrator" % sid)
     if L_MONITOR not in mine:
