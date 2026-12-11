@@ -9063,7 +9063,7 @@ refused33 "git 2.45" b33 "local setup failure: $T33/git is not git 2.46 or later
 reset33
 SBN33="$WORK/kit33n"; mkdir -p "$SBN33"; cp -R "$SB33/bin" "$SB33/drivers" "$SBN33/"
 grep -v '^ *-c http.proactiveAuth=basic \\$' "$SB33/bin/closeout.sh" > "$SBN33/bin/closeout.sh"
-[[ "$(grep -c 'proactiveAuth=basic' "$SBN33/bin/closeout.sh")" == 0 ]] || fail "33i: could not build the regression copy"
+[[ "$(grep -c -- '-c http.proactiveAuth=basic' "$SBN33/bin/closeout.sh")" == 0 && "$(grep -c -- '-c http.proactiveAuth=basic' "$SB33/bin/closeout.sh")" == 1 ]] || fail "33i: could not build the regression copy"
 task33 i33n
 rc=0; env -u FLEET_GH_REPO "${ENV33[@]}" "$SBN33/bin/closeout.sh" "$REPO33" selftest i33n > "$O33/out" 2> "$O33/err" || rc=$?
 { [[ $rc -eq 0 && "$(cat "$R33/git-cred")" == not-asked && "$(calls33 helper-calls)" == 0 ]] && grep -q 'fetched as the App' "$O33/out"; } \
