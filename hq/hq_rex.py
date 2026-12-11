@@ -326,7 +326,10 @@ def go_home(app=True, monitor=False):
     sid, mine = the_hq(rex)
     mon = mine.get(L_MONITOR)
     win = (mon or {}).get("window_id") or next((b["window_id"] for b in mine.values() if b["window_id"]), None)
-    if monitor and mon:
+    if monitor:
+        if not mon:
+            raise RexError("HQ is open (%s) but its monitor pane is not, so there is no terminal picker to show. "
+                           "Run bin/hq.sh open to put it back. Nothing was changed." % sid)
         rex.focus_block(sid, mon["block_id"])
     how = rex.show(sid, win) if app else "the app step is the caller's"
     return {"session_id": sid, "window_id": win or "", "monitor_id": mon["block_id"] if mon else "", "how": how}
@@ -475,7 +478,11 @@ def _open_hq(kit, adopt=False):
                 raise RexError("label the orchestrator pane: rex exit %d: %s. %s" % (rc, clean(err), again))
             mine[L_ORCH] = {"block_id": first}
             lines.append("created HQ session %s — the left pane is a shell in orchestrator/; HQ never starts an orchestrator" % sid)
-    standalone = any(s["session_id"] == sid and s["label"] == HQ_SESSION_LABEL for s in rex.sessions())
+    # HQ's OWN session carries both marks of its creating call. An adopted session — even one
+    # that happens to be named lysten-hq — has no "Lysten HQ" window and is never given a pane
+    # in place of its orchestrator.
+    standalone = (any(s["session_id"] == sid and s["label"] == HQ_SESSION_LABEL for s in rex.sessions())
+                  and HQ_WINDOW_LABEL in rex.window_labels(sid).values())
     if L_MONITOR not in mine:
         if L_SHELL in mine:
             bid = _split(rex, sid, mine[L_SHELL]["block_id"], "above", 62, L_MONITOR, kit, monitor_argv(kit))

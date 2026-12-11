@@ -436,6 +436,10 @@ EOF
     check "adopt: one session, three panes, orchestrator pane label untouched" "$(if [[ "$(nsess)" == 1 && "$(rx block ls -s "$OSID" --json | jq1 'len(d["blocks"])')" == 3 ]] && has "$L2" "'$OLABEL', '$OBID'"; then echo 0; else echo 1; fi)" "$L2"
     check "adopt: the orchestrator's program was not restarted or typed into" "$(if C="$(rx capture -s "$OSID" -b "$OBID" --trim)"; [[ "$C" == "ORCH-RUNNING" ]]; then echo 0; else echo 1; fi)"
     check "adopt: focus stayed on the orchestrator pane" "$(if [[ "$(rx session inspect "$OSID" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$OBID" ]]; then echo 0; else echo 1; fi)"
+    rx session rename "$OSID" lysten-hq >/dev/null 2>&1
+    "$HQ" open >/dev/null 2>&1
+    check "adopt: an adopted session that is NAMED lysten-hq still gets no orchestrator pane of HQ's" "$(if [[ "$(rx ls --json | jq1 'd["sessions"][0]["label"]')" == lysten-hq && "$(rx block ls -s "$OSID" --json | jq1 'len(d["blocks"])')" == 3 ]]; then echo 0; else echo 1; fi)" "$(labels "$OSID")"
+    rx session rename "$OSID" my-orchestrator >/dev/null 2>&1
     check "adopt: session label untouched" "$(if [[ "$(rx ls --json | jq1 'd["sessions"][0]["label"]')" == my-orchestrator ]]; then echo 0; else echo 1; fi)"
     export HQ_REX_CLIENT=fake-app
     OUT="$("$HQ" home 2>&1)"; RC=$?; check "home: asks the app for exactly the HQ session" "$(if [[ $RC -eq 0 ]] && grep -q -- "-C fake-app do session.select session_id=$OSID window_id=window:" "$SELECT_LOG"; then echo 0; else echo 1; fi)" "$OUT $(cat "$SELECT_LOG")"
@@ -514,10 +518,15 @@ EOF
     check "monitor pane closed, then open: only the monitor is recreated" "$(if has "$OUT" "created monitor pane" && has "$OUT" "shell pane exists" && has "$L3" "$HORCH" && [[ "$(nsess)" == 1 && "$(rx block ls -s "$HSID" --json | jq1 'len(d["blocks"])')" == 3 ]]; then echo 0; else echo 1; fi)" "$OUT"
 
     HMON2="$(rx block ls -s "$HSID" --json | jq1 '[b["block_id"] for b in d["blocks"] if b["label"]=="hq-monitor"][0]')"
+    rx block close -s "$HSID" "$(rx block ls -s "$HSID" --json | jq1 '[b["block_id"] for b in d["blocks"] if b["label"]=="hq-monitor"][0]')" >/dev/null 2>&1
+    OUT="$("$HQ" home --monitor --no-app 2>&1)"; RC=$?
+    check "the terminal picker with no monitor pane: an error that says so, not a silent success" "$(if [[ $RC -eq 1 ]] && has "$OUT" "monitor pane is not"; then echo 0; else echo 1; fi)" "$OUT"
+    "$HQ" open >/dev/null 2>&1
     rx block close -s "$HSID" "$HORCH" >/dev/null 2>&1
     OUT="$("$HQ" open 2>&1)"; RC=$?
     check "standalone HQ with its left pane closed: open puts a plain shell back, three panes, one of each label" "$(if [[ $RC -eq 0 && "$(rx block ls -s "$HSID" --json | jq1 'sorted(b["label"] for b in d["blocks"])')" == "['hq-monitor', 'hq-orchestrator', 'hq-shell']" ]] && has "$OUT" "created orchestrator shell pane"; then echo 0; else echo 1; fi)" "$OUT"
     HORCH="$(rx block ls -s "$HSID" --json | jq1 '[b["block_id"] for b in d["blocks"] if b["label"]=="hq-orchestrator"][0]')"
+    HMON2="$(rx block ls -s "$HSID" --json | jq1 '[b["block_id"] for b in d["blocks"] if b["label"]=="hq-monitor"][0]')"
     # Two synthetic "workers": plain sessions with two panes each, no agent.
     mkworker() {   # NAME ISSUE -> sets WSID WBID WWIN WPID
         local c; c="$(rx new "fleet/$1" -c "$T" --json -- sleep 600)"
