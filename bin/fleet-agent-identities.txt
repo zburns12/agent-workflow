@@ -1,8 +1,15 @@
-# fleet-agent-identities.txt — GitHub logins that belong to agents, not to Zach.
-# bin/closeout.sh refuses a close-out whose pull request was merged by one of
-# these (an agent merge is not Zach's approval). One login per line; `#` starts
-# a comment; compared case-insensitively.
+# fleet-agent-identities.txt — GitHub logins that belong to agents, not to a
+# person. bin/closeout.sh refuses a close-out whose pull request was merged by
+# one of these (an agent merge is not Zach's approval). One login per line;
+# `#` starts a comment; compared case-insensitively and LITERALLY (the
+# brackets in `[bot]` are characters, not a pattern).
 #
-# Empty today: agents have no GitHub identity of their own yet (LYS-796), so
-# the orchestrator shares Zach's login and the merging account alone does not
-# prove a human merged. Add each agent identity here when LYS-796 creates it.
+# lysten-fleet is the fleet's GitHub App (LYS-796): it pushes the
+# orchestrator's branches and opens draft pull requests on `lystening/*`
+# repositories. Its REST login is `lysten-fleet[bot]`; `gh` can print an App
+# actor as `app/lysten-fleet`, so both forms are listed. close-out refuses any
+# other bot login too. This list does not prove a human merged: the
+# orchestrator session can still reach Zach's own `gh` login (see the limit
+# line close-out prints).
+lysten-fleet[bot]
+app/lysten-fleet

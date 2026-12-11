@@ -28,7 +28,8 @@
 #      contain refuses.
 #   3. Prints who merged and when, as the host reports it, and one fixed line
 #      on the limit (below). A merging account listed in
-#      bin/fleet-agent-identities.txt is refused.
+#      bin/fleet-agent-identities.txt (compared literally, case-insensitive),
+#      or any other bot login (`name[bot]`, `app/name`), is refused.
 #   4. Never infers approval from the ledger, a file in the worktree, an
 #      inbox marker or a worker's summary: only the host's answer counts.
 #
@@ -87,7 +88,7 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OB
 KIT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FT="$KIT_ROOT/bin/fleet-task.sh"
 IDENTITIES="$KIT_ROOT/bin/fleet-agent-identities.txt"
-LIMIT_LINE="limit: until agents have their own GitHub identity (LYS-796), the orchestrator shares Zach's login, so the merging account alone does not prove a human merged."
+LIMIT_LINE="limit: the orchestrator session can still reach Zach's own gh login (LYS-796: the App is a convention, not a boundary), so the merging account alone does not prove a human merged."
 USAGE="usage: closeout.sh <repo_root> <client-slug> <task-slug> [--discard] [--accept-repo-config] [--owner <id>]"
 
 usage() { echo "error: $*" >&2; echo "$USAGE" >&2; exit 2; }
@@ -187,7 +188,9 @@ bad = []
 if not n: bad.append("number")
 if not (isinstance(mc, str) and sha.fullmatch(mc)): bad.append("mergeCommit")
 if not (isinstance(head, str) and sha.fullmatch(head)): bad.append("headRefOid")
-if not (isinstance(by, str) and re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})", by)): bad.append("mergedBy (not a plain user login)")
+# A user login, or a GitHub App's bot login in either form (`name[bot]`, or
+# `app/name` as gh prints some actors); a bot is refused below unless listed.
+if not (isinstance(by, str) and re.fullmatch(r"(?:app/)?[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})(?:\[bot\])?", by)): bad.append("mergedBy (not a user or bot login)")
 if not (isinstance(at, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", at)): bad.append("mergedAt")
 if not (isinstance(url, str) and url == "https://github.com/%s/pull/%d" % (repo, n)): bad.append("url")
 if not isinstance(base, str): bad.append("baseRefName")
@@ -610,6 +613,11 @@ if [[ -f "$IDENTITIES" ]]; then
             refuse "$TASK: the merging account $H_BY is an agent identity (bin/fleet-agent-identities.txt); an agent merge is not Zach's approval."
         fi
     done < "$IDENTITIES"
+fi
+# Compared literally above (quoted right-hand side: brackets are not a
+# pattern). Any other bot actor is not a human either.
+if [[ "$H_BY" == *"[bot]" || "$H_BY" == app/* ]]; then
+    refuse "$TASK: the merging account $H_BY is a bot, not a person; a bot merge is not Zach's approval."
 fi
 
 # Content: M on the default branch (fetched), and T contained in M or equal to the recorded head.

@@ -19,7 +19,16 @@ issues stay phone-friendly and client-status stays visible for free.
 | ready | Todo | — | you (artifact landed / capture complete) |
 | dispatched | In Progress | — | orchestrator |
 | in-review | In Review | — | orchestrator (gates reproduced green) |
-| done | Done | — | orchestrator (close-out, after your approval) |
+| merged | Merged | — | the GitHub merge automation; on a repo without it, the orchestrator with `bin/fleet-linear.sh state <LYS-n> Merged` after `closeout.sh` verified the merge |
+| done | Done | — | delivered, moved by a human (Zach or Corbin), never by the kit |
+
+Orchestrator comments and state changes (In Progress, In Review, Merged) go
+through `bin/fleet-linear.sh`, as the Linear app "Lysten Engineering Agent";
+the script refuses Done, Canceled, Backlog, Todo and Duplicate. Merge is not
+delivery: Done means the work reached the client (or, for internal work,
+that you consider it finished), and Todo stays your execution approval. The
+Linear MCP connector in an interactive session is your own account, not the
+agent's.
 
 ## Capture recipe (phone, between meetings)
 
@@ -50,5 +59,5 @@ On "check intake" (manual nudge; polling is a later upgrade):
    stale waiting-on-client items stay visible.
 
 State transitions after that are owned by the dispatch skill's verify and
-close-out procedures. The orchestrator never moves an issue to Done
-without Zach's diff approval.
+close-out procedures. The orchestrator never moves an issue to Done: it
+stops at Merged, and Done is a human's move once the work is delivered.

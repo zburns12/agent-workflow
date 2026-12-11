@@ -274,11 +274,32 @@ scripts so they cannot drift.
      worker's `git push` fails locally with `remote-fleet-worker-push-refused`
      or `fleet: push refused`. t3code worktrees are cut by the T3 server:
      only the repo's deny rules apply there. (3) You push from the repo's
-     main checkout, where none of this applies, with exactly:
+     main checkout, where none of this applies. For a `lystening/*`
+     repository push AS THE FLEET GITHUB APP (`lysten-fleet[bot]`, LYS-796):
+     `~/code/agent-workflow/bin/fleet-push.sh "$REPO" "$BRANCH" --draft-pr
+     --title "<title>" --body-file <file>` (main checkout and `agent/`
+     branches only, one explicit URL and refspec, never forced, only the
+     App's credential helper; it prints the draft pull request's URL, or the
+     open one it found). It reads only data from the repository (origin URL,
+     the branch's commit id, origin/HEAD, the object store) and pushes from a
+     throwaway bare repository that borrows those objects, so the
+     repository's config and hooks (a worker's worktree shares them) cannot
+     change who authenticates, where the token goes or what is pushed. It
+     runs git with an empty HOME (`/var/empty`) so `~/.netrc` is not read,
+     runs python isolated, runs no hooks, and refuses an answer that names
+     another destination or updates any ref but the branch. It pushes the
+     commit the branch names when it runs: check the commit id it prints
+     (`repo: … at <sha>`) against the one you verified. The org ruleset refuses the
+     App's pushes to the default branch, and a pull request the App opens
+     needs one person's approval (measured on `lystening/fleet-sandbox`, the
+     test repository for live checks). For the kit repo (`zburns12/agent-workflow`, where
+     the App is not installed and which `fleet-push.sh` refuses) push with
+     exactly:
      `git -C "$REPO" push origin "refs/heads/$BRANCH:refs/heads/$BRANCH"`
      (no `-u`: the branch keeps no upstream), then
-     `gh pr create --draft --head "$BRANCH"` from `$REPO`. Never run the
-     push inside the worker's worktree, and never remove the block to push.
+     `gh pr create --draft --head "$BRANCH"` from `$REPO` (Zach's login).
+     Never run the push inside the worker's worktree, and never remove the
+     block to push.
      These controls stop a worker that pushes because its model decided
      to; they do not stop one that goes looking for credentials (`~/.ssh`
      keys, the `osxkeychain` helper run by hand, `~/.config/gh`, this
@@ -290,8 +311,10 @@ scripts so they cannot drift.
      still verify the branch was not pushed (`git ls-remote origin
      "refs/heads/$BRANCH"` is empty) before your own push.
      `bin/fleet-gh-token.sh` (a one-hour GitHub App installation token) is
-     built but NOT live until the App exists (LYS-796); this push step
-     does not use it yet.
+     live (LYS-796) and is what `fleet-push.sh` uses, as a git credential
+     helper (`--git-credential`) for the push and directly for the API. The
+     orchestrator session can still reach Zach's own `gh` login and ssh key:
+     pushing as the App is a convention here, not an enforced boundary.
    - A worker that stalls on a permission prompt is a *needs-input* event,
      not a failure: it shows on the T3 thread (and phone) or in the cmux
      sidebar (and phone); Zach approves or denies. If a stall reveals a
@@ -383,9 +406,16 @@ scripts so they cannot drift.
 4. **Record** — the launcher already wrote the ledger record (handle,
    worktree, branch, base SHA; the last stdout line is `ledger: ...`).
    Check it with `bin/fleet-task.sh show {client}/{slug}`. Comment on the
-   Linear issue: dispatched, tier/model, control plane, handle, thread ID
-   or workspace name, branch, worktree path (the one the script printed —
-   never computed). Move issue to In Progress. From here, every
+   Linear issue as the engineering agent — `bin/fleet-linear.sh comment
+   <LYS-n> --harness <claude|pi> --body-file <file>` (not the Linear
+   connector, which is Zach's account): dispatched, tier/model, control
+   plane, handle, thread ID or workspace name, branch, worktree path (the
+   one the script printed — never computed). Move the issue to In Progress
+   with `bin/fleet-linear.sh state <LYS-n> "In Progress"`. Back-to-back
+   `fleet-linear.sh` commands are spaced automatically (each mint waits until
+   the last revoke is `FLEET_LINEAR_REVOKE_SETTLE` seconds old, default 3:
+   Linear can hand out a dead token right after a revoke), so a comment then
+   a state change takes a few seconds; do not work around the wait. From here, every
    orchestration fact goes through `bin/fleet-task.sh` (same commands from
    Claude Code and Pi): `phase <task> verifying|follow-up|in-review|merged|
    closed|abandoned`, `delivery <task> pending|approved|delivered`,
@@ -492,12 +522,14 @@ it. (Zach may also nudge you manually — same procedure.)
 3. Green → push the branch and open a DRAFT pull request (you, the
    orchestrator, push — workers remain push-denied). This triggers CI so
    scan results are ready by Zach's review; the merge itself remains his
-   call. Then move the Linear issue to In Review and include the PR link in
-   the Linear comment — that comment is the "ready for review" notification
+   call. Then move the Linear issue to In Review (`bin/fleet-linear.sh
+   state <LYS-n> "In Review"`) and include the PR link in the Linear
+   comment (`bin/fleet-linear.sh comment`) — that comment is the "ready for review" notification
    (T3 thread status and mobile push are native; under cmux also ring
    `~/.claude/hooks/cmux-notify.sh done`). If CI later fails on that PR,
    treat it like a gate failure and apply the escalation rule.
-   Red after the worker's retry → note the failure on the issue (cmux:
+   Red after the worker's retry → note the failure on the issue through
+   `bin/fleet-linear.sh comment` (cmux:
    `cmux-notify.sh tool-failed`), and apply
    the escalation rule: re-dispatch ONE tier up with the spec plus the
    failure context appended. One escalation max, then leave it for Zach
@@ -536,9 +568,11 @@ it. (Zach may also nudge you manually — same procedure.)
    `origin/<default>`). A refusal names what it found: open, draft,
    closed-unmerged, none, or unknown when `gh` fails. It prints who merged and
    when, refuses an account listed in `bin/fleet-agent-identities.txt`, and
-   prints the limit: until agents have their own GitHub identity (LYS-796) the
-   orchestrator shares Zach's login, so the merging account alone does not
-   prove a human merged — your own record of Zach's approval still matters.
+   prints the limit: the orchestrator session can still reach Zach's own `gh`
+   login (the App is a convention, not a boundary), so the merging account
+   alone does not prove a human merged — your own record of Zach's approval
+   still matters. Any `[bot]` / `app/` login, `lysten-fleet[bot]` included,
+   is refused.
    Before removing anything it reports hook files added to the main
    checkout's `.git/hooks` during the task and any `core.hooksPath`,
    `pushurl`, `insteadOf` / `pushInsteadOf`, `core.sshCommand`,
@@ -570,7 +604,11 @@ it. (Zach may also nudge you manually — same procedure.)
    pushes).
 6. Confirm the T3 thread is archived, or the ephemeral cmux workspace closed,
    for the task (herdr, rex: killed in step 3).
-7. Move the Linear issue to Done.
+7. The Linear issue goes to Merged, not Done: the GitHub merge automation
+   does it on `lystening/*`; on a repo without the automation (the kit
+   repo) run `bin/fleet-linear.sh state <LYS-n> Merged` after `closeout.sh`
+   verified the merge. Merge is not delivery: Done means delivered and is a
+   human's move; `fleet-linear.sh` refuses it.
 
 Never close out a task Zach hasn't reviewed. An open task thread (T3) or
 an ephemeral workspace in the sidebar (cmux) means in-flight work — that
