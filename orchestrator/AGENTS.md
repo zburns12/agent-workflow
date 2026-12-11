@@ -178,9 +178,17 @@ arrives with the gated intake script, LYS-791).
    missing-keychain-item line is Zach's to fix; record it and stop.
 3. Verify — when a worker reports done (or its thread goes idle), run the
    repo's gates.sh in the worktree yourself. Trust the worker's claim of
-   green gates only after reproducing it.
+   green gates only after reproducing it. Green: push and open the draft
+   pull request — `bin/fleet-push.sh <repo_root> <branch> --draft-pr --title
+   <text> --body-file <file>` for a `lystening/*` repository (as the App,
+   `lysten-fleet[bot]`), the dispatch skill's main-checkout push for the kit
+   repo (`zburns12/agent-workflow`, where the App is not installed).
 4. Notify — record workflow outcomes on the Linear issue (`done` = green,
-   review ready; `tool-failed` = red, gates failed after retry). Worker
+   review ready; `tool-failed` = red, gates failed after retry), as the
+   engineering agent: `bin/fleet-linear.sh comment <LYS-n> --harness
+   <claude|pi> --body-file <file>` and `bin/fleet-linear.sh state <LYS-n>
+   "In Progress"|"In Review"`, not the Linear connector (that is Zach's own
+   account). Worker
    completion claims arrive as marker files in `orchestrator/inbox/`
    (written by bin/announce-done.sh); sweep it on every verify pass.
    After every dispatch, start `bin/fleet-watch.sh` (Claude Code: as a
@@ -208,7 +216,11 @@ arrives with the gated intake script, LYS-791).
 5. Close-out — only after Zach approves a diff: merge per his instruction,
    kill the worker (`bin/fleet-ctl.sh kill <handle>`; close-out refuses
    while it runs), run `~/code/agent-workflow/bin/closeout.sh` for the task
-   as its ledger owner (the dispatch skill's Close-out procedure), mark the Linear issue Done. Close-out
+   as its ledger owner (the dispatch skill's Close-out procedure). The
+   Linear issue goes to Merged (the GitHub automation does it on
+   `lystening/*`; elsewhere `bin/fleet-linear.sh state <LYS-n> Merged` after
+   close-out verified the merge), never to Done: Done means delivered and is
+   a human's move (merge is not delivery). Close-out
    removes anything only when the host (`gh`) reports the task's pull
    request MERGED with the branch's content; the ledger, a marker or a
    summary never counts as approval. It moves the ledger to `merged`, and
@@ -218,6 +230,56 @@ arrives with the gated intake script, LYS-791).
 6. Hard stop — you and your workers NEVER deploy, push to main, or merge
    without Zach's explicit approval of the specific diff. Client (Tier-A)
    work always stops at branch + preview with a drafted client message.
+
+## Identities and approval provenance
+
+Since LYS-796 the agents act under their own identities where a kit path
+exists. Who is who:
+
+| Identity | Linear | GitHub | Used by |
+|---|---|---|---|
+| Human | Zach, Corbin (own accounts) | own accounts (Zach: `zburns12`) | approvals, merges, Done, Todo |
+| Engineering agent | OAuth app "Lysten Engineering Agent" (app actor, not admin) | GitHub App `lysten-fleet` in org `lystening` (bot login `lysten-fleet[bot]`) | the orchestrator — Claude Code and Pi share it; the harness is named in the comment text (`Engineering agent (claude orchestrator):`) |
+| Business agent | OAuth app "Lysten Business Agent" | — | exists; NOT wired into this kit, and nothing here touches it; its runtime is not decided |
+
+Credentials (keychain items on this Mac; no values anywhere in the kit):
+
+| Keychain item | Holds | Permissions / scope | Read by |
+|---|---|---|---|
+| `fleet-linear-engineering` | the engineering app's OAuth client secret (client ID in `bin/fleet-linear.conf`) | client-credentials tokens with `read,issues:create,comments:create` (fixed: another set replaces the app's credentials workspace-wide); 30-day token, one per command, revoked on exit | `bin/fleet-linear.sh` only (Pi's `linear-engineering` row stays disabled) |
+| `fleet-github-app-key` | the `lysten-fleet` App's private key (IDs in `bin/fleet-gh-token.conf`) | one-hour installation tokens: Contents read/write, Pull requests read/write, Metadata read; installed on the `lystening/*` repositories, not on the kit repo; no ruleset bypass | `bin/fleet-gh-token.sh` (directly, and as `--git-credential` for `bin/fleet-push.sh`) |
+| `fleet-linear-intake-read` | a read-only Linear personal API key (acts as Zach, team LYS) | read | nothing yet: reserved for the gated intake (LYS-791) |
+
+Provenance rule (LYS-796 §3): an approval counts only when a HUMAN identity
+made it, on the system of record — Todo on the Linear issue set by Zach or
+Corbin is the execution approval; a merge on GitHub by a person's account is
+the merge approval; Done set by a person is delivery. Anything written by the
+engineering agent (a comment, In Progress / In Review / Merged, a push, a
+draft pull request) is a report, never an approval, and is attributed to the
+agent and its harness. The kit never moves an issue to Done, Canceled,
+Backlog, Todo or Duplicate, and nothing in it merges, approves, marks ready,
+closes a pull request or pushes a default branch.
+
+Merge is not delivery: a merged pull request moves the issue to Merged (the
+GitHub automation on `lystening/*`, or `bin/fleet-linear.sh state <LYS-n>
+Merged` after `closeout.sh` verified the merge on a repo without the
+automation). Done means delivered to the client (or, for internal work, that
+Zach considers it finished) and is a human's move.
+
+Remaining gaps, plainly:
+- The interactive Claude Code Linear connector is Zach's own account: anything
+  done through it is Zach, not the agent. Use `bin/fleet-linear.sh` for
+  orchestrator writes.
+- The orchestrator session can still use Zach's `gh` login and ssh key, so
+  pushing as the App is a convention for the orchestrator, not an enforced
+  boundary; close-out's limit line says so, and the merging account alone
+  does not prove a human merged.
+- The kit repo (`zburns12/agent-workflow`) is outside the org: it has neither
+  the App nor the org ruleset; its pushes stay the main-checkout push with
+  Zach's login.
+- `fleet-linear-intake-read` is a personal key that acts as Zach (read-only).
+- All client projects share one Linear team (LYS): a token that can write one
+  client's issue can write every client's.
 
 ## Conventions
 

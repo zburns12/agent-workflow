@@ -156,9 +156,26 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   and pin bumps — see "Pins" below), `pi-orchestrator.sh` (starts Pi as
   the alternative orchestrator — see "Pi orchestrator" above),
   `fleet-gh-token.sh` (prints a one-hour installation token for the fleet's
-  GitHub App, for the orchestrator's push and draft PR; private key from
-  keychain item `fleet-github-app-key`, IDs from `fleet-gh-token.conf`;
-  built and stub-tested, NOT live until the App exists, LYS-796)
+  GitHub App `lysten-fleet` in org `lystening`; private key from keychain
+  item `fleet-github-app-key`, IDs from `fleet-gh-token.conf`; live since
+  LYS-796, installed on the `lystening/*` repositories, not on the kit repo;
+  `--git-credential <get|store|erase>` makes it a git credential helper that
+  answers only https + github.com, used by `fleet-push.sh`),
+  `fleet-push.sh` (the orchestrator's push and draft pull request AS THE
+  APP for `lystening/*` repositories, LYS-796: `fleet-push.sh <repo_root>
+  <branch> [--draft-pr --title <text> --body-file <file>]`; main checkout
+  only, `agent/<client>-<slug>` branches only, never the default branch,
+  one explicit URL and refspec, never forced, every other credential helper
+  cleared, no change to the repo's config; any other owner — the kit repo
+  included — is refused with the pointer to the manual push),
+  `fleet-linear.sh` (Linear writes AS THE ENGINEERING AGENT, LYS-796:
+  `whoami`, `comment <LYS-n> --harness <claude|pi> --body-file <file>`,
+  `state <LYS-n> <In Progress|In Review|Merged>`; Done, Todo, Backlog,
+  Canceled and Duplicate are refused as human decisions; one fresh
+  client-credentials token per invocation, revoked on exit, never cached;
+  client ID and the fixed scopes in `fleet-linear.conf`, secret from keychain
+  item `fleet-linear-engineering`; writes logged without body or credential
+  to `~/.local/state/fleet-linear/writes.log`)
 - `bin/fleet-task.sh` — the shared task ledger (LYS-789): one private
   `key=value` record per dispatched task under
   `${FLEET_TASK_DIR:-~/.local/state/fleet-tasks}`, claimed by

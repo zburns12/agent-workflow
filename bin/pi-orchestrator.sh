@@ -123,7 +123,7 @@ PI_MODEL=google/gemini-4-carbon
 # Adding a credential later is a row here, not new logic.
 CREDENTIALS=(
     "openrouter|OPENROUTER_API_KEY|fleet-openrouter-key|enabled"
-    "linear-engineering|LINEAR_API_KEY|fleet-linear-engineering|disabled: the identity does not exist yet (LYS-796)"
+    "linear-engineering|LINEAR_API_KEY|fleet-linear-engineering|disabled: the item holds an OAuth client secret, not an API key; Pi reaches Linear only through kit scripts (LYS-791, LYS-796)"
 )
 SKILLS=("$KIT_ROOT/skills/spec-writer" "$KIT_ROOT/skills/dispatch")
 APPEND_FILE="$PROFILE/APPEND_SYSTEM.md"

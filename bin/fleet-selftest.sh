@@ -6085,10 +6085,11 @@ for api in notoken nojson down; do
     if grep -qF -- "$KC26" "$WORK/tok26.err"; then fail "26: API $api refusal printed the key"; fi
 done
 grep -q 'Bad credentials' <(rm -rf "${TR26:?}"/*; echo notoken > "$TR26/api"; tok26 2>&1 >/dev/null || true) || fail "26: API message not relayed"
-{ grep -q '^app_id=$' "$KIT_ROOT/bin/fleet-gh-token.conf" && grep -q '^installation_id=$' "$KIT_ROOT/bin/fleet-gh-token.conf" \
-    ; } || fail "26: the committed fleet-gh-token.conf should hold empty app_id / installation_id until the App exists (LYS-796)"
+{ [[ "$(grep -c '^app_id=' "$KIT_ROOT/bin/fleet-gh-token.conf")" == 1 && "$(grep -c '^installation_id=' "$KIT_ROOT/bin/fleet-gh-token.conf")" == 1 ]] \
+    && grep -qx 'app_id=6161706' "$KIT_ROOT/bin/fleet-gh-token.conf" && grep -qx 'installation_id=191520082' "$KIT_ROOT/bin/fleet-gh-token.conf" \
+    ; } || fail "26: the committed fleet-gh-token.conf should hold exactly app_id=6161706 and installation_id=191520082 (the lysten-fleet App, LYS-796)"
 no_key26 "refusals"
-ok "fleet-gh-token.sh refuses with one line, exit 1, nothing on stdout: missing keychain item (openssl/curl never run), missing config / app_id / installation_id, non-numeric id (keychain never read), API without a token / not JSON / unreachable; the committed config is empty until LYS-796"
+ok "fleet-gh-token.sh refuses with one line, exit 1, nothing on stdout: missing keychain item (openssl/curl never run), missing config / app_id / installation_id, non-numeric id (keychain never read), API without a token / not JSON / unreachable; the committed config holds exactly the lysten-fleet App's two IDs (LYS-796)"
 
 # i. the documents state the controls and their limit
 for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/orchestrator/AGENTS.md"; do
@@ -6550,7 +6551,7 @@ rc=0; co29 -- r29b > "$R29/co.out" 2>&1 || rc=$?
 [[ $rc -eq 0 ]] || fail "29e: merge-commit close-out exited $rc: $(cat "$R29/co.out")"
 grep -qxF "host: selftest/repo29 pull request #$NB29 (https://github.com/selftest/repo29/pull/$NB29) merged by zburns-test at 2026-12-08T12:00:00Z, merge commit $ME29 into main" "$R29/co.out" \
     || fail "29e: who-merged line: $(cat "$R29/co.out")"
-grep -qxF "limit: until agents have their own GitHub identity (LYS-796), the orchestrator shares Zach's login, so the merging account alone does not prove a human merged." "$R29/co.out" \
+grep -qxF "limit: the orchestrator session can still reach Zach's own gh login (LYS-796: the App is a convention, not a boundary), so the merging account alone does not prove a human merged." "$R29/co.out" \
     || fail "29e: limit line missing: $(cat "$R29/co.out")"
 { [[ ! -d "$WR29/selftest/r29b" ]] && ! git -C "$REPO29" show-ref --quiet --verify refs/heads/agent/selftest-r29b; } || fail "29e: worktree/branch not removed"
 [[ -f "$H29/code/agent-workflow/archive/selftest/r29b/SUMMARY.md" ]] || fail "29e: artifacts not archived first"
@@ -6588,7 +6589,7 @@ pr29 r29g MERGED false "$HG29" "$MG29" Agent-Bot29
 git -C "$WR29/selftest/r29g" reset -q --hard "$HG29"
 rc=0; co29 -- r29g > "$R29/co.out" 2>&1 || rc=$?
 refused29 "agent identity" r29g $rc "$R29/co.out" "merging account Agent-Bot29 is an agent identity"
-{ grep -q "merged by Agent-Bot29 at" "$R29/co.out" && grep -q "^limit: until agents have their own GitHub identity" "$R29/co.out"; } \
+{ grep -q "merged by Agent-Bot29 at" "$R29/co.out" && grep -q "^limit: the orchestrator session can still reach Zach's own gh login" "$R29/co.out"; } \
     || fail "29g: the refused output does not name the account / limit: $(cat "$R29/co.out")"
 cp "$KIT_ROOT/bin/fleet-agent-identities.txt" "$SB29/bin/"
 pr29 r29g MERGED false "$HG29" "$MG29" zburns-test
@@ -7636,4 +7637,649 @@ for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/README.md" "$KIT_ROOT/d
 done
 ok "the transient list is one token line in drivers/rex.sh, with no text patterns left; the skill, README, driver header and fleet-ctl header document blockinfo, retry and the residual Enter risk"
 
-echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection, task ledger, push restrictions, reconcile + host-verified close-out, completion watch, bounded retry) verified" >&2
+echo "== 31. agent identities (LYS-796: fleet-gh-token.sh token charset + --git-credential, bin/fleet-push.sh, bin/fleet-linear.sh, closeout.sh bot logins, docs; fake security / openssl / curl / git, local bare repos, temp HOME and log, never a real credential or service)" >&2
+K31="$WORK/kit31" T31="$WORK/tools31" R31="$WORK/rec31" S31="$WORK/sec31" H31="$WORK/home31" O31="$WORK/out31" B31="$WORK/bare31"
+mkdir -p "$K31/bin" "$T31" "$R31" "$S31" "$H31" "$O31" "$B31"
+H31="$(cd "$H31" && pwd -P)"
+for f in fleet-gh-token.sh fleet-push.sh fleet-linear.sh; do
+    sed "s|^TOOL_USR=/usr/bin\$|TOOL_USR=$T31|" "$KIT_ROOT/bin/$f" > "$K31/bin/$f"
+    grep -q "^TOOL_USR=$T31\$" "$K31/bin/$f" || fail "31: $f has no TOOL_USR seam line"
+    chmod +x "$K31/bin/$f"
+done
+printf 'app_id=4242\ninstallation_id=9090\n' > "$K31/bin/fleet-gh-token.conf"
+cp "$KIT_ROOT/bin/fleet-linear.conf" "$K31/bin/fleet-linear.conf"
+# Canaries: the App key, the GitHub token (with . and -), the Linear client
+# secret and the Linear token. Only the fakes (tools31) and the fake keychain
+# (sec31) may hold them.
+KEY31="CANARY-KEY31-$$-k9"
+GHT31="ghs_CANARY31.$$-gh-tok_x"
+LSEC31="lsec-CANARY31-$$-s3cr3t"
+LTOK31="lin_oauth_CANARY31_$$_tok"
+printf -- '-----BEGIN RSA PRIVATE KEY-----\n%s\n-----END RSA PRIVATE KEY-----' "$KEY31" > "$S31/fleet-github-app-key"
+printf '%s' "$LSEC31" > "$S31/fleet-linear-engineering"
+REALGIT31="$(command -v git)"
+python3 - "$T31/fake.json" <<PY
+import json, sys
+json.dump({"rec": "$R31", "bare": "$B31", "git": "$REALGIT31", "ghtok": "$GHT31", "lsec": "$LSEC31", "ltok": "$LTOK31"}, open(sys.argv[1], "w"))
+PY
+cat > "$T31/security" <<EOF
+#!/bin/sh
+echo "\$*" >> "$R31/security-calls"
+/usr/bin/env >> "$R31/child-env"
+[ "\$1" = find-generic-password ] && [ "\$2" = -s ] && [ -f "$S31/\$3" ] || exit 44
+cat "$S31/\$3"; echo
+EOF
+cat > "$T31/openssl" <<EOF
+#!/bin/sh
+/usr/bin/env >> "$R31/child-env"
+printf '%s\n' "\$@" >> "$R31/argv-all"
+cat > /dev/null
+printf 'FAKE-SIG31'
+EOF
+# Fake curl: answers GitHub (token, repo, pulls) and Linear (token, revoke,
+# graphql) from mode files in rec31; records argv, environment and ps, and
+# only a verdict about stdin (never stdin itself: it carries the secrets).
+cat > "$T31/curl" <<'PYCURL'
+#!/usr/bin/python3 -I
+import json, os, subprocess, sys
+C = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake.json")))
+R = C["rec"]
+def rec(name, line):
+    with open(os.path.join(R, name), "a") as fh: fh.write(line + "\n")
+def mode(name, default=""):
+    try: return open(os.path.join(R, name)).read().strip()
+    except OSError: return default
+a = sys.argv[1:]
+rec("curl-argv", json.dumps(a))
+rec("argv-all", json.dumps(a))
+with open(os.path.join(R, "child-env"), "a") as fh: fh.write(json.dumps(dict(os.environ)) + "\n")
+with open(os.path.join(R, "ps"), "a") as fh:
+    fh.write(subprocess.run(["/bin/ps", "-axww", "-o", "args="], capture_output=True, text=True).stdout)
+stdin = sys.stdin.buffer.read()
+url = [x for x in a if x.startswith("https://")][-1]
+w = a[a.index("-w") + 1] if "-w" in a else None
+data = None
+if "--data-binary" in a:
+    data = open(a[a.index("--data-binary") + 1][1:], "rb").read()
+def reply(code, body):
+    if mode("down") == "1": sys.exit(7)
+    out = body if isinstance(body, str) else json.dumps(body)
+    if "-o" in a: out = ""
+    if w: out += w.replace("\\n", "\n").replace("%{http_code}", str(code))
+    sys.stdout.write(out); sys.exit(0)
+gh_auth = "Authorization: Bearer %s\nAccept: application/vnd.github+json\nX-GitHub-Api-Version: 2022-11-28\n" % C["ghtok"]
+if url.startswith("https://api.github.com/app/installations/"):
+    if mode("gh-tok-file"):
+        reply(201, json.dumps({"token": open(mode("gh-tok-file")).read()}))
+    reply(201, {"token": C["ghtok"], "expires_at": "2026-12-10T13:00:00Z"})
+if url.startswith("https://api.github.com/repos/lystening/"):
+    rec("gh-calls", "%s %s auth=%s" % (a[a.index("-X") + 1], url, "ok" if stdin.decode() == gh_auth else "BAD"))
+    path = url[len("https://api.github.com"):]
+    repo = path.split("/")[3]
+    if path == "/repos/lystening/%s" % repo:
+        reply(200, {"default_branch": mode("gh-default", "main")})
+    if "/pulls?" in path:
+        reply(200, [{"html_url": "https://github.com/lystening/%s/pull/7" % repo}] if mode("pr-exists") else [])
+    if path.endswith("/pulls"):
+        open(os.path.join(R, "pr-post.json"), "wb").write(data)
+        reply(201, {"html_url": "https://github.com/lystening/%s/pull/8" % repo})
+    reply(404, {"message": "Not Found"})
+if url == "https://api.linear.app/oauth/token":
+    rec("lin-calls", "token secret=%s" % ("ok" if stdin.decode() == C["lsec"] else "BAD"))
+    mm = mode("lin-mint")
+    if mm == "none": reply(401, {"error": "invalid_client"})
+    if mm == "429": reply(429, {"error": "rate_limited\x1b[31m", "error_description": "slow down %s" % C["lsec"]})
+    if mm == "toklimit": reply(400, {"error": "token_limit_exceeded"})
+    if mm == "scope": reply(400, {"error": "invalid_scope", "error_description": "echo %s" % C["lsec"]})
+    if mm == "403": reply(403, {"error": "access_denied"})
+    if mm == "nojson": reply(502, "<html>bad gateway</html>")
+    if mm == "noaccess": reply(200, {"token_type": "Bearer"})
+    reply(200, {"access_token": C["ltok"], "token_type": "Bearer", "expires_in": 2591999, "scope": "read,issues:create,comments:create"})
+if url == "https://api.linear.app/oauth/revoke":
+    rec("lin-calls", "revoke token=%s" % ("ok" if stdin.decode() == C["ltok"] else "BAD"))
+    reply(int(mode("lin-revoke", "200")), "")
+if url == "https://api.linear.app/graphql":
+    auth = stdin.decode() == "Authorization: Bearer %s\nContent-Type: application/json\n" % C["ltok"]
+    req = json.loads(data)
+    n = len(open(os.path.join(R, "lin-calls")).read().splitlines()) if os.path.exists(os.path.join(R, "lin-calls")) else 0
+    rec("lin-calls", "graphql auth=%s" % ("ok" if auth else "BAD"))
+    open(os.path.join(R, "gql-%d.json" % n), "w").write(json.dumps(req))
+    m = mode("lin-gql")
+    if m == "gqlerror": reply(200, {"errors": [{"message": "Entity not found\x1b[31m"}]})
+    if m == "nojson": reply(200, "<html>oops</html>")
+    if m == "http500": reply(500, {"data": None})
+    if m == "down": sys.exit(7)
+    if m == "http401": reply(401, {"errors": [{"message": "Unauthorized"}]})
+    if m == "gqlauth": reply(200, {"errors": [{"message": "Authentication required, not authenticated", "extensions": {"code": "AUTHENTICATION_ERROR"}}]})
+    q, v = req["query"], req["variables"]
+    S = {"In Progress": "11111111-1111-4111-8111-111111111111", "In Review": "22222222-2222-4222-8222-222222222222",
+         "Merged": "33333333-3333-4333-8333-333333333333", "Done": "44444444-4444-4444-8444-444444444444"}
+    if "viewer" in q: reply(200, {"data": {"viewer": {"name": "Lysten Engineering Agent", "app": True}}})
+    if q.startswith("query") and "issue(id: $id)" in q:
+        reply(200, {"data": {"issue": {"id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "identifier": v["id"],
+              "team": {"id": "t", "states": {"nodes": [{"id": i, "name": k} for k, i in S.items()]}}}}})
+    if "commentCreate" in q:
+        reply(200, {"data": {"commentCreate": {"success": True, "comment": {"url": "https://linear.app/lysten/issue/LYS-31/x#comment-c31"}}}})
+    if "issueUpdate" in q:
+        name = [k for k, i in S.items() if i == v["stateId"]][0]
+        reply(200, {"data": {"issueUpdate": {"success": True, "issue": {"identifier": "LYS-31", "state": {"name": name}}}}})
+    reply(400, {"errors": [{"message": "unexpected query"}]})
+sys.stderr.write("fake curl: unexpected %s\n" % url); sys.exit(9)
+PYCURL
+# Fake git: records argv; for a push it records the environment, asks the
+# credential helpers on the command line the way git would (verdict only),
+# refuses any force, maps https://github.com/lystening/ to the local bare
+# repos and refuses to let anything reach github.com.
+cat > "$T31/git" <<'PYGIT'
+#!/usr/bin/python3 -I
+import json, os, subprocess, sys
+C = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake.json")))
+R, G = C["rec"], C["git"]
+a = sys.argv[1:]
+with open(os.path.join(R, "argv-all"), "a") as fh: fh.write(json.dumps(a) + "\n")
+if "push" in a:
+    with open(os.path.join(R, "git-push-argv"), "a") as fh: fh.write(json.dumps(a) + "\n")
+    with open(os.path.join(R, "child-env"), "a") as fh: fh.write(json.dumps(dict(os.environ)) + "\n")
+    i = a.index("push")
+    if any(x.startswith("+") or "force" in x or x == "-f" for x in a[i + 1:]): sys.exit(98)
+    cfg = []
+    for j, x in enumerate(a[:i]):
+        if x == "-c": cfg += ["-c", a[j + 1]]
+    p = subprocess.run([G] + cfg + ["credential", "fill"], input=b"protocol=https\nhost=github.com\n\n", capture_output=True)
+    got = dict(l.split("=", 1) for l in p.stdout.decode().splitlines() if "=" in l)
+    ok = p.returncode == 0 and got.get("username") == "x-access-token" and got.get("password") == C["ghtok"]
+    with open(os.path.join(R, "git-cred"), "a") as fh: fh.write(("cred-ok" if ok else "cred-bad") + "\n")
+    a = [x.replace("https://github.com/lystening/", C["bare"] + "/") for x in a]
+if any("github.com" in x for x in a if not x.startswith("credential.helper")): sys.exit(97)
+os.execv(G, [G] + a)
+PYGIT
+ln -s /usr/bin/python3 "$T31/python3"
+chmod +x "$T31/security" "$T31/openssl" "$T31/curl" "$T31/git"
+# no_leak31 WHERE — no canary in any file under WORK but the fakes and the fake keychain.
+no_leak31() {
+    local c hit
+    for c in "$KEY31" "$GHT31" "$LSEC31" "$LTOK31"; do
+        hit="$(grep -rlF -- "$c" "$WORK" 2>/dev/null | grep -v "^$T31/\|^$S31/" || true)"
+        [[ -z "$hit" ]] || fail "31: $1: a credential is written in: $hit"
+    done
+}
+# no_child_leak31 WHERE — no canary in any child's argv, environment or ps; no inherited name either.
+no_child_leak31() {
+    local c f
+    for f in "$R31/argv-all" "$R31/child-env" "$R31/ps"; do
+        [[ -f "$f" ]] || continue
+        for c in "$KEY31" "$GHT31" "$LSEC31" "$LTOK31" "INHERITED31"; do
+            if grep -qF -- "$c" "$f"; then fail "31: $1: a credential (or an inherited variable) reached a child's ${f##*/}"; fi
+        done
+    done
+}
+reset31() { rm -rf "${R31:?}"/*; }
+INH31=(TOKEN=INHERITED31-a SECRET=INHERITED31-b KEY=INHERITED31-c JWT=INHERITED31-d RESP=INHERITED31-e)
+tok31() { env -i HOME="$H31" PATH=/usr/bin:/bin TMPDIR="$WORK" "${INH31[@]}" "$K31/bin/fleet-gh-token.sh" "$@"; }
+
+# a. the helper: a token with . and - is returned; any other character is refused.
+reset31
+rc=0; OUT31="$(tok31 2>"$O31/err")" || rc=$?
+[[ $rc -eq 0 && "$OUT31" == "$GHT31" && ! -s "$O31/err" ]] || fail "31a: a token with . and - was not returned (exit $rc): $(cat "$O31/err")"
+OUT31=""
+for bad in 'ghs_a b' 'ghs_a/b' 'ghs_a+b' $'ghs_a\nb' 'ghs_a"b' 'ghs_a$b' "ghs_a'b" 'ghs_a:b' 'ghs_a=b'; do
+    reset31; printf '%s' "$bad" > "$O31/badtok"; echo "$O31/badtok" > "$R31/gh-tok-file"
+    rc=0; tok31 >"$O31/out" 2>"$O31/err" || rc=$?
+    { [[ $rc -eq 1 && ! -s "$O31/out" && "$(wc -l < "$O31/err" | tr -d ' ')" == 1 ]] && grep -q 'token with unexpected characters' "$O31/err" \
+        ; } || fail "31a: token $(printf '%q' "$bad") -> exit $rc, out '$(cat "$O31/out")', err '$(cat "$O31/err")'"
+done
+reset31; rm -f "$O31/badtok"
+{ [[ "$(grep -c '^app_id=' "$KIT_ROOT/bin/fleet-gh-token.conf")" == 1 ]] && grep -qx 'app_id=6161706' "$KIT_ROOT/bin/fleet-gh-token.conf" \
+    && grep -qx 'installation_id=191520082' "$KIT_ROOT/bin/fleet-gh-token.conf"; } || fail "31a: the committed config does not hold the lysten-fleet IDs"
+ok "31a: fleet-gh-token.sh returns a token with . and - (GitHub's current form); space, /, +, newline, quotes, \$, : and = are still refused with one line; the committed config holds app_id=6161706, installation_id=191520082"
+
+# b. --git-credential: answers only https + github.com; everything else is silent.
+cred31() {   # cred31 OP REQUEST — prints the helper's stdout into $O31/cred (never the token into a file: compared in memory)
+    local rc=0
+    CRED31="$(printf '%s' "$2" | tok31 --git-credential "$1" 2>"$O31/err")" || rc=$?
+    CRC31=$rc
+}
+WANT31="$(printf 'username=x-access-token\npassword=%s' "$GHT31")"
+for req in $'protocol=https\nhost=github.com\n\n' $'protocol=https\nhost=github.com\npath=lystening/repo31.git\n\n' \
+    $'capability[]=authtype\nprotocol=https\nhost=github.com\nwwwauth[]=Basic realm="GitHub"\n\n' $'protocol=https\nhost=github.com\n' \
+    $'protocol=https\nhost=github.com\n\nhost=evil.example\n'; do
+    reset31; cred31 get "$req"
+    [[ $CRC31 -eq 0 && "$CRED31" == "$WANT31" && ! -s "$O31/err" ]] || fail "31b: $(printf '%q' "$req") was not answered (exit $CRC31): $(cat "$O31/err")"
+done
+CRED31=""
+for req in $'protocol=https\nhost=gitlab.com\n\n' $'protocol=http\nhost=github.com\n\n' $'protocol=https\nhost=github.com:443\n\n' \
+    $'protocol=https\nhost=api.github.com\n\n' $'protocol=https\nhost=github.com.evil.example\n\n' $'protocol=ssh\nhost=github.com\n\n' \
+    $'protocol=https\nhost=github.com\npath=evil.example/lystening/x\n\n' $'protocol=https\nhost=github.com\npath=zburns12/agent-workflow.git\n\n' \
+    $'url=https://evil.example/\nprotocol=https\nhost=github.com\n\n' $'protocol=https\nhost=github.com\nhost=evil.example\n\n' \
+    $'protocol=https\nhost=evil.example\nhost=github.com\n\n' $'protocol=https\r\nhost=github.com\r\n\r\n' \
+    $'protocol=https\nhost=evil.example\n\nhost=github.com\n' $'protocol=https\nhost=github.com\nusername=zburns\n\n' \
+    $'protocol=https\nhost=github.com\npassword=x\n\n' $'host=github.com\n\n' $'protocol=https\n\n' '' $'garbage\n\n'; do
+    reset31; cred31 get "$req"
+    [[ $CRC31 -eq 0 && -z "$CRED31" && ! -e "$R31/security-calls" && ! -e "$R31/curl-argv" ]] \
+        || fail "31b: $(printf '%q' "$req") -> exit $CRC31, answered '${CRED31:+(something)}' or read the keychain"
+done
+# a NUL byte (bash strings cannot hold one: write the request with printf into the pipe directly)
+for nul in 'protocol=https\nhost=github.com\000.evil.example\n\n' 'protocol=https\nhost=evil.example\000\nhost=github.com\n\n' 'protocol=https\000\nhost=github.com\n\n'; do
+    reset31; rc=0
+    CRED31="$(printf "$nul" | tok31 --git-credential get 2>"$O31/err")" || rc=$?
+    [[ $rc -eq 0 && -z "$CRED31" && ! -e "$R31/security-calls" ]] || fail "31b: a request with a NUL byte was answered or read the keychain ($nul)"
+done
+for op in store erase list "" ; do
+    reset31; cred31 "$op" $'protocol=https\nhost=github.com\nusername=x-access-token\npassword=whatever\n\n'
+    [[ $CRC31 -eq 0 && -z "$CRED31" && ! -e "$R31/security-calls" ]] || fail "31b: operation '$op' printed something or read the keychain"
+done
+reset31; rc=0; CRED31="$(printf 'protocol=https\nhost=github.com\n\n' | tok31 --git-credential 2>/dev/null)" || rc=$?
+[[ $rc -eq 0 && -z "$CRED31" ]] || fail "31b: --git-credential without an operation answered"
+rc=0; tok31 --git-credential get extra </dev/null >"$O31/out" 2>&1 || rc=$?
+[[ $rc -eq 0 && ! -s "$O31/out" ]] || fail "31b: --git-credential with two operations answered"
+# xtrace from both directions in credential mode
+for mode in bashx shellopts; do
+    reset31; rc=0
+    if [[ "$mode" == bashx ]]; then
+        CRED31="$(printf 'protocol=https\nhost=github.com\n\n' | env -i HOME="$H31" PATH=/usr/bin:/bin /bin/bash -x "$K31/bin/fleet-gh-token.sh" --git-credential get 2>"$O31/err")" || rc=$?
+    else
+        CRED31="$(printf 'protocol=https\nhost=github.com\n\n' | env -i HOME="$H31" PATH=/usr/bin:/bin SHELLOPTS=xtrace "$K31/bin/fleet-gh-token.sh" --git-credential get 2>"$O31/err")" || rc=$?
+    fi
+    [[ $rc -eq 0 && "$CRED31" == "$WANT31" ]] || fail "31b: credential mode under $mode -> exit $rc"
+    if grep -qF -- "$GHT31" "$O31/err" || grep -qF -- "$KEY31" "$O31/err"; then fail "31b: credential mode under $mode traced a credential"; fi
+done
+CRED31="" WANT31=""
+no_child_leak31 "credential mode"; no_leak31 "credential mode"
+ok "31b: --git-credential get answers username=x-access-token + the token only for protocol https and host github.com (a path only under lystening/; lines after the blank line ignored as git does); other hosts, ports, protocols, a foreign path, url=, a repeated host, CR, NUL, a username or password, store, erase, an unknown or missing operation print nothing, exit 0 and never read the keychain; no trace under bash -x or SHELLOPTS=xtrace"
+
+# c. fleet-push.sh against local bare repos and the fake API.
+REPO31="$WORK/repo31"
+make_scratch_repo "$REPO31"
+git init -q --bare "$B31/repo31.git"
+git -C "$REPO31" push -q "$B31/repo31.git" main
+git -C "$REPO31" remote add origin https://github.com/lystening/repo31.git
+git -C "$REPO31" update-ref refs/remotes/origin/main main
+git -C "$REPO31" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+g31() { git -C "$REPO31" -c user.email=s@selftest -c user.name=s "$@"; }
+g31 checkout -q -b agent/selftest-p31 && echo p31 > "$REPO31/p31.txt" && g31 add p31.txt && g31 commit -qm p31
+g31 checkout -q -b agent/selftest-other31 && echo o31 > "$REPO31/o31.txt" && g31 add o31.txt && g31 commit -qm o31
+g31 checkout -q main
+cfgsum31() { { cat "$REPO31/.git/config"; cat "$REPO31/.git/config.worktree" 2>/dev/null || true; } | shasum; }
+CFG31="$(cfgsum31)"
+fp31() { env -i HOME="$H31" PATH=/usr/bin:/bin TMPDIR="$WORK" "${INH31[@]}" "$K31/bin/fleet-push.sh" "$@"; }
+barerefs31() { git -C "$B31/repo31.git" for-each-ref --format='%(refname) %(objectname)' | sort; }
+reset31
+rc=0; fp31 "$REPO31" agent/selftest-p31 >"$O31/out" 2>"$O31/err" || rc=$?
+P31="$(git -C "$REPO31" rev-parse agent/selftest-p31)"
+[[ $rc -eq 0 && ! -s "$O31/err" ]] || fail "31c: push -> exit $rc: $(cat "$O31/err") $(cat "$O31/out")"
+[[ "$(cat "$O31/out")" == "repo: lystening/repo31 (default branch main), branch agent/selftest-p31 at $P31
+push: agent/selftest-p31 created on lystening/repo31 at $P31" ]] || fail "31c: push output: $(cat "$O31/out")"
+[[ "$(barerefs31)" == "$(printf 'refs/heads/agent/selftest-p31 %s\nrefs/heads/main %s' "$P31" "$(git -C "$REPO31" rev-parse main)" | sort)" ]] \
+    || fail "31c: the bare repo holds more or less than the one branch: $(barerefs31)"
+python3 - "$R31/git-push-argv" "$REPO31" "$K31/bin/fleet-gh-token.sh" <<'PY' || fail "31c: push argv: $(cat "$R31/git-push-argv")"
+import json, sys
+lines = open(sys.argv[1]).read().splitlines()
+assert len(lines) == 1, lines
+a = json.loads(lines[0])
+assert a == ["-C", sys.argv[2], "-c", "credential.helper=", "-c", "credential.helper=%s --git-credential" % sys.argv[3],
+             "push", "--porcelain", "https://github.com/lystening/repo31.git",
+             "refs/heads/agent/selftest-p31:refs/heads/agent/selftest-p31"], a
+PY
+[[ "$(cat "$R31/git-cred")" == cred-ok ]] || fail "31c: git did not get the App token from the one helper on the command line"
+python3 - "$R31/child-env" <<'PY' || fail "31c: the push's environment"
+import json, sys
+envs = [json.loads(l) for l in open(sys.argv[1]) if l.startswith("{")]
+push = [e for e in envs if "GIT_CONFIG_GLOBAL" in e]
+assert push, "no push environment recorded"
+for e in push:
+    assert e.get("GIT_TERMINAL_PROMPT") == "0" and e.get("GIT_CONFIG_GLOBAL") == "/dev/null" and e.get("GIT_CONFIG_NOSYSTEM") == "1", e
+    assert not any(k in e for k in ("SSH_AUTH_SOCK", "GIT_ASKPASS", "GH_TOKEN", "GITHUB_TOKEN", "GIT_SSH_COMMAND")), e
+PY
+[[ "$(cfgsum31)" == "$CFG31" ]] || fail "31c: the repository's config changed"
+grep -q "^GET https://api.github.com/repos/lystening/repo31 auth=ok$" "$R31/gh-calls" || fail "31c: default-branch lookup: $(cat "$R31/gh-calls")"
+grep -q 'auth=BAD' "$R31/gh-calls" && fail "31c: an API call without the token header on stdin"
+reset31; rc=0; fp31 "$REPO31" agent/selftest-p31 >"$O31/out" 2>"$O31/err" || rc=$?
+[[ $rc -eq 0 ]] && grep -qx "push: agent/selftest-p31 already up to date on lystening/repo31" "$O31/out" || fail "31c: second push: $(cat "$O31/out" "$O31/err")"
+# non-fast-forward: refused, never forced
+g31 branch -q -f agent/selftest-p31 main && g31 checkout -q agent/selftest-p31 && echo nf > "$REPO31/nf.txt" && g31 add nf.txt && g31 commit -qm nf && g31 checkout -q main
+BEFORE31="$(barerefs31)"; reset31; rc=0; fp31 "$REPO31" agent/selftest-p31 >"$O31/out" 2>"$O31/err" || rc=$?
+{ [[ $rc -eq 1 && "$(barerefs31)" == "$BEFORE31" ]] && grep -q "git push to lystening/repo31 failed .*nothing was forced" "$O31/err"; } \
+    || fail "31c: a non-fast-forward push -> exit $rc, refs $(barerefs31): $(cat "$O31/err")"
+grep -q -- '--force\|"+refs' "$R31/git-push-argv" && fail "31c: a forced push was attempted"
+grep -q -- '--force\|+refs/' "$KIT_ROOT/bin/fleet-push.sh" && fail "31c: fleet-push.sh has a force path"
+[[ "$(cfgsum31)" == "$CFG31" ]] || fail "31c: the repository's config changed"
+ok "31c: fleet-push.sh pushes exactly refs/heads/<branch>:refs/heads/<branch> to https://github.com/lystening/<repo>.git (the bare repo gains that one branch), with credential.helper cleared and only fleet-gh-token.sh --git-credential (git got the App token), GIT_TERMINAL_PROMPT=0, no global/system config, no ssh; reports created / up to date; a non-fast-forward is refused and never forced; the repo's config is byte-for-byte unchanged"
+
+# d. refusals: before any push; config unchanged; nothing pushed.
+pref31() {   # pref31 NAME WANT-GREP REPO BRANCH [args...]
+    local name="$1" want="$2" before rc=0; shift 2
+    before="$(barerefs31)"; reset31
+    fp31 "$@" >"$O31/out" 2>"$O31/err" || rc=$?
+    { [[ $rc -eq 1 && ! -s "$O31/out" && "$(wc -l < "$O31/err" | tr -d ' ')" == 1 && "$(barerefs31)" == "$before" ]] && grep -q -- "$want" "$O31/err" \
+        ; } || fail "31d: $name -> exit $rc, out '$(cat "$O31/out")', err '$(cat "$O31/err")'"
+    [[ ! -e "$R31/git-push-argv" ]] || fail "31d: $name: a push ran"
+}
+pref31 "default branch name" "is not agent/" "$REPO31" main
+pref31 "non-agent branch" "is not agent/" "$REPO31" feature/x
+pref31 "agent/ without a slug" "is not agent/" "$REPO31" agent/selftest
+pref31 "upper case" "is not agent/" "$REPO31" agent/Selftest-x
+for b in 'agent/a-b;touch PWN31' 'agent/a-$(touch PWN31)' 'agent/a-`touch PWN31`' 'agent/a-b c' $'agent/a-b\nx' 'agent/a-b/../../main' 'agent/a-b*'; do
+    pref31 "branch $(printf '%q' "$b")" "is not agent/" "$REPO31" "$b"
+done
+[[ ! -e "$REPO31/PWN31" && ! -e "$WORK/PWN31" && ! -e "$H31/PWN31" ]] || fail "31d: a branch name was executed"
+pref31 "missing branch" "does not exist" "$REPO31" agent/selftest-nope31
+[[ ! -e "$R31/curl-argv" && ! -e "$R31/security-calls" ]] || fail "31d: the token was minted before the branch checks"
+g31 worktree add -q "$WORK/wt31" agent/selftest-other31
+pref31 "linked worktree" "is a linked worktree" "$WORK/wt31" agent/selftest-other31
+mkdir -p "$REPO31/sub31"; pref31 "not the top of the tree" "is not the top" "$REPO31/sub31" agent/selftest-p31
+g31 worktree remove --force "$WORK/wt31"
+CFG31="$(cfgsum31)"
+for u in https://github.com/zburns12/agent-workflow.git https://github.com/Lystening/repo31.git git@github.com:zburns12/agent-workflow.git; do
+    g31 remote set-url origin "$u"
+    pref31 "origin $u" "the fleet GitHub App is not installed there; use the documented manual push" "$REPO31" agent/selftest-p31
+done
+for u in git@gh-work:lystening/repo31.git https://gitlab.com/lystening/repo31.git https://github.com.evil.example/lystening/repo31.git \
+    'https://x@github.com/lystening/repo31.git' https://github.com/lystening/repo31.git/extra "$B31/repo31.git" ssh://git@github.com:22/lystening/repo31.git; do
+    g31 remote set-url origin "$u"
+    pref31 "origin $u" "is not a github.com URL this script can map" "$REPO31" agent/selftest-p31
+done
+g31 remote set-url origin https://github.com/lystening/repo31.git
+g31 config remote.origin.pushurl git@github.com:lystening/repo31.git
+pref31 "pushurl" "origin sets a pushurl" "$REPO31" agent/selftest-p31
+g31 config --unset remote.origin.pushurl
+g31 config url.git@github.com:.insteadOf https://github.com/
+pref31 "insteadOf" "rewrites URLs" "$REPO31" agent/selftest-p31
+g31 config --unset url.git@github.com:.insteadOf
+g31 config --add remote.origin.url https://github.com/lystening/other31.git
+pref31 "two origin URLs" "origin has 2 URLs" "$REPO31" agent/selftest-p31
+g31 config --unset-all remote.origin.url && g31 config remote.origin.url https://github.com/lystening/repo31.git
+BEFORE31="$(barerefs31)"; reset31; echo agent/selftest-p31 > "$R31/gh-default"
+rc=0; fp31 "$REPO31" agent/selftest-p31 >"$O31/out" 2>"$O31/err" || rc=$?
+{ [[ $rc -eq 1 && "$(barerefs31)" == "$BEFORE31" && ! -e "$R31/git-push-argv" ]] && grep -q "is the repository's default branch" "$O31/err"; } \
+    || fail "31d: the API's default branch -> exit $rc: $(cat "$O31/err")"
+g31 symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/agent/selftest-p31
+pref31 "local origin/HEAD is the branch" "is the repository's default branch" "$REPO31" agent/selftest-p31
+g31 symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+# an ssh origin that maps is pushed over https all the same
+g31 remote set-url origin git@github.com:lystening/repo31.git
+g31 branch -q -f agent/selftest-p31 "$P31"
+reset31; rc=0; fp31 "$REPO31" agent/selftest-p31 >"$O31/out" 2>"$O31/err" || rc=$?
+{ [[ $rc -eq 0 ]] && grep -q '"https://github.com/lystening/repo31.git"' "$R31/git-push-argv"; } || fail "31d: a mappable ssh origin -> exit $rc: $(cat "$O31/err")"
+g31 remote set-url origin https://github.com/lystening/repo31.git
+CFG31="$(cfgsum31)"
+ok "31d: fleet-push.sh refuses, one line, nothing pushed: main, a non-agent/ or upper-case branch, shell metacharacters (never executed), a missing branch (no token minted), a linked worktree, a non-top path, a non-lystening owner (the manual-push pointer), an origin it cannot map (ssh alias, other host, userinfo, a path, a port), a pushurl, an insteadOf rewrite, two origin URLs, the default branch (the API's or origin/HEAD); a mappable ssh origin is pushed over https"
+
+# e. --draft-pr: the JSON arrives intact, an open pull request is not duplicated.
+TITLE31=$'Fix "quotes" `ticks` $(touch PWN31) \'single\' \\ back\nline two'
+printf 'Body with "quotes", `ticks`, $(touch PWN31), ${HOME} and\nnewlines\n\ttabs \\ backslash\n' > "$O31/body"
+reset31; rc=0; fp31 "$REPO31" agent/selftest-p31 --draft-pr --title "$TITLE31" --body-file "$O31/body" >"$O31/out" 2>"$O31/err" || rc=$?
+[[ $rc -eq 0 ]] || fail "31e: draft PR -> exit $rc: $(cat "$O31/err")"
+grep -qx "pull request: created draft https://github.com/lystening/repo31/pull/8" "$O31/out" || fail "31e: draft PR output: $(cat "$O31/out")"
+python3 - "$R31/pr-post.json" "$TITLE31" "$O31/body" <<'PY' || fail "31e: the pull request JSON: $(cat "$R31/pr-post.json")"
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d == {"title": sys.argv[2], "body": open(sys.argv[3]).read(), "head": "agent/selftest-p31", "base": "main", "draft": True}, d
+PY
+[[ ! -e "$REPO31/PWN31" && ! -e "$WORK/PWN31" && ! -e "$H31/PWN31" && ! -e "$K31/PWN31" ]] || fail "31e: the title or body was executed"
+grep -q "^POST https://api.github.com/repos/lystening/repo31/pulls auth=ok$" "$R31/gh-calls" || fail "31e: no POST with the token header: $(cat "$R31/gh-calls")"
+reset31; echo 1 > "$R31/pr-exists"; rc=0
+fp31 "$REPO31" agent/selftest-p31 --draft-pr --title t --body-file "$O31/body" >"$O31/out" 2>"$O31/err" || rc=$?
+{ [[ $rc -eq 0 ]] && grep -qx "pull request: exists https://github.com/lystening/repo31/pull/7 (nothing created)" "$O31/out" && ! grep -q '^POST' "$R31/gh-calls"; } \
+    || fail "31e: an open pull request -> exit $rc: $(cat "$O31/out" "$O31/err")"
+for args in "--draft-pr --title t" "--draft-pr --body-file $O31/body" "--title t --body-file $O31/body" "--draft-pr --title t --body-file $O31/nope"; do
+    reset31; rc=0
+    # shellcheck disable=SC2086
+    fp31 "$REPO31" agent/selftest-p31 $args >"$O31/out" 2>&1 || rc=$?
+    [[ $rc -ne 0 && ! -e "$R31/git-push-argv" ]] || fail "31e: '$args' was accepted"
+done
+[[ "$(cfgsum31)" == "$CFG31" ]] || fail "31e: the repository's config changed"
+ok "31e: --draft-pr creates a draft against the API's default branch with title and body (quotes, newlines, backticks, \$(), backslashes) intact as JSON and never executed; an open pull request is reported, not duplicated; a draft without a title or a body file, or a title without --draft-pr, is refused before any push"
+
+# f. secret hygiene for the push: xtrace, inherited variables, files.
+for mode in bashx shellopts; do
+    reset31; rc=0
+    if [[ "$mode" == bashx ]]; then env -i HOME="$H31" PATH=/usr/bin:/bin "${INH31[@]}" /bin/bash -x "$K31/bin/fleet-push.sh" "$REPO31" agent/selftest-p31 --draft-pr --title t --body-file "$O31/body" >"$O31/out" 2>"$O31/err" || rc=$?
+    else env -i HOME="$H31" PATH=/usr/bin:/bin "${INH31[@]}" SHELLOPTS=xtrace "$K31/bin/fleet-push.sh" "$REPO31" agent/selftest-p31 --draft-pr --title t --body-file "$O31/body" >"$O31/out" 2>"$O31/err" || rc=$?; fi
+    [[ $rc -eq 0 ]] || fail "31f: push under $mode -> exit $rc: $(cat "$O31/err")"
+    if grep -qF -- "$GHT31" "$O31/out" "$O31/err" || grep -qF -- "$KEY31" "$O31/out" "$O31/err"; then fail "31f: push under $mode printed a credential"; fi
+    no_child_leak31 "push ($mode)"
+done
+no_leak31 "push"
+ok "31f: fleet-push.sh: the App token and key are in no child's arguments, environment or ps, no file, no output and no xtrace (bash -x, SHELLOPTS=xtrace); inherited TOKEN / SECRET / KEY / JWT / RESP exports do not leak"
+
+# g. fleet-linear.sh with fake security and curl.
+L31="$WORK/linlog31/state/writes.log"
+fl31() { env -i HOME="$H31" PATH=/usr/bin:/bin TMPDIR="$WORK" FLEET_LINEAR_LOG="$L31" "${INH31[@]}" "$K31/bin/fleet-linear.sh" "$@"; }
+lincalls31() { tr '\n' '|' < "$R31/lin-calls" 2>/dev/null; }
+reset31; rc=0; fl31 whoami >"$O31/out" 2>"$O31/err" || rc=$?
+{ [[ $rc -eq 0 && ! -s "$O31/err" ]] && [[ "$(cat "$O31/out")" == "identity: Lysten Engineering Agent (app: yes)" ]]; } || fail "31g: whoami -> exit $rc: $(cat "$O31/out" "$O31/err")"
+[[ "$(cat "$R31/security-calls")" == "find-generic-password -s fleet-linear-engineering -w" ]] || fail "31g: keychain lookup: $(cat "$R31/security-calls")"
+[[ "$(lincalls31)" == "token secret=ok|graphql auth=ok|revoke token=ok|" ]] || fail "31g: whoami calls: $(lincalls31)"
+# Addendum 1 point 1: exactly one token request per invocation (whoami 1 here; comment and state below; refusals 0 in 31h).
+tokreq31() { if [[ -f "$R31/lin-calls" ]]; then grep -c '^token ' "$R31/lin-calls" || true; else echo 0; fi; }
+[[ "$(tokreq31)" == 1 ]] || fail "31g: whoami minted $(tokreq31) tokens"
+python3 - "$R31/curl-argv" <<'PY' || fail "31g: token request argv: $(head -1 "$R31/curl-argv")"
+import json, sys
+a = json.loads(open(sys.argv[1]).readline())
+assert a == ["-q", "-sS", "--max-time", "30", "-w", "\\n%{http_code}", "-X", "POST", "--data-urlencode", "grant_type=client_credentials",
+             "--data-urlencode", "client_id=b3cdee7d641d13a78bfdf4aceb888ccf", "--data-urlencode", "scope=read,issues:create,comments:create",
+             "--data-urlencode", "client_secret@-", "https://api.linear.app/oauth/token"], a
+r = [json.loads(l) for l in open(sys.argv[1])][-1]
+assert r[-1] == "https://api.linear.app/oauth/revoke" and "token@-" in r, r
+PY
+[[ ! -e "$L31" ]] || fail "31g: whoami wrote the write log"
+printf 'Verified: gates green.\nQuotes "x", `ticks`, $(touch PWN31), \\ and\n\nblank lines.\n' > "$O31/cbody"
+reset31; rc=0; fl31 comment LYS-31 --harness claude --body-file "$O31/cbody" >"$O31/out" 2>"$O31/err" || rc=$?
+{ [[ $rc -eq 0 && ! -s "$O31/err" ]] && [[ "$(cat "$O31/out")" == "comment: LYS-31 https://linear.app/lysten/issue/LYS-31/x#comment-c31" ]]; } || fail "31g: comment -> exit $rc: $(cat "$O31/out" "$O31/err")"
+[[ "$(lincalls31)" == "token secret=ok|graphql auth=ok|graphql auth=ok|revoke token=ok|" ]] || fail "31g: comment calls: $(lincalls31)"
+[[ "$(tokreq31)" == 1 ]] || fail "31g: comment minted $(tokreq31) tokens for its two requests"
+python3 - "$R31/gql-1.json" "$R31/gql-2.json" "$O31/cbody" <<'PY' || fail "31g: comment GraphQL: $(cat "$R31"/gql-*.json)"
+import json, sys
+q1, q2 = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+body = open(sys.argv[3]).read()
+assert q1["variables"] == {"id": "LYS-31"} and "LYS-31" not in q1["query"], q1
+assert q2["variables"] == {"input": {"issueId": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "body": "Engineering agent (claude orchestrator):\n\n" + body}}, q2
+assert "touch" not in q2["query"] and "Verified" not in q2["query"], q2["query"]
+PY
+[[ ! -e "$O31/PWN31" && ! -e "$WORK/PWN31" && ! -e "$H31/PWN31" ]] || fail "31g: the comment body was executed"
+reset31; rc=0; fl31 comment LYS-31 --body-file "$O31/cbody" --harness pi >"$O31/out" 2>"$O31/err" || rc=$?
+{ [[ $rc -eq 0 ]] && python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["variables"]["input"]["body"].startswith("Engineering agent (pi orchestrator):\n\n")' "$R31/gql-2.json"; } \
+    || fail "31g: pi comment -> exit $rc: $(cat "$O31/err")"
+for st in "In Progress" "In Review" "Merged"; do
+    reset31; rc=0; fl31 state LYS-31 "$st" >"$O31/out" 2>"$O31/err" || rc=$?
+    { [[ $rc -eq 0 && ! -s "$O31/err" ]] && [[ "$(cat "$O31/out")" == "state: LYS-31 -> $st" ]] && [[ "$(lincalls31)" == "token secret=ok|graphql auth=ok|graphql auth=ok|revoke token=ok|" ]]; } \
+        || fail "31g: state $st -> exit $rc: $(cat "$O31/out" "$O31/err") calls $(lincalls31)"
+    [[ "$(tokreq31)" == 1 ]] || fail "31g: state $st minted $(tokreq31) tokens for its two requests"
+    python3 - "$R31/gql-2.json" "$st" <<'PY' || fail "31g: state GraphQL: $(cat "$R31/gql-2.json")"
+import json, sys
+q = json.load(open(sys.argv[1]))
+S = {"In Progress": "11111111-1111-4111-8111-111111111111", "In Review": "22222222-2222-4222-8222-222222222222", "Merged": "33333333-3333-4333-8333-333333333333"}
+assert q["variables"] == {"id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "stateId": S[sys.argv[2]]}, q
+assert "issueUpdate" in q["query"] and sys.argv[2] not in q["query"], q
+PY
+done
+# the write log: one line per write, 5 tab-separated fields, private, no body
+[[ "$(stat -f '%Lp' "${L31%/*}")|$(stat -f '%Lp' "$L31")" == "700|600" ]] || fail "31g: log permissions: $(stat -f '%Lp' "${L31%/*}") $(stat -f '%Lp' "$L31")"
+python3 - "$L31" <<'PY' || fail "31g: write log: $(cat "$L31")"
+import re, sys
+lines = open(sys.argv[1]).read().splitlines()
+want = [("comment", "LYS-31", "claude", "ok"), ("comment", "LYS-31", "pi", "ok"), ("state", "LYS-31", "-", "ok"), ("state", "LYS-31", "-", "ok"), ("state", "LYS-31", "-", "ok")]
+assert len(lines) == len(want), lines
+for l, w in zip(lines, want):
+    f = l.split("\t")
+    assert len(f) == 5 and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", f[0]) and tuple(f[1:]) == w, l
+PY
+grep -q 'Verified\|quotes\|ticks' "$L31" && fail "31g: the write log holds the comment body"
+ok "31g: fleet-linear.sh whoami / comment (claude and pi prefixes; body with quotes, backticks, \$() and blank lines sent as a GraphQL variable, never in the query, never executed) / state In Progress / In Review / Merged (state id resolved in the issue's team) against the fake API; each run mints one token (client_credentials, the fixed scopes, client_secret@- on stdin), uses it as a header on stdin and revokes it; writes are logged (0700/0600, time, command, issue, harness, result, no body)"
+
+# h. refusals before the token is minted (and before the keychain where the spec says so).
+lref31() {   # lref31 NAME WANT-GREP WANT-RC ARGS... — refused before the keychain is read
+    local name="$1" want="$2" wrc="$3" rc=0; shift 3
+    reset31
+    fl31 "$@" >"$O31/out" 2>"$O31/err" || rc=$?
+    { [[ $rc -eq $wrc && ! -s "$O31/out" ]] && grep -q -- "$want" "$O31/err" && [[ ! -e "$R31/security-calls" && ! -e "$R31/curl-argv" ]] \
+        ; } || fail "31h: $name -> exit $rc, out '$(cat "$O31/out")', err '$(cat "$O31/err")', keychain $([[ -e "$R31/security-calls" ]] && echo read || echo untouched)"
+    [[ "$(tokreq31)" == 0 ]] || fail "31h: $name minted a token"
+}
+for st in Done Canceled Backlog Todo Duplicate; do lref31 "state $st" "is a human decision" 1 state LYS-31 "$st"; done
+for st in "Foo" "done" "In progress" "Merged " ""; do lref31 "state '$st'" "unknown state" 1 state LYS-31 "$st"; done
+for id in lys-31 LYS-31x 'LYS-31;x' LYS-12345678 L-1 'LYS-$(id)' $'LYS-31\n' ""; do
+    lref31 "issue $(printf '%q' "$id")" "issue id is not like LYS-123" 1 state "$id" Merged
+    lref31 "comment issue $(printf '%q' "$id")" "issue id is not like LYS-123" 1 comment "$id" --harness claude --body-file "$O31/cbody"
+done
+lref31 "missing body file" "body file is missing" 1 comment LYS-31 --harness claude --body-file "$O31/nope"
+lref31 "no body file" "needs --body-file" 1 comment LYS-31 --harness claude
+printf ' \n\t\n' > "$O31/empty"; lref31 "blank body" "body file is empty" 1 comment LYS-31 --harness claude --body-file "$O31/empty"
+: > "$O31/empty"; lref31 "empty body" "body file is empty" 1 comment LYS-31 --harness claude --body-file "$O31/empty"
+lref31 "missing harness" "needs --harness" 1 comment LYS-31 --body-file "$O31/cbody"
+lref31 "unknown harness" "unknown harness" 1 comment LYS-31 --harness codex --body-file "$O31/cbody"
+lref31 "harness with a newline" "unknown harness" 1 comment LYS-31 --harness $'claude\n' --body-file "$O31/cbody"
+lref31 "no command" "no command" 2
+lref31 "unknown command" "unknown command" 2 merge LYS-31
+lref31 "whoami with an argument" "takes no arguments" 2 whoami x
+lref31 "state with three arguments" "state needs" 2 state LYS-31 In Review
+cp "$K31/bin/fleet-linear.conf" "$O31/lconf.keep"
+for sc in "read,write" "read,issues:create" "read,issues:create,comments:create,admin" "read, issues:create, comments:create" "comments:create,issues:create,read" ""; do
+    printf 'client_id=b3cdee7d641d13a78bfdf4aceb888ccf\nscopes=%s\n' "$sc" > "$K31/bin/fleet-linear.conf"
+    lref31 "scopes '$sc'" "must be exactly read,issues:create,comments:create" 1 whoami
+done
+printf 'client_id=nothex\nscopes=read,issues:create,comments:create\n' > "$K31/bin/fleet-linear.conf"; lref31 "bad client_id" "client_id .* is missing or not 32 hex" 1 whoami
+rm -f "$K31/bin/fleet-linear.conf"; lref31 "no config" "config file .* is missing" 1 whoami
+cp "$O31/lconf.keep" "$K31/bin/fleet-linear.conf"
+{ [[ "$(grep -c '^scopes=' "$KIT_ROOT/bin/fleet-linear.conf")" == 1 ]] && grep -qx 'scopes=read,issues:create,comments:create' "$KIT_ROOT/bin/fleet-linear.conf" \
+    && grep -qx 'client_id=b3cdee7d641d13a78bfdf4aceb888ccf' "$KIT_ROOT/bin/fleet-linear.conf"; } || fail "31h: the committed fleet-linear.conf"
+ok "31h: fleet-linear.sh refuses before the keychain and before any token: Done, Canceled, Backlog, Todo, Duplicate (human decisions) and any other state name; a bad issue id; a missing, absent or empty body file; a missing or unknown --harness; usage errors; a scope list other than exactly read,issues:create,comments:create; a bad client_id or no config"
+
+# i. API failures after the mint: one line, non-zero, token revoked; no token -> nothing to revoke.
+for m in gqlerror nojson http500 down; do
+    for cmd in whoami state comment; do
+        reset31; echo "$m" > "$R31/lin-gql"; rc=0
+        case "$cmd" in
+            whoami) fl31 whoami ;;
+            state) fl31 state LYS-31 Merged ;;
+            comment) fl31 comment LYS-31 --harness claude --body-file "$O31/cbody" ;;
+        esac >"$O31/out" 2>"$O31/err" || rc=$?
+        { [[ $rc -eq 1 && ! -s "$O31/out" && "$(wc -l < "$O31/err" | tr -d ' ')" == 1 ]] && grep -q '^fleet-linear: ' "$O31/err" \
+            && [[ "$(lincalls31)" == *"|revoke token=ok|" ]]; } || fail "31i: $cmd with API $m -> exit $rc, err '$(cat "$O31/err")', calls $(lincalls31)"
+        if LC_ALL=C grep -q $'\x1b' "$O31/err"; then fail "31i: a control character from the API reached the terminal"; fi
+    done
+done
+reset31; echo gqlerror > "$R31/lin-gql"; fl31 whoami >/dev/null 2>"$O31/err" || true
+grep -q 'GraphQL error: Entity not found' "$O31/err" || fail "31i: GraphQL message not relayed: $(cat "$O31/err")"
+# Addendum 1 point 3: issuance failures, one classified line each, no retry, nothing written.
+for mm in "none|rejected by Linear (client or scope) (HTTP 401, error invalid_client)" "429|rate-limited (HTTP 429, error rate_limited31m)" \
+    "toklimit|rate-limited (HTTP 400, error token_limit_exceeded)" "scope|rejected by Linear (client or scope) (HTTP 400, error invalid_scope)" \
+    "403|rejected by Linear (client or scope) (HTTP 403, error access_denied)" "nojson|the answer is not JSON (HTTP 502)" \
+    "noaccess|no access token in the answer (HTTP 200)"; do
+    for cmd in whoami state comment; do
+        reset31; echo "${mm%%|*}" > "$R31/lin-mint"; rc=0
+        case "$cmd" in
+            whoami) fl31 whoami ;;
+            state) fl31 state LYS-31 Merged ;;
+            comment) fl31 comment LYS-31 --harness claude --body-file "$O31/cbody" ;;
+        esac >"$O31/out" 2>"$O31/err" || rc=$?
+        { [[ $rc -eq 1 && ! -s "$O31/out" && "$(lincalls31)" == "token secret=ok|" ]] \
+            && [[ "$(cat "$O31/err")" == "fleet-linear: token request failed: ${mm#*|}; not retried" ]]; } \
+            || fail "31i: mint ${mm%%|*} on $cmd -> exit $rc, err '$(cat "$O31/err")', calls $(lincalls31)"
+    done
+done
+# Addendum 1 point 4: an authentication error after the mint stops; no re-mint; one revoke.
+for m in http401 gqlauth; do
+    for cmd in whoami state comment; do
+        reset31; echo "$m" > "$R31/lin-gql"; rc=0
+        case "$cmd" in
+            whoami) fl31 whoami ;;
+            state) fl31 state LYS-31 Merged ;;
+            comment) fl31 comment LYS-31 --harness claude --body-file "$O31/cbody" ;;
+        esac >"$O31/out" 2>"$O31/err" || rc=$?
+        { [[ $rc -eq 1 && ! -s "$O31/out" && "$(wc -l < "$O31/err" | tr -d ' ')" == 1 && "$(lincalls31)" == "token secret=ok|graphql auth=ok|revoke token=ok|" ]] \
+            && grep -q '^fleet-linear: Linear rejected the token (authentication error, HTTP [0-9]*); not re-minted$' "$O31/err"; } \
+            || fail "31i: $m on $cmd -> exit $rc, err '$(cat "$O31/err")', calls $(lincalls31)"
+    done
+done
+reset31; mv "$S31/fleet-linear-engineering" "$S31/away"; rc=0; fl31 whoami >"$O31/out" 2>"$O31/err" || rc=$?
+{ [[ $rc -eq 1 && ! -e "$R31/curl-argv" ]] && grep -q 'keychain item fleet-linear-engineering is missing' "$O31/err"; } || fail "31i: missing keychain item -> exit $rc: $(cat "$O31/err")"
+mv "$S31/away" "$S31/fleet-linear-engineering"
+reset31; echo 500 > "$R31/lin-revoke"; rc=0; fl31 state LYS-31 Merged >"$O31/out" 2>"$O31/err" || rc=$?
+{ [[ $rc -eq 0 && "$(cat "$O31/out")" == "state: LYS-31 -> Merged" && "$(wc -l < "$O31/err" | tr -d ' ')" == 1 && "$(grep -c '^revoke' "$R31/lin-calls")" == 1 ]] && grep -q 'revoking the token failed (HTTP 500)' "$O31/err"; } \
+    || fail "31i: failed revoke -> exit $rc, err '$(cat "$O31/err")'"
+reset31; echo 500 > "$R31/lin-revoke"; echo gqlerror > "$R31/lin-gql"; rc=0; fl31 state LYS-31 Merged >"$O31/out" 2>"$O31/err" || rc=$?
+[[ $rc -eq 1 && "$(wc -l < "$O31/err" | tr -d ' ')" == 2 ]] || fail "31i: API error + failed revoke -> exit $rc: $(cat "$O31/err")"
+tail -1 "$L31" | grep -q $'\tstate\tLYS-31\t-\tfailed(exit 1)$' || fail "31i: a failed write is not logged: $(tail -1 "$L31")"
+ok "31i: GraphQL errors, non-JSON, HTTP 500 and an unreachable API each give one fleet-linear: line (control characters removed) and exit 1, and the token is still revoked; mint failures (429, token limit, invalid_client 401, invalid_scope, 403, not JSON, no access_token) are one classified line naming at most a sanitized error code, exit 1, one token request, no retry, no GraphQL call, nothing to revoke; a 401 or GraphQL authentication error after the mint stops with one line, no re-mint, one revoke; a failed revoke is one line, tried once, and leaves the exit status alone; failed writes are logged"
+
+# j. secret hygiene for fleet-linear.sh: xtrace, inherited variables, files, ps.
+for mode in bashx shellopts; do
+    reset31; rc=0
+    if [[ "$mode" == bashx ]]; then env -i HOME="$H31" PATH=/usr/bin:/bin FLEET_LINEAR_LOG="$L31" "${INH31[@]}" /bin/bash -x "$K31/bin/fleet-linear.sh" comment LYS-31 --harness claude --body-file "$O31/cbody" >"$O31/out" 2>"$O31/err" || rc=$?
+    else env -i HOME="$H31" PATH=/usr/bin:/bin FLEET_LINEAR_LOG="$L31" "${INH31[@]}" SHELLOPTS=xtrace "$K31/bin/fleet-linear.sh" comment LYS-31 --harness claude --body-file "$O31/cbody" >"$O31/out" 2>"$O31/err" || rc=$?; fi
+    [[ $rc -eq 0 && "$(lincalls31)" == *"|revoke token=ok|" ]] || fail "31j: comment under $mode -> exit $rc: $(cat "$O31/err")"
+    if grep -qF -- "$LSEC31" "$O31/out" "$O31/err" || grep -qF -- "$LTOK31" "$O31/out" "$O31/err"; then fail "31j: $mode printed a credential"; fi
+    no_child_leak31 "linear ($mode)"
+done
+reset31; rc=0; fl31 whoami >/dev/null 2>&1 || rc=$?; no_child_leak31 "linear whoami"
+no_leak31 "linear"
+python3 - "$R31/child-env" <<'PY' || fail "31j: a child's environment is not the minimal one"
+import json, sys
+for l in open(sys.argv[1]):
+    if l.startswith("{"):
+        e = json.loads(l)
+        # the fakes run under /usr/bin/python3, whose Xcode shim adds the SDK names
+        assert set(e) <= {"PATH", "HOME", "GIT_TERMINAL_PROMPT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "PWD", "SHLVL", "_",
+                          "__CF_USER_TEXT_ENCODING", "LC_CTYPE", "CPATH", "LIBRARY_PATH", "MANPATH", "SDKROOT"}, sorted(e)
+PY
+ok "31j: fleet-linear.sh: the client secret and the Linear token are in no child's arguments, environment (env -i: PATH and HOME only) or ps, no file, no output and no xtrace; inherited SECRET / TOKEN exports do not leak"
+
+# k. closeout.sh: lysten-fleet[bot] is refused; a login that only matches it as a pattern is not.
+grep -qx 'lysten-fleet\[bot\]' "$KIT_ROOT/bin/fleet-agent-identities.txt" || fail "31k: lysten-fleet[bot] is not in fleet-agent-identities.txt"
+cp "$KIT_ROOT/bin/fleet-agent-identities.txt" "$SB29/bin/"
+for by in 'lysten-fleet[bot]' 'Lysten-Fleet[bot]' 'app/lysten-fleet' 'other-app[bot]'; do
+    slug="r31$(printf '%s' "$by" | shasum | cut -c1-6)"
+    wt29 "$slug"; rec29 "$slug" in-review not-required internal
+    HK31="$(tip29 "$slug")"
+    g29 "$REPO29" merge -q --squash "agent/selftest-$slug" >/dev/null && g29 "$REPO29" commit -qm "squash $slug"; push29
+    pr29 "$slug" MERGED false "$HK31" "$(git -C "$REPO29" rev-parse main)" "$by"
+    rc=0; co29 -- "$slug" > "$R29/co.out" 2>&1 || rc=$?
+    [[ $rc -eq 4 ]] && grep -q "^REFUSED: .*merging account .* is \(an agent identity\|a bot, not a person\)" "$R29/co.out" \
+        || fail "31k: a merge by $by -> exit $rc: $(cat "$R29/co.out")"
+    [[ -d "$WR29/selftest/$slug" ]] || fail "31k: $by: the worktree was removed"
+    grep -q "^limit: the orchestrator session can still reach Zach's own gh login" "$R29/co.out" || fail "31k: limit line: $(cat "$R29/co.out")"
+done
+for by in 'lysten-fleetXbotY' 'lysten-fleetb' 'lysten-fleeto'; do
+    slug="r31$(printf '%s' "$by" | shasum | cut -c1-6)"
+    wt29 "$slug"; rec29 "$slug" in-review not-required internal
+    HK31="$(tip29 "$slug")"
+    g29 "$REPO29" merge -q --squash "agent/selftest-$slug" >/dev/null && g29 "$REPO29" commit -qm "squash $slug"; push29
+    pr29 "$slug" MERGED false "$HK31" "$(git -C "$REPO29" rev-parse main)" "$by"
+    rc=0; co29 -- "$slug" > "$R29/co.out" 2>&1 || rc=$?
+    { [[ $rc -eq 0 ]] && grep -q "merged by $by at" "$R29/co.out" && ! grep -q 'agent identity' "$R29/co.out"; } \
+        || fail "31k: $by (a pattern match of lysten-fleet[bot], not the login) -> exit $rc: $(cat "$R29/co.out")"
+done
+# the exact refusal for the App's login
+slug=r31exact; wt29 "$slug"; rec29 "$slug" in-review not-required internal; HK31="$(tip29 "$slug")"
+g29 "$REPO29" merge -q --squash "agent/selftest-$slug" >/dev/null && g29 "$REPO29" commit -qm "squash $slug"; push29
+pr29 "$slug" MERGED false "$HK31" "$(git -C "$REPO29" rev-parse main)" 'lysten-fleet[bot]'
+rc=0; co29 -- "$slug" > "$R29/co.out" 2>&1 || rc=$?
+refused29 "lysten-fleet[bot]" "$slug" $rc "$R29/co.out" 'merging account lysten-fleet\[bot\] is an agent identity'
+ok "31k: closeout.sh refuses a pull request merged by lysten-fleet[bot] (any case), app/lysten-fleet or any other [bot] login, still printing the limit line; lysten-fleetXbotY, lysten-fleetb and lysten-fleeto (glob / regex matches of the entry) are people's logins, compared literally"
+
+# l. the documents.
+if [[ -f "$KIT_ROOT/README.md" ]]; then
+    tr -s ' \n' '  ' < "$KIT_ROOT/README.md" > "$O31/doc"
+    { grep -q 'fleet-push.sh' "$O31/doc" && grep -q 'fleet-linear.sh' "$O31/doc" && grep -q -- '--git-credential' "$O31/doc" && ! grep -q 'NOT live until the App exists' "$O31/doc"; } \
+        || fail "31l: README lacks the fleet-push.sh / fleet-linear.sh / --git-credential entries or still says the helper is not live"
+fi
+tr -s ' \n' '  ' < "$KIT_ROOT/orchestrator/AGENTS.md" > "$O31/doc"
+{ grep -q '## Identities and approval provenance' "$KIT_ROOT/orchestrator/AGENTS.md" && grep -q 'fleet-linear-engineering' "$O31/doc" \
+    && grep -q 'fleet-linear-intake-read' "$O31/doc" && grep -q 'fleet-github-app-key' "$O31/doc" && grep -q 'Lysten Business Agent' "$O31/doc" \
+    && grep -qi 'merge is not delivery' "$O31/doc" && grep -q 'bin/fleet-push.sh' "$O31/doc" && grep -q 'bin/fleet-linear.sh' "$O31/doc"; } \
+    || fail "31l: orchestrator/AGENTS.md lacks the identities section (identity table, credential table, merge is not delivery, the two scripts)"
+# (section 14's nested run copies orchestrator/AGENTS.md but not linear-intake.md or README.md)
+if [[ -f "$KIT_ROOT/orchestrator/linear-intake.md" ]]; then
+tr -s ' \n' '  ' < "$KIT_ROOT/orchestrator/linear-intake.md" > "$O31/doc"
+{ grep -q '| Merged |' "$KIT_ROOT/orchestrator/linear-intake.md" && grep -q 'bin/fleet-linear.sh' "$O31/doc" && grep -qi 'delivered, moved by a human' "$O31/doc"; } \
+    || fail "31l: orchestrator/linear-intake.md lacks Merged / Done-is-delivered / fleet-linear.sh"
+fi
+tr -s ' \n' '  ' < "$KIT_ROOT/skills/dispatch/SKILL.md" > "$O31/doc"
+{ grep -q 'bin/fleet-push.sh' "$O31/doc" && grep -q 'bin/fleet-linear.sh' "$O31/doc" && ! grep -q 'NOT live until the App exists' "$O31/doc" \
+    && grep -q 'Merged' "$O31/doc"; } || fail "31l: skills/dispatch/SKILL.md lacks fleet-push.sh / fleet-linear.sh / Merged or still says NOT live"
+grep -q 'disabled: the item holds an OAuth client secret, not an API key; Pi reaches Linear only through kit scripts' "$KIT_ROOT/bin/pi-orchestrator.sh" \
+    || fail "31l: the pi-orchestrator linear-engineering row reason"
+ok "31l: README, orchestrator/AGENTS.md (identities and approval provenance), linear-intake.md (Merged; Done = delivered by a human), the dispatch skill (fleet-push.sh, fleet-linear.sh, Merged) and the Pi row's reason are updated"
+
+echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection, task ledger, push restrictions, reconcile + host-verified close-out, completion watch, bounded retry, agent identities) verified" >&2
