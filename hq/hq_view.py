@@ -316,13 +316,36 @@ class RawKeys(object):
 
     def drain(self):
         """Drop keys typed before the frame now on screen was drawn: a key means the row it
-        was pressed against, and during a slow refresh the rows may have changed places."""
-        if self.fd is not None:
-            import termios
-            try:
-                termios.tcflush(self.fd, termios.TCIFLUSH)
-            except termios.error:
-                pass
+        was pressed against, and during a slow refresh the rows may have changed places.
+        The dropped bytes are read (not flushed blind) and followed with the escape grammar,
+        so a sequence cut in two by the redraw is dropped whole: its tail, arriving after
+        the frame, is not read as a row key."""
+        if self.fd is None:
+            return
+        state = 0                               # 0 ground, 1 after ESC, 2 inside CSI, 3 after ESC O
+        try:
+            while select.select([self.fd], [], [], 0)[0]:
+                chunk = os.read(self.fd, 1024)
+                if not chunk:
+                    break
+                for c in chunk:
+                    if state == 2:
+                        state = 0 if 0x40 <= c <= 0x7E else 2
+                    elif state == 1:
+                        state = 2 if c == 0x5B else 3 if c == 0x4F else 1 if c == 0x1B else 0
+                    else:
+                        state = 1 if c == 0x1B else 0
+            if state == 1:
+                self._escape()
+            elif state == 2:
+                while True:
+                    b = self._byte(2.0)
+                    if not b or 0x40 <= b[0] <= 0x7E:
+                        break
+            elif state == 3:
+                self._byte(2.0)
+        except OSError:
+            pass
 
     def read(self, timeout):
         """One key, or '' when the timeout passes. Without a tty it just waits."""

@@ -338,6 +338,13 @@ assert rk.read(1) == "" and rk.read(1) == "7", "a late escape suffix was read as
 os.write(w_fd, b"\x1b")                                   # ...and when the gap is right after ESC
 threading.Timer(0.3, lambda: os.write(w_fd, b"[5~8")).start()
 assert rk.read(1) == "" and rk.read(1) == "8", "a late escape introducer was read as keys"
+os.write(w_fd, b"3\x1b[")                                 # ...and when the drain at a redraw cuts it in two
+threading.Timer(0.3, lambda: os.write(w_fd, b"5~9")).start()
+rk.drain()
+assert rk.read(1) == "9", "the tail of an escape sequence cut by the drain was read as a key"
+os.write(w_fd, b"46\x1b[5~")                              # whole keys and whole sequences are just dropped
+rk.drain()
+assert rk.read(0.2) == "", "a key typed before the frame survived the drain"
 # 4b. a block list without placement, or a placed block without a window, is not an inventory
 class P(RealRex):
     def __init__(self): self.bin, self.server = "/bin/true", ""
