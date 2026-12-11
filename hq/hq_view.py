@@ -288,6 +288,28 @@ class RawKeys(object):
             import termios
             termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
 
+    def _byte(self, wait):
+        if not select.select([self.fd], [], [], wait)[0]:
+            return b""
+        return os.read(self.fd, 1)
+
+    def _escape(self):
+        """Swallow one whole escape sequence (arrows, PageUp = ESC [ 5 ~, ...), parsed by
+        its grammar rather than by timing, so a sequence that arrives in pieces is still
+        one sequence and none of its bytes is read as a row key.
+          ESC [ params... final(0x40-0x7E)    CSI
+          ESC O x                             SS3
+          ESC x                               Alt-x
+        A lone ESC (nothing follows at once) is just ignored."""
+        b = self._byte(0.05)
+        if b == b"[":
+            while True:
+                b = self._byte(2.0)             # the rest may lag behind on a slow link
+                if not b or 0x40 <= b[0] <= 0x7E:
+                    return
+        if b == b"O":
+            self._byte(2.0)
+
     def drain(self):
         """Drop keys typed before the frame now on screen was drawn: a key means the row it
         was pressed against, and during a slow refresh the rows may have changed places."""
@@ -309,11 +331,7 @@ class RawKeys(object):
         try:
             k = os.read(self.fd, 1).decode("ascii", "replace")
             if k == "\x1b":
-                # An escape sequence (arrows, PageUp = ESC [ 5 ~, ...): swallow all of it. Its
-                # bytes are not row keys.
-                while select.select([self.fd], [], [], 0.05)[0]:
-                    if not os.read(self.fd, 64):
-                        break
+                self._escape()
                 return ""
             return k
         except OSError:

@@ -331,6 +331,10 @@ os.write(w_fd, b"\x1b[5~")
 assert rk.read(1) == "" and rk.read(0.2) == "", "escape bytes leaked"
 os.write(w_fd, b"5")
 assert rk.read(1) == "5"
+import threading
+os.write(w_fd, b"\x1b[")                                  # ...also when it arrives in pieces
+threading.Timer(0.3, lambda: os.write(w_fd, b"5~7")).start()
+assert rk.read(1) == "" and rk.read(1) == "7", "a late escape suffix was read as a key"
 # 4b. a block list without placement, or a placed block without a window, is not an inventory
 class P(RealRex):
     def __init__(self): self.bin, self.server = "/bin/true", ""
