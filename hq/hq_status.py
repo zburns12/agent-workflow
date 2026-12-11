@@ -326,6 +326,7 @@ def read_markers(rows, inbox):
 def review_readiness(phase, worker, marker, pr):
     """One word on where the task stands for REVIEW — derived, never stored.
 
+    unknown       in-review, but the PR reference could not be read
     ready         in-review with a PR recorded
     no-pr         in-review, but the ledger has no PR reference
     gates-failed  the worker's gates-failed marker exists
@@ -338,6 +339,8 @@ def review_readiness(phase, worker, marker, pr):
     if marker == "gates-failed":
         return "gates-failed"
     if phase == "in-review":
+        if pr == "?":
+            return "unknown"            # the PR reference could not be read: neither ready nor no-pr
         return "ready" if pr != "-" else "no-pr"
     if phase == "merged":
         return "merged"
@@ -369,7 +372,7 @@ def attention(row):
                    "unreadable": "inbox unreadable: completion markers unknown"}[row["marker"]]
     if row.get("lock") in ("leftover", "unknown"):
         return 0, "ledger lock needs a look"
-    if row["review"] in ("ready", "no-pr", "claimed"):
+    if row["review"] in ("ready", "no-pr", "claimed", "unknown"):
         return 1, "review"
     if w == "working":
         return 2, "working"
@@ -414,7 +417,7 @@ def snapshot(root=None, state_timeout=None, now=None):
             row["backend"] = r["handle"].split(":", 1)[0] if r["handle"] != "-" else "-"
             for k in ("class", "tier", "harness", "provider", "model", "created", "updated"):
                 row[k] = fields.get(k, "?")
-            row["pr"] = fields.get("pr", "-")
+            row["pr"] = fields.get("pr", "?")        # no record read: unknown, not "no PR"
             row["retries"] = fields.get("retries", 0)
             row["read_error"] = err or ""
             row["worker"] = state

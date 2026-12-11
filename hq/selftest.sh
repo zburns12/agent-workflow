@@ -219,12 +219,22 @@ def pump(until, deadline):
             if until(buf):
                 return True
     return False
+os.write(fd, b"q")          # typed before the first frame is on screen: must be dropped, not obeyed
 assert pump(lambda b: b.count(b"LYSTEN HQ") >= 1 and b"NEEDS ATTENTION" in b, 20), "no first frame"
+time.sleep(0.5)
 os.write(fd, b"r")
 assert pump(lambda b: b.count(b"LYSTEN HQ") >= 2, 20), "r did not redraw"
+time.sleep(0.5)             # the monitor drops keys typed before a frame is drawn; wait for it to listen
 os.write(fd, b"q")
 pump(lambda b: False, 2)
-_, status = os.waitpid(pid, 0)
+for _ in range(100):        # never wait forever on a monitor that did not quit
+    done, status = os.waitpid(pid, os.WNOHANG)
+    if done:
+        break
+    time.sleep(0.1)
+else:
+    os.kill(pid, 9); os.waitpid(pid, 0)
+    raise SystemExit("q did not quit the monitor")
 assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
 assert b"\x1b[?1049l" in buf and b"\x1b[?25h" in buf, "terminal not restored"
 print("pty-ok")
@@ -324,6 +334,8 @@ for pr, want, err in ((long_pr, long_pr, None), ("-", "-", None), ("javascript:x
     hq_status._run = lambda argv, timeout, want_stderr=False, env=None, pr=pr: (0, "class=internal\npr=%s\n" % pr, "")
     f, e = hq_status.read_ledger_show("/kit", "fleet/x")
     assert (f["pr"], e) == (want, err), (f["pr"], e)
+assert hq_status.review_readiness("in-review", "working", "none", "?") == "unknown"
+assert hq_status.review_readiness("in-review", "working", "none", "-") == "no-pr"
 # 5. markers are judged over every row, also those past the display limit
 hq_status._run = lambda argv, timeout, want_stderr=False, env=None: (
     (0, "\n".join(["a/b--c\tLYS-1\tdispatched\tnot-required\to\tmock:x"] + [line(i) for i in range(1, 200)]

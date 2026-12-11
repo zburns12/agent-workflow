@@ -288,6 +288,16 @@ class RawKeys(object):
             import termios
             termios.tcsetattr(self.fd, termios.TCSADRAIN, self.saved)
 
+    def drain(self):
+        """Drop keys typed before the frame now on screen was drawn: a key means the row it
+        was pressed against, and during a slow refresh the rows may have changed places."""
+        if self.fd is not None:
+            import termios
+            try:
+                termios.tcflush(self.fd, termios.TCIFLUSH)
+            except termios.error:
+                pass
+
     def read(self, timeout):
         """One key, or '' when the timeout passes. Without a tty it just waits."""
         if self.fd is None:
@@ -344,6 +354,7 @@ def monitor(once=False):
                 else:
                     out.write("\n".join(lines) + "\n")
                 out.flush()
+                keys.drain()
                 if once:
                     return 0 if snap.get("ledger_ok", True) and stale_since is None else 1
                 deadline = time.time() + every
