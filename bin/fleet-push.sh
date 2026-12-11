@@ -21,38 +21,45 @@ set +xv
 #   - origin has exactly one URL, it names github.com and owner `lystening`
 #     (https://github.com/lystening/<repo>[.git], git@github.com:lystening/<repo>[.git]
 #     or ssh://git@github.com/lystening/<repo>[.git]); any other owner — the
-#     kit repo's included — is refused with the manual-push pointer;
-#   - the repository's own config (`.git/config`, and `config.worktree` when
-#     extensions.worktreeConfig is on) sets none of: credential.*, http.*,
-#     https.*, url.*, core.askpass, core.sshcommand, core.hookspath,
-#     core.gitproxy, core.fsmonitor, push.*, remote.origin.pushurl,
-#     remote.origin.proxy, remote.origin.push, remote.origin.mirror,
-#     remote.pushdefault, include.*, includeif.*, transfer.credentialsinurl,
-#     protocol.*, ssh.* (case-insensitive). A worker's linked worktree shares
-#     that config and the hooks, so they are untrusted input: the refusal
-#     names the first such key (subsection masked), never its value.
+#     kit repo's included — is refused with the manual-push pointer.
 #
-# The push: `git push --porcelain https://github.com/lystening/<repo>.git
+# The push never runs inside <repo_root>: a worker's linked worktree shares
+# that repository's config and hooks and can change them at any moment, so
+# they are untrusted. From <repo_root> the script only READS data, each value
+# checked by pattern before use and nothing from it executed: the origin URL
+# (the only source of the repository name), the branch's commit id,
+# origin/HEAD and the path of the object store. It then creates a throwaway
+# bare repository (`git init --bare --template=` in a 0700 `mktemp -d` under
+# $TMPDIR) whose objects/info/alternates borrows the source's object store,
+# sets refs/heads/<branch> there to that commit id, checks the commit is
+# readable, and pushes FROM IT. Its config is what `git init` wrote: no
+# remotes, no hooks, no includes. The source repository's config and hooks
+# therefore cannot change who authenticates, where the token goes or what is
+# pushed. The throwaway repository is removed on every exit (success,
+# refusal, error, signal). LFS: hooks never run, so no LFS objects are
+# uploaded; a repository that uses LFS needs the manual push.
+#
+# The push: `git -C <throwaway> push --porcelain https://github.com/lystening/<repo>.git
 # refs/heads/<branch>:refs/heads/<branch>` (explicit one-shot URL and refspec,
 # never forced), with `-c credential.helper= -c credential.helper=<this kit>/
 # bin/fleet-gh-token.sh --git-credential` for that one command (every other
-# helper cleared) and, as a second layer behind the refusal above, overrides
-# for everything that could change who authenticates, where the token goes or
-# what is pushed: --no-verify (no hooks) and core.hooksPath=/dev/null,
-# --no-follow-tags and push.followTags=false, --no-recurse-submodules,
-# --no-signed, core.askPass= (empty), core.sshCommand=/usr/bin/false,
-# credential.username=x-access-token, credential.useHttpPath=true (the
-# helper then checks the lystening/ path), http.proxy= , http.sslVerify=true,
-# http.extraHeader= (empty resets the list), protocol.allow=never with only
-# https allowed. git runs with HOME and XDG_CONFIG_HOME set to /var/empty
-# (checked: a directory, not a symlink, not writable, no .netrc / _netrc /
-# .gitconfig / .config), so ~/.netrc is not read and cannot authenticate the
-# push. GIT_TERMINAL_PROMPT=0, global and system git config not read
-# (GIT_CONFIG_GLOBAL=/dev/null, GIT_CONFIG_NOSYSTEM=1), an `env -i`
-# environment (no GIT_ASKPASS, GIT_SSH*, GIT_CONFIG_*, proxy, GIT_SSL_* or
-# GIT_TRACE* variable reaches git), no ssh. The porcelain answer must report
-# exactly the one ref; anything else is refused. The repository's config is
-# never changed.
+# helper cleared) and overrides for everything that could change who
+# authenticates, where the token goes or what is pushed: --no-verify (no
+# hooks) and core.hooksPath=/dev/null, --no-follow-tags and
+# push.followTags=false, --no-recurse-submodules, --no-signed, core.askPass=
+# (empty), core.sshCommand=/usr/bin/false, credential.username=x-access-token,
+# credential.useHttpPath=true (the helper then checks the lystening/ path),
+# http.proxy= , http.sslVerify=true, http.extraHeader= (empty resets the
+# list), protocol.allow=never with only https allowed. git runs with HOME and
+# XDG_CONFIG_HOME set to /var/empty (checked: a directory, not a symlink, not
+# writable, no .netrc / _netrc / .gitconfig / .config), so ~/.netrc is not
+# read and cannot authenticate the push; every other child gets that HOME too
+# and python runs isolated (-I). GIT_TERMINAL_PROMPT=0, global and system git
+# config not read (GIT_CONFIG_GLOBAL=/dev/null, GIT_CONFIG_NOSYSTEM=1), an
+# `env -i` environment (no GIT_ASKPASS, GIT_SSH*, GIT_CONFIG_*, proxy,
+# GIT_SSL_* or GIT_TRACE* variable reaches git), no ssh. git's porcelain
+# answer must name exactly the push URL (`To <url>`) and exactly the one
+# ref; anything else is refused. The source repository is never changed.
 #
 # --draft-pr: a draft pull request against the default branch through the
 # REST API with curl; the token is a header on curl's stdin, title and body
@@ -67,7 +74,7 @@ set +xv
 # export of the same name would keep its export attribute).
 unset -v TOKEN RESP REPO_ROOT BRANCH DRAFT TITLE BODY_FILE OWNER REPO ORIGIN_URL URLS PUSH_URL DEFAULT LOCAL_DEFAULT \
     GIT_DIR_ABS COMMON_DIR TOP HELPER SELF KIT_ROOT API TOOL_USR GIT CURL PYTHON3 RUN GITRUN OUT PORC FLAG SHA \
-    n rc line a PR_URL MAPPED REQ EMPTY_HOME t DENY_KEYS DENY KEYS key low pat shown EXTRA 2>/dev/null \
+    n rc line a PR_URL MAPPED REQ EMPTY_HOME t EXTRA TO OBJ TMPBASE PUSH_TMP PUSH_GIT 2>/dev/null \
     || { echo "fleet-push: a variable this script uses is read-only in the calling environment; refusing" >&2; exit 1; }
 
 set -euo pipefail
@@ -85,12 +92,13 @@ HELPER="$KIT_ROOT/bin/fleet-gh-token.sh"
 
 refuse() { echo "fleet-push: $*" >&2; exit 1; }
 usage() { echo "fleet-push: $*" >&2; echo "usage: fleet-push.sh <repo_root> <branch> [--draft-pr --title <text> --body-file <file>]" >&2; exit 2; }
-RUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=${HOME:-/}")
-# EMPTY_HOME — the HOME (and XDG_CONFIG_HOME) every git command gets: an empty
+# EMPTY_HOME — the HOME (and XDG_CONFIG_HOME) every child gets: an empty
 # directory this user cannot write, so libcurl never reads a ~/.netrc (which a
-# worker could plant) and git no ~/.gitconfig or ~/.config/git. ONE line, so
-# bin/fleet-selftest.sh can point it elsewhere to test the check.
+# worker could plant), git no ~/.gitconfig or ~/.config/git, python no user
+# site. ONE line, so bin/fleet-selftest.sh can point it elsewhere to test the
+# check. (fleet-gh-token.sh resolves the real HOME itself, for `security` only.)
 EMPTY_HOME=/var/empty
+RUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=$EMPTY_HOME")
 # GITRUN — git with no global/system config, no prompt, the empty HOME.
 GITRUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=$EMPTY_HOME" "XDG_CONFIG_HOME=$EMPTY_HOME" GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1)
 # clean — untrusted text made printable, one line, at most 300 characters.
@@ -149,45 +157,14 @@ COMMON_DIR="$(cd "$COMMON_DIR" 2>/dev/null && pwd -P)" || COMMON_DIR="!"
     || refuse "$REPO_ROOT is a linked worktree; push from the repository's main checkout"
 "${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH" || refuse "branch $BRANCH does not exist in $REPO_ROOT"
 SHA="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" rev-parse --verify --quiet "refs/heads/$BRANCH^{commit}")" || refuse "branch $BRANCH does not name a commit"
+[[ "$SHA" =~ ^[0-9a-f]{40}([0-9a-f]{24})?$ ]] || refuse "branch $BRANCH resolves to something that is not a commit id"
 
-# ── origin: exactly one URL, github.com / lystening, no pushurl, no rewrite ──
+# ── origin: exactly one URL, github.com / lystening (data only) ──
 URLS="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" config --get-all remote.origin.url 2>/dev/null)" || URLS=""
 [[ -n "$URLS" ]] || refuse "$REPO_ROOT has no origin URL"
 n=0; while IFS= read -r line; do n=$((n + 1)); done <<<"$URLS"
 [[ $n -eq 1 ]] || refuse "origin has $n URLs; expected one"
 ORIGIN_URL="$URLS"
-# The repository's own config: refuse any key that can change who
-# authenticates, where the token goes, or what is pushed. ONE line, so
-# bin/fleet-selftest.sh can empty it to test the override layer below.
-DENY_KEYS="credential.* http.* https.* url.* core.askpass core.sshcommand core.hookspath core.gitproxy core.fsmonitor push.* remote.origin.pushurl remote.origin.proxy remote.origin.push remote.origin.mirror remote.pushdefault include.* includeif.* transfer.credentialsinurl protocol.* ssh.*"
-read -r -a DENY <<<"$DENY_KEYS"
-KEYS="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" config --local --name-only --list 2>/dev/null)" \
-    || refuse "cannot read the repository's config"
-if [[ "$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" config --local --type=bool --get extensions.worktreeconfig 2>/dev/null)" == true ]]; then
-    KEYS+=$'\n'"$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" config --worktree --name-only --list 2>/dev/null)" \
-        || refuse "cannot read the repository's worktree config"
-fi
-while IFS= read -r key; do
-    [[ -n "$key" ]] || continue
-    low="$(printf '%s' "$key" | LC_ALL=C "${RUN[@]}" tr '[:upper:]' '[:lower:]')"
-    for pat in ${DENY[@]+"${DENY[@]}"}; do
-        # shellcheck disable=SC2053  # the pattern is a glob on purpose
-        [[ "$low" == $pat ]] || continue
-        # Name the key, never a value; a subsection (it can hold a URL with
-        # userinfo) is masked unless it is `origin`.
-        shown="$low"
-        if [[ "$low" == *.*.* ]]; then
-            shown="${low%%.*}.<subsection>.${low##*.}"
-            [[ "$low" == remote.origin.* ]] && shown="$low"
-        fi
-        shown="$(clean "$shown")"
-        case "$low" in
-            remote.origin.pushurl) refuse "origin sets a pushurl (remote.origin.pushurl); remove it (or push by hand) — fleet-push.sh never pushes through one" ;;
-            url.*.insteadof|url.*.pushinsteadof) refuse "the repository's config rewrites URLs ($shown); fleet-push.sh refuses to push through a rewrite" ;;
-            *) refuse "the repository's config sets $shown, which can change who authenticates, where the token goes or what is pushed; remove it (or push by hand)" ;;
-        esac
-    done
-done <<<"$KEYS"
 MAPPED=""
 if [[ "$ORIGIN_URL" =~ ^https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$ ]] \
     || [[ "$ORIGIN_URL" =~ ^git@github\.com:([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$ ]] \
@@ -204,6 +181,35 @@ PUSH_URL="https://github.com/lystening/$REPO.git"
 LOCAL_DEFAULT="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null)" || LOCAL_DEFAULT=""
 LOCAL_DEFAULT="${LOCAL_DEFAULT#origin/}"
 [[ -z "$LOCAL_DEFAULT" || "$LOCAL_DEFAULT" != "$BRANCH" ]] || refuse "$BRANCH is the repository's default branch"
+OBJ="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" rev-parse --path-format=absolute --git-path objects 2>/dev/null)" || OBJ=""
+[[ "$OBJ" == /* && "$OBJ" != *[[:cntrl:]]* ]] || refuse "cannot find the repository's object store"
+OBJ="$(cd "$OBJ" 2>/dev/null && pwd -P)" || OBJ=""
+[[ "$OBJ" == /* && "$OBJ" != *[[:cntrl:]]* && -d "$OBJ" ]] || refuse "the repository's object store is not a directory"
+
+# ── the throwaway repository the push runs from ──
+# Removed on every exit; PUSH_TMP is set once, by mktemp, and removed only
+# when it still names a directory of this run's form under TMPBASE.
+TMPBASE="${TMPDIR:-/tmp}"; TMPBASE="${TMPBASE%/}"; [[ -n "$TMPBASE" ]] || TMPBASE=/tmp
+[[ -d "$TMPBASE" && "$TMPBASE" == /* && "$TMPBASE" != *[[:cntrl:]]* ]] || refuse "TMPDIR $(clean "$TMPBASE") is not an absolute directory"
+cleanup() {
+    TOKEN=""
+    if [[ -n "${PUSH_TMP:-}" && "$PUSH_TMP" == "$TMPBASE"/fleet-push.* && -d "$PUSH_TMP" && ! -L "$PUSH_TMP" ]]; then
+        "${RUN[@]}" rm -rf -- "${PUSH_TMP:?}" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+PUSH_TMP="$("${RUN[@]}" mktemp -d "$TMPBASE/fleet-push.XXXXXXXX")" || refuse "cannot create a temporary directory under $(clean "$TMPBASE")"
+"${RUN[@]}" chmod 700 "$PUSH_TMP" || refuse "cannot make the temporary directory private"
+PUSH_GIT="$PUSH_TMP/push.git"
+"${GITRUN[@]}" "$GIT" init --quiet --bare --template= "$PUSH_GIT" >/dev/null 2>&1 || refuse "cannot create the temporary push repository"
+if ! { "${RUN[@]}" mkdir -p -- "$PUSH_GIT/objects/info" && printf '%s\n' "$OBJ" > "$PUSH_GIT/objects/info/alternates"; }; then
+    refuse "cannot point the temporary push repository at the object store"
+fi
+if ! { "${GITRUN[@]}" "$GIT" -C "$PUSH_GIT" update-ref "refs/heads/$BRANCH" "$SHA" >/dev/null 2>&1 \
+    && "${GITRUN[@]}" "$GIT" -C "$PUSH_GIT" cat-file -e "$SHA^{commit}" >/dev/null 2>&1; }; then
+    refuse "commit $SHA cannot be read through the object store"
+fi
 
 # ── the token (this shell only): command substitution from the helper ──
 TOKEN="$("${RUN[@]}" "$HELPER")" || TOKEN=""
@@ -257,7 +263,7 @@ echo "repo: lystening/$REPO (default branch $DEFAULT), branch $BRANCH at $SHA"
 
 # ── the push: one URL, one refspec, never forced, only this helper ──
 rc=0
-PORC="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" \
+PORC="$("${GITRUN[@]}" "$GIT" -C "$PUSH_GIT" \
     -c credential.helper= -c "credential.helper=$HELPER --git-credential" \
     -c credential.username=x-access-token -c credential.useHttpPath=true \
     -c core.hooksPath=/dev/null -c core.askPass= -c core.sshCommand=/usr/bin/false -c core.fsmonitor=false \
@@ -265,12 +271,18 @@ PORC="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" \
     -c protocol.allow=never -c protocol.https.allow=always \
     push --porcelain --no-verify --no-follow-tags --no-recurse-submodules --no-signed \
     "$PUSH_URL" "refs/heads/$BRANCH:refs/heads/$BRANCH" 2>&1)" || rc=$?
-FLAG="" OUT="" EXTRA=""
+FLAG="" OUT="" EXTRA="" TO=""
 while IFS= read -r line; do
     if [[ "$line" == ?$'\t'"refs/heads/$BRANCH:refs/heads/$BRANCH"$'\t'* ]]; then FLAG="${line:0:1}"
     elif [[ "$line" == ?$'\t'*$'\t'* ]]; then EXTRA="${EXTRA:-$line}"
-    elif [[ -n "$line" && "$line" != To\ * && "$line" != Done ]]; then OUT="$line"; fi
+    elif [[ "$line" == To\ * ]]; then
+        if [[ "$line" == "To $PUSH_URL" && -z "$TO" ]]; then TO=ok; else TO="${line#To }"; fi
+    elif [[ -n "$line" && "$line" != Done ]]; then OUT="$line"; fi
 done <<<"$PORC"
+# git's own answer says where the push went: exactly the push URL, once.
+if [[ -n "$TO" && "$TO" != ok ]] || [[ -n "$FLAG" && "$TO" != ok ]]; then
+    TOKEN=""; refuse "pushed to an unexpected destination ($(clean "${TO:-none named}")); expected $PUSH_URL"
+fi
 if [[ -n "$EXTRA" ]]; then
     TOKEN=""; refuse "unexpected ref update in the push answer ($(clean "${EXTRA#??}")); only refs/heads/$BRANCH was requested, nothing was forced"
 fi

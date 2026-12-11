@@ -301,6 +301,13 @@ Remaining gaps, plainly (each with what closes it):
 - All client projects share one Linear team (LYS): a token that can write one
   client's issue can write every client's. Closes with per-client teams or
   scoped apps.
+- `bin/fleet-push.sh` pushes from a throwaway repository that borrows the
+  source's objects, so the source repository's config and hooks no longer
+  affect the push, and python runs isolated. But the branch ref is read from
+  that worker-shared repository: it pushes whatever commit the branch names
+  at that moment. Compare the commit id it prints with the verified one.
+  Closes when `fleet-push.sh` takes the verified commit id as an argument
+  and refuses any other.
 - Linear can return a token that is dead on arrival when it is minted right
   after a revoke (measured 2026-12-11): `bin/fleet-linear.sh` spaces mints
   after a revoke (`FLEET_LINEAR_REVOKE_SETTLE`, default 3 s) and replaces a

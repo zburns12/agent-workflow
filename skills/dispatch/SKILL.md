@@ -280,12 +280,16 @@ scripts so they cannot drift.
      --title "<title>" --body-file <file>` (main checkout and `agent/`
      branches only, one explicit URL and refspec, never forced, only the
      App's credential helper; it prints the draft pull request's URL, or the
-     open one it found). It refuses a repository whose own config sets
-     credential, http, url, push, include, hook-path, askpass, ssh-command
-     and similar keys (a worker's worktree shares that config: remove the
-     key, or push by hand after looking), runs git with an empty HOME
-     (`/var/empty`) so `~/.netrc` is not read, runs no hooks, and refuses an
-     answer that updates any ref but the branch. The org ruleset refuses the
+     open one it found). It reads only data from the repository (origin URL,
+     the branch's commit id, origin/HEAD, the object store) and pushes from a
+     throwaway bare repository that borrows those objects, so the
+     repository's config and hooks (a worker's worktree shares them) cannot
+     change who authenticates, where the token goes or what is pushed. It
+     runs git with an empty HOME (`/var/empty`) so `~/.netrc` is not read,
+     runs python isolated, runs no hooks, and refuses an answer that names
+     another destination or updates any ref but the branch. It pushes the
+     commit the branch names when it runs: check the commit id it prints
+     (`repo: … at <sha>`) against the one you verified. The org ruleset refuses the
      App's pushes to the default branch, and a pull request the App opens
      needs one person's approval (measured on `lystening/fleet-sandbox`, the
      test repository for live checks). For the kit repo (`zburns12/agent-workflow`, where

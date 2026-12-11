@@ -68,7 +68,7 @@ set +xv
 # inherited export of the same name keeps its export attribute).
 unset -v SECRET TOKEN RESP REQ CMD ISSUE HARNESS BODY_FILE TARGET CONF CONF_TEXT CLIENT_ID SCOPES SELF KIT_ROOT \
     ITEM SCOPES_FIXED TOOL_USR SECURITY CURL PYTHON3 RUN LOG LOGDIR WRITE RESULT OUT ISSUE_UUID STATE_ID rc v code t \
-    SETTLE STAMP SIG_GOT FIRST_GQL FIRST_ANS DOA_CODE \
+    SETTLE STAMP SIG_GOT FIRST_GQL FIRST_ANS DOA_CODE EMPTY_HOME SECRUN \
     2>/dev/null \
     || { echo "fleet-linear: a variable this script uses is read-only in the calling environment; refusing" >&2; exit 1; }
 
@@ -86,7 +86,13 @@ SELF="${BASH_SOURCE[0]}"
 KIT_ROOT="$(cd "${SELF%/*}/.." && pwd -P)"
 CONF="${FLEET_LINEAR_CONFIG:-$KIT_ROOT/bin/fleet-linear.conf}"
 LOG="${FLEET_LINEAR_LOG:-${HOME:-/nonexistent}/.local/state/fleet-linear/writes.log}"
-RUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=${HOME:-/}")
+# Only `security` gets the caller's HOME (SECRUN, the keychain needs it);
+# every other child (python, curl, touch, sleep) gets the empty /var/empty
+# (RUN), and python runs isolated (-I): no startup file from a home
+# directory can read the secret or the token.
+EMPTY_HOME=/var/empty
+RUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=$EMPTY_HOME")
+SECRUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=${HOME:-/}")
 TOKEN="" WRITE="" RESULT="" SIG_GOT=""
 
 refuse() { echo "fleet-linear: $*" >&2; exit 1; }
@@ -165,11 +171,13 @@ if ! [[ "$SETTLE" =~ ^[0-9]{1,2}$ ]] || (( 10#$SETTLE > 30 )); then
     refuse "FLEET_LINEAR_REVOKE_SETTLE must be a whole number of seconds from 0 to 30"
 fi
 SETTLE=$(( 10#$SETTLE ))
+[[ "$LOG" == /*/* && "$LOG" != *[[:cntrl:]]* ]] || refuse "the write log path must be absolute"
 STAMP="${LOG%/*}/last-revoke"
 
 for t in "$SECURITY" "$CURL" "$PYTHON3"; do
     [[ -x "$t" ]] || refuse "required tool $t not found"
 done
+[[ -d "$EMPTY_HOME" && ! -L "$EMPTY_HOME" && ! -w "$EMPTY_HOME" ]] || refuse "$EMPTY_HOME is not an existing, unwritable directory"
 
 # ── the write log: what was attempted, never the body or a credential ──
 [[ "$CMD" == whoami ]] || WRITE=1
@@ -179,7 +187,7 @@ state_dir() {
     local dir="${LOG%/*}"
     [[ -n "$dir" && "$dir" != "$LOG" ]] || return 1
     ( umask 077; "${RUN[@]}" mkdir -p -- "$dir" ) 2>/dev/null || return 1
-    "${RUN[@]}" chmod 700 -- "$dir" 2>/dev/null || true
+    "${RUN[@]}" chmod 700 "$dir" 2>/dev/null || true   # absolute (checked); BSD chmod takes no --
 }
 # shellcheck disable=SC2329  # called from the EXIT trap
 log_write() {
@@ -189,7 +197,7 @@ log_write() {
     ( umask 077
       printf '%s\t%s\t%s\t%s\t%s\n' "$("${RUN[@]}" /bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$CMD" "$ISSUE" "${HARNESS:--}" "$1" >> "$LOG" ) 2>/dev/null \
         || { echo "fleet-linear: cannot write the log $LOG" >&2; return 0; }
-    "${RUN[@]}" chmod 600 -- "$LOG" 2>/dev/null || true
+    "${RUN[@]}" chmod 600 "$LOG" 2>/dev/null || true
 }
 
 # ── revoke on every exit path after the mint ──
@@ -209,7 +217,7 @@ revoke() {
     fi
     # The revoke stamp: empty, 0600, its mtime is the only content.
     if state_dir && [[ ! -L "$STAMP" ]]; then
-        ( umask 077; "${RUN[@]}" touch -- "$STAMP" ) 2>/dev/null && "${RUN[@]}" chmod 600 -- "$STAMP" 2>/dev/null || true
+        ( umask 077; "${RUN[@]}" touch -- "$STAMP" ) 2>/dev/null && "${RUN[@]}" chmod 600 "$STAMP" 2>/dev/null || true
     fi
     return 0
 }
@@ -256,7 +264,7 @@ trap 'exit 129' HUP
 # read from the keychain for each mint and cleared right after its one use.
 mint() {
 settle_wait
-SECRET="$("${RUN[@]}" "$SECURITY" find-generic-password -s "$ITEM" -w 2>/dev/null)" || SECRET=""
+SECRET="$("${SECRUN[@]}" "$SECURITY" find-generic-password -s "$ITEM" -w 2>/dev/null)" || SECRET=""
 [[ -n "$SECRET" ]] || refuse "keychain item $ITEM is missing or empty"
 [[ "$SECRET" =~ ^[A-Za-z0-9_.~-]{8,255}$ ]] || { SECRET=""; refuse "keychain item $ITEM does not hold a client secret of the expected form"; }
 hold_signals

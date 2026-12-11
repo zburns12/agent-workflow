@@ -17,8 +17,10 @@ set +xv
 #
 # Usage: fleet-gh-token.sh            # prints the token, nothing else
 #        fleet-gh-token.sh --git-credential <get|store|erase>
-#   Children (security, openssl, curl) get the HOME of this user from the
-#   user database, not the caller's HOME, in both forms.
+#   Only `security` gets a real HOME: this user's, from the user database,
+#   not the caller's, in both forms. Every other child (python, openssl,
+#   curl, sed) gets the empty /var/empty, and python runs isolated (-I), so
+#   no startup file from a home directory can read the key or the token.
 #   The second form is a git credential helper (bin/fleet-push.sh passes it
 #   for one push with `-c credential.helper= -c credential.helper=<abs path>
 #   --git-credential`). For `get` it reads git's request on stdin and answers
@@ -64,7 +66,7 @@ set +xv
 # environment (FOLLOWUP-1 #4). A read-only one cannot be cleared: refuse.
 unset -v KEY JWT TOKEN RESP SIG SIGNING_INPUT HEADER PAYLOAD NOW APP_ID INSTALLATION_ID \
     CONF CONF_TEXT SELF KIT_ROOT KEY_ITEM API TOOL_USR SECURITY OPENSSL CURL PYTHON3 RUN PEM esc i t rc \
-    MODE CRED_OK USER_HOME 2>/dev/null \
+    MODE CRED_OK USER_HOME EMPTY_HOME SECRUN 2>/dev/null \
     || { echo "fleet-gh-token: a variable this script uses is read-only in the calling environment; refusing" >&2; exit 1; }
 
 set -euo pipefail
@@ -85,13 +87,17 @@ CONF="${FLEET_GH_TOKEN_CONFIG:-$KIT_ROOT/bin/fleet-gh-token.conf}"
 refuse() { echo "fleet-gh-token: $*" >&2; exit 1; }
 # RUN — every child process runs with an explicit minimal environment, never
 # this shell's exports (second layer behind the unset above).
-# The HOME every child gets comes from the user database, never from the
-# caller: git hands this helper whatever HOME it was given (bin/fleet-push.sh
-# runs git with an empty, unwritable HOME so ~/.netrc is never read), and the
-# keychain needs the real one. The lookup goes through the TOOL_USR seam.
+# The keychain needs the real HOME; it comes from the user database, never
+# from the caller: git hands this helper whatever HOME it was given
+# (bin/fleet-push.sh runs git with an empty, unwritable HOME so ~/.netrc is
+# never read). The lookup goes through the TOOL_USR seam. Only `security`
+# gets it (SECRUN); every other child gets EMPTY_HOME (RUN).
 USER_HOME="$(/usr/bin/env -i "PATH=/usr/bin:/bin" "$PYTHON3" -I -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)' 2>/dev/null)" || USER_HOME=""
 [[ "$USER_HOME" == /* && "$USER_HOME" != *$'\n'* && -d "$USER_HOME" ]] || refuse "cannot resolve this user's home directory from the user database"
-RUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=$USER_HOME")
+EMPTY_HOME=/var/empty
+[[ -d "$EMPTY_HOME" && ! -L "$EMPTY_HOME" && ! -w "$EMPTY_HOME" ]] || refuse "$EMPTY_HOME is not an existing, unwritable directory"
+RUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=$EMPTY_HOME")
+SECRUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=$USER_HOME")
 
 MODE=token
 case "${1:-}" in
@@ -163,7 +169,7 @@ for t in "$SECURITY" "$OPENSSL" "$CURL" "$PYTHON3"; do
 done
 
 # ── the key: command substitution (a pipe into this shell), never argv ──
-KEY="$("${RUN[@]}" "$SECURITY" find-generic-password -s "$KEY_ITEM" -w 2>/dev/null)" || KEY=""
+KEY="$("${SECRUN[@]}" "$SECURITY" find-generic-password -s "$KEY_ITEM" -w 2>/dev/null)" || KEY=""
 [[ -n "$KEY" ]] || refuse "keychain item $KEY_ITEM is missing or empty (see the header of $SELF for how to store the App's private key)"
 if [[ "$KEY" != *"-----BEGIN"* ]]; then
     # `security -w` prints a secret that contains a newline as hex. Decode with
@@ -177,7 +183,7 @@ fi
 [[ "$KEY" == *"-----BEGIN"*"PRIVATE KEY-----"*"-----END"*"PRIVATE KEY-----"* ]] || { KEY=""; refuse "keychain item $KEY_ITEM does not hold a PEM private key"; }
 
 # ── JWT (RS256): iat 60 s back for clock skew, exp 9 minutes ahead ──
-b64url() { "${RUN[@]}" "$PYTHON3" -c 'import base64,sys; sys.stdout.write(base64.urlsafe_b64encode(sys.stdin.buffer.read()).decode().rstrip("="))'; }
+b64url() { "${RUN[@]}" "$PYTHON3" -I -c 'import base64,sys; sys.stdout.write(base64.urlsafe_b64encode(sys.stdin.buffer.read()).decode().rstrip("="))'; }
 NOW="$("${RUN[@]}" /bin/date +%s)"
 [[ "$NOW" =~ ^[0-9]+$ ]] || { KEY=""; refuse "cannot read the clock"; }
 HEADER="$(printf '%s' '{"alg":"RS256","typ":"JWT"}' | b64url)" || { KEY=""; refuse "cannot encode the JWT header"; }
@@ -196,7 +202,7 @@ RESP="$(printf 'Authorization: Bearer %s\nAccept: application/vnd.github+json\nX
     JWT=""; refuse "the GitHub API call failed (POST /app/installations/$INSTALLATION_ID/access_tokens; network or curl error)"
 }
 JWT=""
-TOKEN="$(printf '%s' "$RESP" | "${RUN[@]}" "$PYTHON3" -c '
+TOKEN="$(printf '%s' "$RESP" | "${RUN[@]}" "$PYTHON3" -I -c '
 import json, sys
 try:
     d = json.load(sys.stdin)

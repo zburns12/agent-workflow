@@ -166,10 +166,12 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   <branch> [--draft-pr --title <text> --body-file <file>]`; main checkout
   only, `agent/<client>-<slug>` branches only, never the default branch,
   one explicit URL and refspec, never forced, every other credential helper
-  cleared, hooks off, credential / http / url / push / include and similar
-  keys in the repo's own config refused (a worker's worktree shares that
-  config), exactly one ref updated, git run with an empty HOME (`/var/empty`)
-  so `~/.netrc` is not read, no change to the repo's config; any other owner — the kit repo
+  cleared, hooks off; the push runs from a throwaway bare repository that
+  borrows the source's objects, so the source repository's config and hooks
+  (which a worker's worktree shares) cannot change who authenticates, where
+  the token goes or what is pushed; git's answer must name exactly the push
+  URL and one ref; git run with an empty HOME (`/var/empty`) so `~/.netrc` is
+  not read; python runs isolated (`-I`); no change to the repo; any other owner — the kit repo
   included — is refused with the pointer to the manual push),
   `fleet-linear.sh` (Linear writes AS THE ENGINEERING AGENT, LYS-796:
   `whoami`, `comment <LYS-n> --harness <claude|pi> --body-file <file>`,
