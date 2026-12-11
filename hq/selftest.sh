@@ -353,6 +353,21 @@ EOF
     HSID="$(rx ls --json | jq1 'd["sessions"][0]["session_id"]')"
     check "four simultaneous opens: all exit 0, one session, exactly three panes, one of each label" "$(if [[ $ORC -eq 0 && "$(nsess)" == 1 && "$(rx block ls -s "$HSID" --json | jq1 'sorted(b["label"] for b in d["blocks"])')" == "['hq-monitor', 'hq-orchestrator', 'hq-shell']" && "$(cat "$T"/open.?.out | grep -c '^created HQ session')" == 1 ]]; then echo 0; else echo 1; fi)" "$(cat "$T"/open.?.out; labels "$HSID")"
     HORCH="$(rx block ls -s "$HSID" --json | jq1 '[b["block_id"] for b in d["blocks"] if b["label"]=="hq-orchestrator"][0]')"
+    # A failed label on the first pane must not leave a session open that no later open can find.
+    NORENAME="$T/norename-rex"
+    cat > "$NORENAME" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do [[ "\$a" == rename ]] && { echo "rename refused (test)" >&2; exit 1; }; done
+exec "$REAL" "\$@"
+EOF
+    chmod +x "$NORENAME"; rx kill "$HSID" >/dev/null 2>&1
+    OUT="$(HQ_REX_BIN="$NORENAME" "$HQ" open 2>&1)"; RC=$?
+    check "open whose first label fails: exit 1, the session it made is removed, says so" "$(if [[ $RC -eq 1 && "$(nsess)" == 0 ]] && has "$OUT" "removed again"; then echo 0; else echo 1; fi)" "$OUT"
+    OUT="$(TMPDIR="$T/other-tmp" "$HQ" open 2>&1)"; RC=$?
+    check "the open lock does not depend on TMPDIR or the server's spelling (one file per account)" "$(if [[ $RC -eq 0 && "$(python3 -B -c 'import os,sys; sys.path.insert(0, sys.argv[1]); import hq_rex; a=hq_rex.OpenLock().path; os.environ["TMPDIR"]="/nonexistent"; os.environ["HOME"]="/nonexistent"; print(a == hq_rex.OpenLock().path and a.endswith("/.local/state/lysten-hq/open.lock"))' "$KIT/hq")" == True ]]; then echo 0; else echo 1; fi)" "$OUT"
+    "$HQ" open >/dev/null 2>&1
+    HSID="$(rx ls --json | jq1 'd["sessions"][0]["session_id"]')"
+    HORCH="$(rx block ls -s "$HSID" --json | jq1 '[b["block_id"] for b in d["blocks"] if b["label"]=="hq-orchestrator"][0]')"
     HMON="$(rx block ls -s "$HSID" --json | jq1 '[b["block_id"] for b in d["blocks"] if b["label"]=="hq-monitor"][0]')"
     check "open: the orchestrator pane is a plain shell — no agent was launched" "$(if P="$(rx block call -s "$HSID" -b "$HORCH" process 2>&1)"; ! has "$P" claude && ! has "$P" pi-orchestrator && ! has "$P" codex; then echo 0; else echo 1; fi)"
     check "open: focus stayed on the first pane" "$(if [[ "$(rx session inspect "$HSID" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$HORCH" ]]; then echo 0; else echo 1; fi)"

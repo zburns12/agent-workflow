@@ -318,21 +318,25 @@ def _split(rex, sid, anchor, direction, ratio, label, cwd, command):
 class OpenLock(object):
     """One `open` at a time per user (whatever the server: two spellings of one socket
     address must not get two locks), so two at the same instant cannot each create a
-    monitor pane. An flock on an empty file in the temp directory: held
+    monitor pane. An flock on an empty file at ONE place per account — the home
+    directory from the password database, not $HOME or $TMPDIR, so two callers with
+    different environments still meet on the same file: held
     only while `open` runs, released by the kernel if the process dies, and it carries
     no data — the layout is still found by pane labels alone. Waits up to WAIT seconds."""
 
     WAIT = 30.0
 
     def __init__(self):
-        import tempfile
-        self.path = os.path.join(tempfile.gettempdir(), "lysten-hq-open.%d.lock" % os.getuid())
+        import pwd
+        self.dir = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local", "state", "lysten-hq")
+        self.path = os.path.join(self.dir, "open.lock")
         self.fd = None
 
     def __enter__(self):
         import fcntl
         import time
         try:
+            os.makedirs(self.dir, mode=0o700, exist_ok=True)
             fd = os.open(self.path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0), 0o600)
         except OSError as e:
             raise RexError("cannot take the HQ open lock %s: %s. Nothing was changed." % (clean(self.path), e))
@@ -409,7 +413,16 @@ def _open_hq(kit, adopt=False):
                 raise RexError("create the HQ session: rex returned no ids")
             rc, _, err = rex.run(["block", "rename", "-s", sid, first, L_ORCH])
             if rc != 0:
-                raise RexError("label the orchestrator pane: rex exit %d: %s (session %s was created)" % (rc, clean(err), sid))
+                rc, _, err = rex.run(["block", "rename", "-s", sid, first, L_ORCH])
+            if rc != 0:
+                # Without its label the new session could never be found again, and the next
+                # open would make a second one. It is seconds old, empty and HQ's own: remove it.
+                krc, _, kerr = rex.run(["kill", sid])
+                raise RexError("label the orchestrator pane: rex exit %d: %s. %s" % (
+                    rc, clean(err),
+                    "The session just created for HQ was removed again; nothing is left behind." if krc == 0 else
+                    "The session just created for HQ (%s) could NOT be removed (%s): close it by hand before "
+                    "running open again, or there will be two." % (sid, clean(kerr))))
             mine[L_ORCH] = {"block_id": first}
             lines.append("created HQ session %s — the left pane is a shell in orchestrator/; HQ never starts an orchestrator" % sid)
     if L_MONITOR not in mine:

@@ -105,28 +105,39 @@ ledger's client slug — already the short alias used in `routing/classes.tsv`.
 Nothing to build. Requirements: this kit checkout, `python3` (3.8+, standard
 library only) and the Rex CLI the fleet driver already uses.
 
-### Rex config change (proposed — not applied; needs Zach's approval)
+### Rex config (applied 2026-12-11, with Zach's approval)
 
-This Mac has **no** `~/.config/rex/init.lua` today (`rex config check`:
-`exists: no`), so the whole change is a new three-line file, then
-`rex config reload`:
+This Mac had no Rex config (`rex config check`: `exists: no`), so nothing was
+overwritten. `~/.config/rex/init.lua` is now:
 
 ```lua
--- ~/.config/rex/init.lua
-dofile(os.getenv("HOME") .. "/code/agent-workflow/hq/init.lua")
+-- scratch ledger for the visual trial; delete this line to read the real ledger
+LYSTEN_HQ_ENV = { FLEET_TASK_DIR = "…", FLEET_INBOX = "…", FLEET_MOCK_DIR = "…" }
+dofile(os.getenv("HOME") .. "/code/agent-workflow-hq/hq/init.lua")
 rex.bind("ctrl+shift+h", "lysten_hq_home")
 rex.bind("ctrl+shift+j", "lysten_hq_pick")
 ```
 
-The `dofile` line defines two actions; the two `rex.bind` lines are optional
-and the keys are a suggestion (`hq/init.lua` binds nothing itself). The path
-must be the checkout HQ runs from — until LYS-805 merges that is this
-worktree (`~/code/agent-workflow-hq`), afterwards the main checkout.
-`LYSTEN_HQ_KIT=/abs/path` in the Rex server's environment overrides where the
-actions look for `bin/hq.sh`; by default it is the directory above the loaded
-`init.lua`. Try it without touching the config:
-`rex do hq/init.lua --action lysten_hq_home` (as a script the palette list is
-not available, so `lysten_hq_pick` uses its terminal fallback).
+Loaded with `rex config reload` (the server re-reads the file; it does not
+restart — same process, every session intact). `rex keymap` lists both keys
+with no problem; neither key is a Rex for Mac default or was bound in the
+config layer. They are now taken before the terminal sees them, so a program
+that used ctrl+shift+h / j in a pane no longer gets them.
+
+- **Path.** It points at this worktree until LYS-805 merges; change it to the
+  main checkout then. `LYSTEN_HQ_KIT=/abs/path` in the Rex server's
+  environment overrides where the actions look for `bin/hq.sh`.
+- **`LYSTEN_HQ_ENV`** is optional: a table of environment variables for the
+  actions' `bin/hq.sh`. It is set here only so the palette list shows the
+  scratch test ledger instead of the real one while Phase C runs. Final form:
+  the last three lines only.
+- **Rollback.** `rm ~/.config/rex/init.lua && rex config reload` (there was
+  no file before; `rmdir ~/.config/rex` too if you like). To keep the file
+  and drop HQ, delete its lines and reload. A failed reload keeps the
+  previous keys, and nothing else on the machine was changed.
+- Try an edit without touching the config: `rex do hq/init.lua --action
+  lysten_hq_home` (as a script the palette list is not available, so
+  `lysten_hq_pick` uses its terminal fallback).
 
 | Action | Palette title | What it does |
 | --- | --- | --- |
@@ -230,8 +241,8 @@ workaround was added.
   taken for HQ's. Two sessions with HQ panes make `open` and `home` stop with
   an error rather than choose.
 - **Two `open` at the same instant** are serialized: `open` holds an `flock`
-  on an empty file in the temp directory
-  (`lysten-hq-open.<uid>.lock`, one per user whatever the server) while it runs, so the second one
+  on an empty file, `~/.local/state/lysten-hq/open.lock` (one per account,
+  whatever the server, `$TMPDIR` or `$HOME` say), while it runs, so the second one
   waits, then finds the panes by label and creates nothing (tested with four
   at once). The file holds no data and a crashed `open` leaves no stale lock.
   What it cannot cover: a pane created by hand, or by an `open` from another
@@ -264,7 +275,7 @@ kit scripts, and a private `rex server run` (own socket and state directory,
 `bin/hq.sh`.
 
 **Passed on macOS** (Darwin 27, bash 3.2.57, Python 3.15, Rex
-1.0.2-preview.2, server API revision 37) — 96 checks, 0 failed, 0 skipped.
+1.0.2-preview.2, server API revision 37) — 98 checks, 0 failed, 0 skipped.
 The NUC prototype's 71 checks passed unchanged on this Mac before anything
 was edited; on Linux (Debian 13, API revision 14) only those 71 have been run.
 
@@ -309,19 +320,36 @@ In those tests there is no Rex app (a private server has none), so they prove
 *what HQ asks for*, not what the app does. The real server, the real ledger,
 the running orchestrator and its workers were not read or touched.
 
-**Needs live verification with the Rex app** (nothing below was run):
+**Run against the real Rex app** (2026-12-11; isolated sessions only — an HQ
+session `lysten-hq` and two `hq-test-*` sessions running `sleep`, a scratch
+ledger; the real ledger, the orchestrator and its workers were not touched):
 
-1. Install the config lines above, `rex config reload`, open the palette:
-   **Lysten HQ: Pick a Worker…** shows the list (titles, second line, state at
-   the right, filter). If the app (1.0.1-preview.2) answers `unsupported`, the
-   action lands on the monitor pane instead — then the app needs an update.
-2. Choose two workers from the list and **Return to HQ**: the app shows the
-   exact session and pane each time. Does a queued `session.select` from a
-   key or the palette need Remote Control? (Expected: no — only the CLI path
-   does.)
-3. `bin/hq.sh goto` twice and `bin/hq.sh home` from the HQ shell: these use
-   `rex -C CLIENT do session.select` and need Remote Control on; note what
-   Rex says when it is off.
+- config loaded: both actions listed by `rex actions`, both keys in `rex keymap`;
+- `bin/hq.sh open` twice on the real server: one `lysten-hq` session, three
+  panes, the monitor drawing the scratch fleet; rex workers read `working`
+  with `FLEET_REX_BIN` unset (HQ's own setting, below);
+- `lysten_hq_home` with HQ closed fails with "not open"; with HQ open it
+  returns the HQ session; `lysten_hq_pick task=…` returns the exact session,
+  window and block and focuses the pane;
+- **Remote Control is off in the app**, so every session switch asked from a
+  shell is refused, with Rex's own sentence: `bin/hq.sh goto` / `home`, and
+  the actions when run with `rex -C … do`. HQ reports it and changes nothing;
+- `rex do lysten_hq_pick` (no `task`) did not return within 12 s and Rex said
+  it "may be waiting for someone to answer a prompt in a Rex app" — i.e. the
+  app (1.0.1-preview.2) took the `rex.ui.pick` prompt instead of answering
+  `unsupported`. Nobody was at the keyboard to see or answer it.
+
+**Still needs a person at the Rex app** (not verified):
+
+1. Open the palette, **Lysten HQ: Pick a Worker…** (or ctrl+shift+j): the list
+   on screen — titles, second line, state at the right, filter.
+2. Choose two workers from the list and **Return to HQ** (ctrl+shift+h): the
+   app shows the exact session and pane each time. Expected to work with
+   Remote Control off, because the app itself runs the action — unverified.
+3. If you want `bin/hq.sh goto` / `home` and the monitor's row keys to switch
+   the app too, turn on Remote Control (Settings, General). HQ never changes
+   that setting. With it off, the monitor's keys still focus the right pane
+   server-side and say the app did not switch.
 4. `open --adopt` from the real orchestrator pane, twice: one orchestrator, no
    duplicate, pane sizes acceptable (ratios 45 / 38 are a first guess).
 5. Monitor against the real ledger with two scratch tasks in different states;
@@ -342,15 +370,23 @@ substitute for it.
    (`claim`, `launched`, `phase`, `evidence`), so a changed command line or a
    new required flag shows there first.
 2. **The Rex CLI on this Mac.** `rex` is not on PATH and the app is
-   `/Applications/Rex.app`, not `Rex Beta.app`. HQ now looks in both bundles,
-   but `drivers/rex.sh` (which HQ's WORKER column goes through) only knows
-   `Rex Beta.app`: the monitor needs `FLEET_REX_BIN` (or
-   `FLEET_REX_APP_BIN`) set the way the orchestrator's environment sets it.
-   `open` passes it to the monitor pane when it is set where `open` runs.
-   Without it every rex worker reads `unknown` (visible, not wrong, but
-   useless). HQ does not change the driver.
-3. Apply the Rex config lines (approval needed), with the path of the
-   checkout HQ will run from, and reload.
+   `/Applications/Rex.app`, not `Rex Beta.app`; `drivers/rex.sh` (which HQ's
+   WORKER column goes through) looks for neither. For now HQ scopes the fix
+   to itself: when `FLEET_REX_BIN` is unset, HQ's own `fleet-ctl.sh state`
+   calls get `FLEET_REX_BIN=<the CLI HQ resolved>` in their environment
+   (`hq_status.driver_env`). Nothing is exported, the driver is unchanged and
+   an explicit `FLEET_REX_BIN` wins. Decide after Phase C whether the driver
+   should learn the `Rex.app` path, then drop this.
+3. Rex config: change the `dofile` path to the main checkout, remove the
+   `LYSTEN_HQ_ENV` line, reload. Close the test sessions (`hq-test-one`,
+   `hq-test-two`, and `lysten-hq` if you want a fresh one).
+3a. **Audit trail.** Both Codex passes wrote their decision lines to
+   `~/.local/state/lysten-hq/audit/decisions.log` (with `pass1/`, `pass2/`
+   verdicts and logs beside it), not to the shared
+   `~/.local/state/fleet-routing/decisions.log`, so nothing was appended to a
+   file Phase C's acceptance may be reading. At integration, append those
+   `audit` lines to the shared log (they are in its 14-field format) or
+   re-run the audit normally, and note which.
 4. Adopt the real orchestrator (`bin/hq.sh open --adopt` in its pane) only
    after LYS-795; until then use `bin/hq.sh open` (its own session) if at all.
 5. Wire `hq/selftest.sh` into `gates.sh` or leave it manual — undecided;
