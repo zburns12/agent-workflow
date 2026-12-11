@@ -275,7 +275,7 @@ kit scripts, and a private `rex server run` (own socket and state directory,
 `bin/hq.sh`.
 
 **Passed on macOS** (Darwin 27, bash 3.2.57, Python 3.15, Rex
-1.0.2-preview.2, server API revision 37) — 98 checks, 0 failed, 0 skipped.
+1.0.2-preview.2, server API revision 37) — 99 checks, 0 failed, 0 skipped.
 The NUC prototype's 71 checks passed unchanged on this Mac before anything
 was edited; on Linux (Debian 13, API revision 14) only those 71 have been run.
 

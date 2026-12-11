@@ -264,6 +264,42 @@ print("fresh-ok")
 EOF
 )"
 check "the monitor's key re-reads the ledger: a closed task is refused, a changed handle is the one used" "$(if [[ "$OUT" == fresh-ok ]]; then echo 0; else echo 1; fi)" "$OUT"
+OUT="$(python3 -B - "$KIT" <<'EOF'
+import os, sys
+sys.path.insert(0, sys.argv[1] + "/hq")
+import hq_status, hq_rex
+# 1. the display limit is not a lookup limit
+line = lambda i: "fleet/t%03d\tLYS-%d\tdispatched\tnot-required\to\tmock:x" % (i, i)
+hq_status._run = lambda argv, timeout, want_stderr=False, env=None: (0, "\n".join(line(i) for i in range(1, 202)), "")
+rows, _, note, ok = hq_status.read_ledger_list("/kit")
+assert ok and len(rows) == 201 and rows[-1]["task"] == "fleet/t201", len(rows)
+# 2. a marker that cannot be looked at is not "none"
+real = os.lstat
+def deny(p, *a, **k):
+    raise PermissionError(13, "denied", p)
+os.lstat = deny
+m = hq_status.read_markers(rows[:1], "/inbox")
+os.lstat = real
+assert m == {"fleet/t001": "unreadable"}, m
+row = dict(rows[0], worker="working", marker="unreadable", review="-", lock="none")
+assert hq_status.attention(row)[0] == 0, hq_status.attention(row)
+assert hq_status.read_markers(rows[:1], "/nonexistent-inbox") == {"fleet/t001": "none"}
+# 3. a handle with no @server means the default server, whatever the environment says
+os.environ["HQ_REX_SERVER"] = "unix:///tmp/elsewhere.sock"
+seen = []
+class R(object):
+    def __init__(self, server=None, binary=None): seen.append(server)
+    def blocks(self, sid): return None
+hq_rex.Rex = R
+try:
+    hq_rex.goto_worker("rex:%s/%s/1" % ("a" * 8 + "-aaaa-4aaa-8aaa-" + "a" * 12, "b" * 8 + "-bbbb-4bbb-8bbb-" + "b" * 12), "fleet/x")
+except hq_rex.RexError:
+    pass
+assert seen == [""], seen
+print("pass3-ok")
+EOF
+)"
+check "display limit is not a lookup limit; an unreadable inbox is not 'no marker'; an unsuffixed handle means the default server" "$(if [[ "$OUT" == pass3-ok ]]; then echo 0; else echo 1; fi)" "$OUT"
 OUT="$("$HQ" goto --json '?line-4' 2>/dev/null)"; RC=$?
 check "goto --json an unreadable-line id: ok false, exit 2" "$(if [[ $RC -eq 2 && "$OUT" == '{"hq": "goto", "ok": false'* ]]; then echo 0; else echo 1; fi)" "$OUT"
 OUT="$(HQ_REX_BIN="$KIT/bin/hq.sh" HQ_REX_SERVER=unix://"$T"/none.sock "$HQ" home 2>&1)"; RC=$?

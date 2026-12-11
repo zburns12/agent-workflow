@@ -240,7 +240,10 @@ def goto_worker(handle, task, app=True, label=None):
     if parsed is None:
         raise RexError("%s: the ledger's handle is not a well-formed rex handle. Nothing was started." % task, 2)
     sid, bid, hserver = parsed
-    rex = Rex(server=hserver) if hserver else Rex()
+    # The handle names its server: a suffix, or none for the machine's default server.
+    # HQ_REX_SERVER / FLEET_REX_SERVER never redirect an existing handle (drivers/rex.sh
+    # reads it the same way), or status and navigation would look at different servers.
+    rex = Rex(server=hserver)
     blocks = rex.blocks(sid)
     if blocks is None:
         raise RexError("%s: its Rex session (%s) no longer exists. Nothing was started." % (task, sid))

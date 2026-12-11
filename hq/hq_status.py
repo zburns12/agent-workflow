@@ -214,9 +214,6 @@ def read_ledger_list(root):
             text = m.group(2)
             locks[m.group(1)] = "leftover" if text.startswith("LEFTOVER") else ("unknown" if text.startswith("UNKNOWN") else "held")
     notes = []
-    if len(rows) > MAX_TASKS:
-        notes.append("showing the first %d of %d open tasks" % (MAX_TASKS, len(rows)))
-        rows = rows[:MAX_TASKS]
     if bad:
         notes.append("%d ledger line(s) had an unexpected shape; shown under NEEDS ATTENTION" % bad)
     return rows, locks, "; ".join(notes), True
@@ -295,7 +292,9 @@ def marker_name(client, slug):
 
 
 def read_markers(rows, inbox):
-    """Completion markers by existence only: task -> finished | gates-failed | ambiguous | none."""
+    """Completion markers by existence only: task -> finished | gates-failed | ambiguous |
+    unreadable | none. Only "no such file" means none: any other failure to look
+    (permissions, I/O) is `unreadable`, so a hidden gates-failed marker cannot pass as absent."""
     names = {}
     rows = [r for r in rows if r.get("named", True)]      # a `?line-N` row has no marker name
     for r in rows:
@@ -308,12 +307,15 @@ def read_markers(rows, inbox):
             p = os.path.join(inbox, base + suffix)
             try:
                 st = os.lstat(p)
-            except OSError:
+            except (FileNotFoundError, NotADirectoryError):
                 continue
+            except OSError:
+                found = "unreadable"
+                break
             if stat.S_ISREG(st.st_mode):
                 found = word
                 break
-        if found != "none" and len(names[base.lower()]) > 1:
+        if found not in ("none", "unreadable") and len(names[base.lower()]) > 1:
             found = "ambiguous"
         res[r["task"]] = found
     return res
@@ -360,8 +362,9 @@ def attention(row):
         return 0, "worker state unknown"
     if w in ("dead", "no-handle") and phase in WAITING_ON_WORKER:
         return 0, "no live worker" if w == "dead" else "no handle recorded"
-    if row["marker"] in ("gates-failed", "ambiguous"):
-        return 0, "gates failed" if row["marker"] == "gates-failed" else "ambiguous marker"
+    if row["marker"] in ("gates-failed", "ambiguous", "unreadable"):
+        return 0, {"gates-failed": "gates failed", "ambiguous": "ambiguous marker",
+                   "unreadable": "inbox unreadable: completion markers unknown"}[row["marker"]]
     if row.get("lock") in ("leftover", "unknown"):
         return 0, "ledger lock needs a look"
     if row["review"] in ("ready", "no-pr", "claimed"):
@@ -382,6 +385,10 @@ def snapshot(root=None, state_timeout=None, now=None):
     state_timeout = min(max(state_timeout, 1.0), 60.0)
     t0 = time.time()
     rows, locks, ledger_error, ledger_ok = read_ledger_list(root)
+    if len(rows) > MAX_TASKS:
+        # A limit of the DISPLAY only: read_ledger_list (what goto looks a task up in) is never cut.
+        ledger_error = "; ".join(x for x in ("showing the first %d of %d open tasks" % (MAX_TASKS, len(rows)), ledger_error) if x)
+        rows = rows[:MAX_TASKS]
     inbox = os.environ.get("FLEET_INBOX") or os.path.join(os.path.expanduser("~"), "code", "agent-workflow", "orchestrator", "inbox")
     markers = read_markers(rows, inbox)
 
