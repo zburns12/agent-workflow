@@ -1,0 +1,362 @@
+"""hq_rex.py — the few Rex operations Lysten HQ needs (LYS-805).
+
+Navigation and layout only. Everything goes through the installed rex CLI
+with --autostart=false (HQ never starts, stops or restarts a Rex server) and
+names its target by full id. There is no call here that sends input to a
+block, closes a block or session that HQ did not just create, or launches an
+agent.
+
+Verified against the CLI of server API revision 14 (Linux) — see hq/README.md
+for what still needs a check on the Mac build.
+
+    focus a worker     rex block ls -s session:<id> --json      (must exist)
+                       rex focus -s session:<id> block:<id>     (server side)
+                       rex [-C client] do session.select session_id=… window_id=…
+    return to HQ       the same select, for the session holding the HQ panes
+    HQ layout          rex new / rex split --focus=false / rex block rename
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+
+UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+REX_HANDLE_RE = re.compile(r"rex:(%s)/(%s)/([0-9]+)(?:@(unix:///[A-Za-z0-9._/%%~+-]+))?" % (UUID, UUID))
+SERVER_RE = re.compile(r"unix:///[A-Za-z0-9._/%~+-]+")
+SESSION_ID_RE = re.compile(r"session:%s" % UUID)
+BLOCK_ID_RE = re.compile(r"block:%s" % UUID)
+WINDOW_ID_RE = re.compile(r"window:%s" % UUID)
+CLIENT_RE = re.compile(r"[A-Za-z0-9:._-]{1,80}")
+
+APP_BIN_DEFAULT = "/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+
+# Block labels are how HQ finds its own panes again — no state file.
+L_ORCH, L_MONITOR, L_SHELL = "hq-orchestrator", "hq-monitor", "hq-shell"
+HQ_LABELS = (L_ORCH, L_MONITOR, L_SHELL)
+HQ_SESSION_LABEL = "lysten-hq"
+
+TIMEOUT = "5s"
+
+
+class RexError(Exception):
+    """A Rex step failed. `code` is the exit status hq.sh should use."""
+
+    def __init__(self, msg, code=1):
+        Exception.__init__(self, msg)
+        self.code = code
+
+
+def clean(text, limit=200):
+    s = "".join(ch if 0x20 <= ord(ch) < 0x7F else "?" for ch in str(text or "")).strip()
+    return (s[: limit - 1] + "~") if len(s) > limit else (s or "-")
+
+
+def resolve_bin():
+    """HQ_REX_BIN, else FLEET_REX_BIN, else rex on PATH, else the Mac app bundle."""
+    for var in ("HQ_REX_BIN", "FLEET_REX_BIN"):
+        v = os.environ.get(var)
+        if v:
+            if os.path.isfile(v) and os.access(v, os.X_OK):
+                return v
+            raise RexError("%s=%s is not an executable file" % (var, clean(v)), 2)
+    b = shutil.which("rex")
+    if b:
+        return b
+    if os.path.isfile(APP_BIN_DEFAULT) and os.access(APP_BIN_DEFAULT, os.X_OK):
+        return APP_BIN_DEFAULT
+    raise RexError("no rex CLI found (set HQ_REX_BIN or FLEET_REX_BIN)", 2)
+
+
+def default_server():
+    """HQ_REX_SERVER, else FLEET_REX_SERVER; a unix:// socket or nothing (the local server)."""
+    v = os.environ.get("HQ_REX_SERVER") or os.environ.get("FLEET_REX_SERVER") or ""
+    if v and not SERVER_RE.fullmatch(v):
+        raise RexError("the Rex server must be a unix:///absolute/path address; remote hosts are not supported", 2)
+    return v
+
+
+class Rex(object):
+    def __init__(self, server=None, binary=None):
+        self.bin = binary or resolve_bin()
+        self.server = default_server() if server is None else server
+
+    def argv(self, args, client=None):
+        a = [self.bin, "--autostart=false", "--timeout", TIMEOUT]
+        if self.server:
+            a += ["-S", self.server]
+        if client:
+            a += ["-C", client]
+        return a + list(args)
+
+    def run(self, args, client=None):
+        """-> (rc, stdout, stderr). The caller's REX_SESSION / REX_BLOCK never pick a target."""
+        env = dict(os.environ)
+        for k in ("REX_SESSION", "REX_BLOCK", "REX_SERVER", "REX_CLIENT"):
+            env.pop(k, None)
+        try:
+            p = subprocess.run(self.argv(args, client), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, env=env, timeout=20)
+        except subprocess.TimeoutExpired:
+            return 124, "", "rex did not answer within 20s"
+        except OSError as e:
+            return 127, "", "cannot run rex: %s" % e
+        return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+
+    def json(self, args, what):
+        rc, out, err = self.run(args)
+        if rc != 0:
+            raise RexError("%s: rex exit %d: %s" % (what, rc, clean(err)), 3 if rc == 3 else 1)
+        try:
+            d = json.loads(out)
+        except ValueError:
+            raise RexError("%s: rex did not print JSON — is %s the Rex terminal's CLI?" % (what, clean(self.bin)))
+        if not isinstance(d, dict):
+            raise RexError("%s: unexpected JSON from rex" % what)
+        return d
+
+    # ── reads ────────────────────────────────────────────────────────────────
+    def whoami(self):
+        d = self.json(["whoami", "--json"], "whoami")
+        if "api_revision" not in d:
+            raise RexError("whoami: the answer has no api_revision — is %s the Rex terminal's CLI?" % clean(self.bin))
+        return d
+
+    def sessions(self):
+        d = self.json(["ls", "--json"], "list sessions")
+        out = []
+        for s in d.get("sessions") or []:
+            sid = s.get("session_id", "") if isinstance(s, dict) else ""
+            if SESSION_ID_RE.fullmatch(sid):
+                out.append({"session_id": sid, "label": clean(s.get("label"), 64)})
+        return out
+
+    def blocks(self, session_id):
+        """Blocks of a session, or None when the session does not exist."""
+        rc, out, err = self.run(["block", "ls", "-s", session_id, "--json"])
+        if rc == 3:
+            return None
+        if rc != 0:
+            raise RexError("list blocks of %s: rex exit %d: %s" % (session_id, rc, clean(err)))
+        try:
+            d = json.loads(out)
+        except ValueError:
+            raise RexError("list blocks of %s: rex did not print JSON" % session_id)
+        res = []
+        for b in (d.get("blocks") or []) if isinstance(d, dict) else []:
+            if isinstance(b, dict) and BLOCK_ID_RE.fullmatch(b.get("block_id", "")):
+                w = b.get("window_id", "")
+                res.append({"block_id": b["block_id"], "label": b.get("label", "") if isinstance(b.get("label"), str) else "",
+                            "window_id": w if WINDOW_ID_RE.fullmatch(w) else "",
+                            "placed": b.get("placement") == "placed"})
+        return res
+
+    def app_clients(self):
+        rc, out, err = self.run(["client", "ls", "--json"])
+        if rc != 0:
+            raise RexError("list clients: rex exit %d: %s" % (rc, clean(err)))
+        try:
+            d = json.loads(out)
+        except ValueError:
+            raise RexError("list clients: rex did not print JSON")
+        res = []
+        for c in (d.get("clients") or []) if isinstance(d, dict) else []:
+            info = c.get("info") if isinstance(c, dict) else None
+            if isinstance(info, dict) and info.get("kind") == "app" and isinstance(c.get("client_id"), str):
+                res.append({"client_id": c["client_id"], "label": clean(info.get("label"), 60)})
+        return res
+
+    # ── navigation ───────────────────────────────────────────────────────────
+    def pick_client(self):
+        """The app to ask: HQ_REX_CLIENT, else the only connected app. `none` skips the step."""
+        want = os.environ.get("HQ_REX_CLIENT", "")
+        if want == "none":
+            return None
+        if want:
+            if not CLIENT_RE.fullmatch(want):
+                raise RexError("HQ_REX_CLIENT has characters outside A-Z a-z 0-9 : . _ -", 2)
+            return want
+        apps = self.app_clients()
+        if len(apps) == 1:
+            return apps[0]["client_id"]
+        if not apps:
+            raise RexError("no Rex app is connected to this server, so nothing can be shown. "
+                           "Open the Rex app, or set HQ_REX_CLIENT=none to skip the app step.")
+        raise RexError("%d Rex apps are connected (%s); set HQ_REX_CLIENT to one of their labels or ids"
+                       % (len(apps), ", ".join(a["label"] for a in apps)))
+
+    def show(self, session_id, window_id=None):
+        """Ask the app to show a session. Returns a one-line description of what happened."""
+        client = self.pick_client()
+        if client is None:
+            return "app step skipped (HQ_REX_CLIENT=none)"
+        args = ["do", "session.select", "session_id=" + session_id]
+        if window_id:
+            args.append("window_id=" + window_id)
+        rc, out, err = self.run(args, client=client)
+        if rc != 0:
+            raise RexError("the Rex app did not switch (exit %d): %s. If it says Remote Control is off, turn it on in "
+                           "the app's settings, or use the app's own session picker (Change Session…)."
+                           % (rc, clean(err or out)))
+        return "shown in the Rex app"
+
+    def focus_block(self, session_id, block_id):
+        rc, out, err = self.run(["focus", "-s", session_id, block_id])
+        if rc != 0:
+            raise RexError("focus %s: rex exit %d: %s" % (block_id, rc, clean(err)))
+
+
+def parse_rex_handle(handle):
+    """rex:<session>/<block>/<pid>[@unix://sock] -> (session_id, block_id, server) or None."""
+    m = REX_HANDLE_RE.fullmatch(handle or "")
+    if not m:
+        return None
+    return "session:" + m.group(1), "block:" + m.group(2), m.group(4) or ""
+
+
+def goto_worker(handle, task):
+    """Focus the EXACT existing session and block of a worker. Never creates anything."""
+    backend = handle.split(":", 1)[0] if handle and handle != "-" else "-"
+    if backend == "-":
+        raise RexError("%s has no handle in the ledger, so there is no session to go to. Nothing was started." % task)
+    if backend != "rex":
+        raise RexError("%s runs on the %s backend, which has no Rex session to focus. Nothing was started."
+                       % (task, backend), 3)
+    parsed = parse_rex_handle(handle)
+    if parsed is None:
+        raise RexError("%s: the ledger's handle is not a well-formed rex handle. Nothing was started." % task, 2)
+    sid, bid, hserver = parsed
+    rex = Rex(server=hserver) if hserver else Rex()
+    blocks = rex.blocks(sid)
+    if blocks is None:
+        raise RexError("%s: its Rex session (%s) no longer exists. Nothing was started." % (task, sid))
+    hit = [b for b in blocks if b["block_id"] == bid]
+    if not hit:
+        raise RexError("%s: its session exists but the worker's block (%s) is gone. Nothing was started." % (task, bid))
+    rex.focus_block(sid, bid)
+    how = rex.show(sid, hit[0]["window_id"] or None)
+    return "%s -> %s %s: %s" % (task, sid, bid, how)
+
+
+def find_hq(rex):
+    """Sessions holding HQ panes: [(session_id, {label: block})]. Found by block label only."""
+    found = []
+    for s in rex.sessions():
+        blocks = rex.blocks(s["session_id"]) or []
+        mine = {}
+        for b in blocks:
+            if b["label"] in HQ_LABELS and b["placed"] and b["label"] not in mine:
+                mine[b["label"]] = b
+        if mine:
+            found.append((s["session_id"], mine))
+    return found
+
+
+def the_hq(rex):
+    found = find_hq(rex)
+    if not found:
+        raise RexError("Lysten HQ is not open on this Rex server. Open it with: bin/hq.sh open")
+    if len(found) > 1:
+        raise RexError("more than one session holds HQ panes (%s). Close the extra panes; nothing was changed."
+                       % ", ".join(f[0] for f in found))
+    return found[0]
+
+
+def go_home():
+    rex = Rex()
+    sid, mine = the_hq(rex)
+    win = next((b["window_id"] for b in mine.values() if b["window_id"]), None)
+    return "HQ %s: %s" % (sid, rex.show(sid, win))
+
+
+PASS_ENV = ("FLEET_TASK_DIR", "FLEET_INBOX", "FLEET_REX_BIN", "FLEET_REX_SERVER", "FLEET_REX_STATE_DIR",
+            "FLEET_MOCK_DIR", "HQ_REX_BIN", "HQ_REX_SERVER", "HQ_REX_CLIENT", "HQ_INTERVAL", "HQ_STATE_TIMEOUT",
+            "HQ_SHOW_RESTRICTED")
+
+
+def monitor_argv(kit):
+    """The monitor pane's command. A Rex block starts from the login environment, so the
+    caller's fleet settings are passed explicitly (names above; values are paths and numbers)."""
+    env = ["%s=%s" % (k, os.environ[k]) for k in PASS_ENV if os.environ.get(k)]
+    return ["/usr/bin/env"] + env + [os.path.join(kit, "bin", "hq.sh"), "monitor"]
+
+
+def _split(rex, sid, anchor, direction, ratio, label, cwd, command):
+    args = ["split", "-s", sid, "-b", anchor, "--split=" + direction, "--ratio", str(ratio), "--label", label,
+            "--focus=false", "-c", cwd, "--json"]
+    if command:
+        args += ["--"] + command
+    d = rex.json(args, "create the %s pane" % label)
+    ids = d.get("block_ids") or []
+    if not ids or not BLOCK_ID_RE.fullmatch(ids[0]):
+        raise RexError("create the %s pane: rex returned no block id" % label)
+    return ids[0]
+
+
+def open_hq(kit, adopt=False):
+    """Create what is missing of the HQ layout and nothing else. Returns report lines.
+
+        orchestrator | monitor
+                     | shell
+
+    Idempotent: panes are found again by label (hq-monitor, hq-shell,
+    hq-orchestrator); an existing pane is never recreated. HQ NEVER launches an
+    orchestrator: with --adopt the pane this command runs in is the
+    orchestrator (it is left untouched, not even relabelled); without it the
+    left pane is a plain shell in orchestrator/ for a human to start one in.
+    New panes are created with --focus=false, so focus stays where it was.
+    """
+    rex = Rex()
+    rex.whoami()
+    orch_dir = os.path.join(kit, "orchestrator")
+    home = os.path.expanduser("~")
+    lines = []
+    found = find_hq(rex)
+    if len(found) > 1:
+        raise RexError("more than one session holds HQ panes (%s). Close the extra panes; nothing was changed."
+                       % ", ".join(f[0] for f in found))
+    if found:
+        sid, mine = found[0]
+        lines.append("HQ exists: %s" % sid)
+    else:
+        mine = {}
+        if adopt:
+            sid, anchor = os.environ.get("REX_SESSION", ""), os.environ.get("REX_BLOCK", "")
+            if not SESSION_ID_RE.fullmatch(sid) or not BLOCK_ID_RE.fullmatch(anchor):
+                raise RexError("--adopt must run inside the orchestrator's Rex pane (REX_SESSION / REX_BLOCK are not set)", 2)
+            blocks = rex.blocks(sid)
+            if blocks is None or not any(b["block_id"] == anchor for b in blocks):
+                raise RexError("--adopt: this pane (%s) is not on the Rex server HQ talks to" % anchor)
+            lines.append("HQ adopts this session: %s (orchestrator pane %s, untouched)" % (sid, anchor))
+            mine["_anchor"] = {"block_id": anchor}
+        else:
+            d = rex.json(["new", HQ_SESSION_LABEL, "-c", orch_dir, "--window", "HQ", "--json"], "create the HQ session")
+            sid = d.get("session_id", "")
+            wins = d.get("initial_windows") or [{}]
+            first = (wins[0].get("block_ids") or [""])[0]
+            if not SESSION_ID_RE.fullmatch(sid) or not BLOCK_ID_RE.fullmatch(first):
+                raise RexError("create the HQ session: rex returned no ids")
+            rc, _, err = rex.run(["block", "rename", "-s", sid, first, L_ORCH])
+            if rc != 0:
+                raise RexError("label the orchestrator pane: rex exit %d: %s (session %s was created)" % (rc, clean(err), sid))
+            mine[L_ORCH] = {"block_id": first}
+            lines.append("created HQ session %s — the left pane is a shell in orchestrator/; HQ never starts an orchestrator" % sid)
+    if L_MONITOR not in mine:
+        if L_SHELL in mine:
+            bid = _split(rex, sid, mine[L_SHELL]["block_id"], "above", 62, L_MONITOR, kit, monitor_argv(kit))
+        else:
+            anchor = (mine.get(L_ORCH) or mine.get("_anchor"))["block_id"]
+            bid = _split(rex, sid, anchor, "right", 45, L_MONITOR, kit, monitor_argv(kit))
+        mine[L_MONITOR] = {"block_id": bid}
+        lines.append("created monitor pane %s" % bid)
+    else:
+        lines.append("monitor pane exists: %s" % mine[L_MONITOR]["block_id"])
+    if L_SHELL not in mine:
+        bid = _split(rex, sid, mine[L_MONITOR]["block_id"], "below", 38, L_SHELL, home, None)
+        mine[L_SHELL] = {"block_id": bid}
+        lines.append("created shell pane %s" % bid)
+    else:
+        lines.append("shell pane exists: %s" % mine[L_SHELL]["block_id"])
+    lines.append("session: %s" % sid)
+    return lines

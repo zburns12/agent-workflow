@@ -1,0 +1,349 @@
+#!/usr/bin/env bash
+#
+# hq/selftest.sh — self-test for Lysten HQ (LYS-805). Everything is synthetic:
+# a throwaway task ledger (FLEET_TASK_DIR), the mock driver, stub kit scripts,
+# and — for the Rex part — a PRIVATE `rex server run` on its own socket and
+# state directory that the test starts and stops. It never touches the real
+# ledger, the machine's Rex server, a Rex app, or any worker.
+#
+#   hq/selftest.sh            all parts; the Rex part is skipped (and says so)
+#                             when no usable rex CLI is found
+#   HQ_TEST_REX_BIN=/path/rex use this rex CLI for the Rex part
+#
+# Exit 0 when every check passed; 1 otherwise. The last line is the tally.
+
+set -u
+
+KIT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+HQ="$KIT/bin/hq.sh"
+T="$(mktemp -d "${TMPDIR:-/tmp}/hq-selftest.XXXXXX")" || exit 1
+T="$(cd "$T" && pwd -P)"
+SERVER_PID=""
+PASS=0; FAIL=0; SKIP=0
+
+cleanup() {
+    if [[ -n "$SERVER_PID" ]]; then
+        kill "$SERVER_PID" 2>/dev/null
+        wait "$SERVER_PID" 2>/dev/null
+    fi
+    rm -rf "$T"
+}
+trap cleanup EXIT
+
+ok()   { PASS=$((PASS + 1)); echo "ok:   $1"; }
+bad()  { FAIL=$((FAIL + 1)); echo "FAIL: $1"; [[ -n "${2:-}" ]] && printf '%s\n' "$2" | head -20 | sed 's/^/      /'; }
+skip() { SKIP=$((SKIP + 1)); echo "skip: $1"; }
+# check NAME CONDITION-RC [DETAIL]
+check() { if [[ "$2" -eq 0 ]]; then ok "$1"; else bad "$1" "${3:-}"; fi; }
+has()  { [[ "$1" == *"$2"* ]]; }
+
+# A clean environment: no caller's Rex location, ledger, or HQ settings.
+unset REX_SESSION REX_BLOCK REX_SERVER REX_CLIENT FLEET_REX_SERVER FLEET_REX_BIN FLEET_BACKEND
+unset HQ_REX_BIN HQ_REX_SERVER HQ_REX_CLIENT HQ_KIT_ROOT HQ_SHOW_RESTRICTED HQ_INTERVAL HQ_STATE_TIMEOUT
+export FLEET_TASK_DIR="$T/ledger" FLEET_MOCK_DIR="$T/mock" FLEET_INBOX="$T/inbox" NO_COLOR=1
+export FLEET_ACTOR_KIND=engineering-agent
+mkdir -p "$FLEET_MOCK_DIR" "$FLEET_INBOX"
+
+ft() { "$KIT/bin/fleet-task.sh" "$@" --owner hq-selftest >/dev/null 2>"$T/ft.err" || { echo "selftest: fleet-task.sh $* failed: $(cat "$T/ft.err")" >&2; exit 1; }; }
+# claim CLIENT SLUG ISSUE CLASS [HANDLE]
+claim() {
+    ft claim --client "$1" --slug "$2" --issue "$3" --class "$4" --tier T2 --harness claude --provider anthropic \
+        --model claude-sonnet-5-5 --branch "agent/$1-$2"
+    [[ -n "${5:-}" ]] && ft launched "$1/$2" --handle "$5" --worktree "$T/wt/$2" --branch "agent/$1-$2" --base -
+    return 0
+}
+mockstate() { mkdir -p "$FLEET_MOCK_DIR/$1"; echo "$2" > "$FLEET_MOCK_DIR/$1/state"; }
+if command -v sha256sum >/dev/null 2>&1; then SHA_CMD=(sha256sum); else SHA_CMD=(shasum -a 256); fi
+tree_sum() { (cd "$1" && find . -type f ! -name .gate -print0 | sort -z | xargs -0 "${SHA_CMD[@]}" 2>/dev/null; find . | sort) | "${SHA_CMD[@]}"; }
+snap() { "$HQ" status --json > "$T/snap.json" 2>"$T/snap.err"; }
+# q PYTHON-EXPR over the snapshot `s` and task map `t`; prints the value
+q() { python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); t={x["task"]:x for x in s["tasks"]}; print(eval(sys.argv[2]))' "$T/snap.json" "$1" 2>&1; }
+
+echo "== 1. adapter: synthetic ledger, mock backend"
+snap; check "an absent ledger reads as empty, ledger_ok" "$([[ "$(q 's["ledger_ok"], len(s["tasks"])')" == "(True, 0)" ]]; echo $?)" "$(cat "$T/snap.json" "$T/snap.err")"
+check "reading an absent ledger does not create it" "$([[ ! -e "$FLEET_TASK_DIR" ]]; echo $?)"
+
+claim fleet a-blocked  LYS-9001 internal mock:w.a;  mockstate w.a blocked
+claim fleet b-working  LYS-9002 internal mock:w.b;  mockstate w.b working
+claim fleet c-review   LYS-9003 internal mock:w.c;  mockstate w.c done
+ft phase fleet/c-review verifying; ft phase fleet/c-review in-review
+ft evidence fleet/c-review pr https://github.com/example/repo/pull/7
+claim fleet d-claimed  LYS-9004 internal mock:w.d;  mockstate w.d done; : > "$FLEET_INBOX/fleet--d-claimed.finished"
+claim fleet e-dead     LYS-9005 internal mock:w.gone
+claim fleet f-nohandle LYS-9006 internal
+claim abs   g-gates    LYS-9007 client-confidential mock:w.g; mockstate w.g working; : > "$FLEET_INBOX/abs--g-gates.gates-failed"
+claim abs   h-secret   LYS-9008 restricted mock:w.h; mockstate w.h working
+claim fleet i-unknown  LYS-9009 internal mock:..
+claim fleet j-closed   LYS-9010 internal mock:w.j; ft phase fleet/j-closed abandoned
+
+BEFORE="$(tree_sum "$FLEET_TASK_DIR"; tree_sum "$FLEET_MOCK_DIR"; tree_sum "$FLEET_INBOX")"
+snap
+check "status --json exits 0 on a readable ledger" $?
+check "schema 1, nine open tasks (the abandoned one is not listed)" "$([[ "$(q 's["schema"], len(s["tasks"])')" == "(1, 9)" ]]; echo $?)" "$(q 'sorted(t)')"
+exp() { check "$1" "$([[ "$(q "$2")" == "$3" ]]; echo $?)" "got: $(q "$2")"; }
+exp "blocked worker: rank 0"                    't["fleet/a-blocked"]["worker"], t["fleet/a-blocked"]["rank"]' "('blocked', 0)"
+exp "working worker: rank 2, phase kept apart"  't["fleet/b-working"]["worker"], t["fleet/b-working"]["phase"], t["fleet/b-working"]["rank"]' "('working', 'dispatched', 2)"
+exp "in-review with a PR: review ready, rank 1" 't["fleet/c-review"]["phase"], t["fleet/c-review"]["review"], t["fleet/c-review"]["rank"]' "('in-review', 'ready', 1)"
+exp "done + finished marker: claimed, rank 1"   't["fleet/d-claimed"]["review"], t["fleet/d-claimed"]["marker"], t["fleet/d-claimed"]["rank"]' "('claimed', 'finished', 1)"
+exp "missing worker while dispatched: dead, 0"  't["fleet/e-dead"]["worker"], t["fleet/e-dead"]["rank"]' "('dead', 0)"
+exp "no handle in the ledger: no-handle, 0"     't["fleet/f-nohandle"]["worker"], t["fleet/f-nohandle"]["rank"]' "('no-handle', 0)"
+exp "gates-failed marker: rank 0"               't["abs/g-gates"]["review"], t["abs/g-gates"]["rank"], t["abs/g-gates"]["class"]' "('gates-failed', 0, 'client-confidential')"
+exp "failed state read: unknown, rank 0"        't["fleet/i-unknown"]["worker"], t["fleet/i-unknown"]["rank"]' "('unknown', 0)"
+exp "harness / model / issue from the record"   't["fleet/b-working"]["harness"], t["fleet/b-working"]["model"], t["fleet/b-working"]["issue"]' "('claude', 'claude-sonnet-5-5', 'LYS-9002')"
+exp "attention-first order"                     '[x["rank"] for x in s["tasks"]] == sorted(x["rank"] for x in s["tasks"])' "True"
+exp "age comes from the ledger's updated time"  'all(isinstance(x["age_seconds"], int) and 0 <= x["age_seconds"] < 600 for x in s["tasks"])' "True"
+AFTER="$(tree_sum "$FLEET_TASK_DIR"; tree_sum "$FLEET_MOCK_DIR"; tree_sum "$FLEET_INBOX")"
+check "a read changes nothing: ledger, backend state and inbox are byte-identical" "$([[ "$BEFORE" == "$AFTER" ]]; echo $?)"
+
+TXT="$(COLUMNS=160 "$HQ" status 2>&1)"
+check "table: groups in order" "$(python3 -c 'import sys; x=sys.argv[1]; a=[x.index(g) for g in ("NEEDS ATTENTION (","REVIEW (","WORKING (")]; sys.exit(0 if a==sorted(a) else 1)' "$TXT"; echo $?)" "$TXT"
+check "table: a restricted task's slug is not shown" "$(! has "$TXT" h-secret && has "$TXT" "abs/(restricted)"; echo $?)" "$TXT"
+TXT2="$(HQ_SHOW_RESTRICTED=1 "$HQ" status 2>&1)"
+check "table: HQ_SHOW_RESTRICTED=1 shows it" "$(has "$TXT2" h-secret; echo $?)"
+
+echo "== 2. adapter: failed, slow, hostile and unsupported reads (stub kit)"
+STUB="$T/stubkit"; mkdir -p "$STUB/bin"
+cat > "$STUB/bin/fleet-task.sh" <<'EOF'
+#!/usr/bin/env bash
+case "${STUB_MODE:-ok}:$1" in
+    fail:list) echo "error: task ledger: record damaged $(printf '\033[31mX\007')" >&2; exit 2 ;;
+    *:list)
+        printf '# task\tissue\tphase\tdelivery\towner\thandle\n'
+        printf 'fleet/slow\tLYS-1\tdispatched\tnot-required\to\tmock:slow\n'
+        printf 'fleet/unsup\tLYS-2\tdispatched\tnot-required\to\tmock:unsup\n'
+        printf 'fleet/evil\tLYS-3\tdispatched\tnot-required\tow\033]0;pwn\007ner\tmock:evil\n'
+        printf 'fleet/bad\033[2Jname\tLYS-4\tdispatched\tnot-required\to\tmock:x\n'
+        printf 'fleet/worse\tLYS-5\tinvented-phase\tnot-required\to\tmock:x\n' ;;
+    *:show)
+        [[ "$2" == fleet/evil ]] && { printf 'model=\033[31mevil\nharness=$(reboot)\nupdated=never\nclass=secret\n'; exit 0; }
+        printf 'class=internal\ntier=T1\nharness=pi\nprovider=lmstudio\nmodel=m\ncreated=2026-01-01T00:00:00Z\nupdated=2026-01-01T00:00:00Z\npr=-\nretry=-\n' ;;
+esac
+EOF
+cat > "$STUB/bin/fleet-ctl.sh" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$STUB_LOG"
+case "$2" in
+    mock:slow)  sleep 30; echo working ;;
+    mock:unsup) echo "unsupported: x state" >&2; exit 3 ;;
+    mock:evil)  printf 'working\033[2J\n' ;;
+    *) echo working ;;
+esac
+EOF
+chmod +x "$STUB/bin/"*.sh
+export STUB_LOG="$T/stub.log"
+T0=$(date +%s); HQ_KIT_ROOT="$STUB" HQ_STATE_TIMEOUT=1 "$HQ" status --json > "$T/snap.json" 2>"$T/snap.err"; T1=$(date +%s)
+check "a hung state query is cut off at the deadline (took $((T1 - T0))s)" "$([[ $((T1 - T0)) -le 8 ]]; echo $?)"
+exp "timed-out read: unknown, with the reason"   't["fleet/slow"]["worker"], "timed out" in t["fleet/slow"]["worker_detail"]' "('unknown', True)"
+exp "driver exit 3: unsupported, never faked"    't["fleet/unsup"]["worker"]' "unsupported"
+exp "a state word with escape bytes: unknown"    't["fleet/evil"]["worker"]' "unknown"
+exp "lines with a bad name or phase are dropped" 'sorted(t), "unexpected shape" in s["ledger_error"]' "(['fleet/evil', 'fleet/slow', 'fleet/unsup'], True)"
+exp "hostile record values become ?"             't["fleet/evil"]["model"], t["fleet/evil"]["harness"], t["fleet/evil"]["class"], t["fleet/evil"]["updated"], t["fleet/evil"]["age_seconds"]' "('?', '?', '?', '?', None)"
+check "no control byte anywhere in the snapshot or the table" "$(python3 -c '
+import json,sys,re
+raw=open(sys.argv[1]).read(); s=json.loads(raw)
+flat=json.dumps(s, ensure_ascii=False)
+sys.exit(1 if re.search(r"[\x00-\x09\x0b-\x1f\x7f]", flat) or "\\u001b" in raw or "\\u0007" in raw else 0)' "$T/snap.json"; echo $?)"
+TXT="$(HQ_KIT_ROOT="$STUB" HQ_STATE_TIMEOUT=1 "$HQ" status 2>&1)"
+check "the table has no escape bytes (NO_COLOR)" "$(printf '%s' "$TXT" | LC_ALL=C grep -q "$(printf '[\001-\010\013-\037\177]')"; [[ $? -ne 0 ]]; echo $?)"
+check "only \`state\` is ever asked of fleet-ctl.sh" "$(! grep -qv '^state ' "$STUB_LOG"; echo $?)" "$(cat "$STUB_LOG")"
+STUB_MODE=fail HQ_KIT_ROOT="$STUB" "$HQ" status --json > "$T/snap.json" 2>/dev/null; RC=$?
+exp "failed ledger read: ledger_ok false, sanitized reason" 's["ledger_ok"], s["tasks"], "exit 2" in s["ledger_error"], "\x1b" in s["ledger_error"]' "(False, [], True, False)"
+check "failed ledger read: status exits 1" "$([[ $RC -eq 1 ]]; echo $?)"
+TXT="$(STUB_MODE=fail HQ_KIT_ROOT="$STUB" "$HQ" monitor --once 2>&1)"; RC=$?
+check "monitor --once says LEDGER READ FAILED and exits 1" "$(has "$TXT" "LEDGER READ FAILED" && [[ $RC -eq 1 ]]; echo $?)" "$TXT"
+OUT="$(python3 -B - "$KIT" <<'EOF'
+import sys, time
+sys.path.insert(0, sys.argv[1] + "/hq")
+import hq_view
+good = {"schema": 1, "read_at": int(time.time()) - 90, "took_seconds": 0.1, "ledger_ok": True, "ledger_error": "", "tasks": [
+    {"task": "fleet/x", "client": "fleet", "slug": "x", "issue": "LYS-1", "phase": "dispatched", "worker": "working",
+     "review": "-", "rank": 2, "attention": "working", "age_seconds": 5, "backend": "rex", "class": "internal",
+     "harness": "claude", "model": "m", "handle": "rex:x", "marker": "none", "lock": "none", "retries": 0, "delivery": "not-required", "worker_detail": ""}]}
+failed = {"schema": 1, "read_at": int(time.time()), "took_seconds": 0.1, "ledger_ok": False, "ledger_error": "ledger list failed (exit 2): boom", "tasks": []}
+shown, last, since = hq_view.with_stale(good, None, None)
+assert shown is good and since is None
+shown, last, since = hq_view.with_stale(failed, last, since)
+assert last is good and since == good["read_at"] and shown["tasks"][0]["stale"] is True
+lines, keymap = hq_view.render(shown, 140, False, {}, since)
+text = "\n".join(lines)
+assert "STALE by" in text and "boom" in text and "STALE" in lines[-1], text
+unknown = dict(good, tasks=[dict(good["tasks"][0], worker="unknown", rank=0, attention="worker state unknown", worker_detail="state query timed out after 5s")])
+text = "\n".join(hq_view.render(unknown, 160, False, {"fleet/x": ("working", time.time() - 40)})[0])
+assert "was working" in text and "timed out" in text, text
+assert list(keymap) == ["1"], keymap
+print("stale-ok")
+EOF
+)"
+check "stale: a failed read shows the last good rows marked STALE with their age; unknown rows say what was last known" "$([[ "$OUT" == stale-ok ]]; echo $?)" "$OUT"
+
+echo "== 3. monitor on a pty: draws, refreshes on r, quits on q, restores the terminal"
+OUT="$(HQ_INTERVAL=5 python3 - "$HQ" <<'EOF'
+import os, pty, select, sys, time, termios
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(sys.argv[1], [sys.argv[1], "monitor"])
+buf = b""
+def pump(until, deadline):
+    global buf
+    end = time.time() + deadline
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.2)
+        if r:
+            try:
+                d = os.read(fd, 65536)
+            except OSError:
+                return False
+            if not d:
+                return False
+            buf += d
+            if until(buf):
+                return True
+    return False
+assert pump(lambda b: b.count(b"LYSTEN HQ") >= 1 and b"NEEDS ATTENTION" in b, 20), "no first frame"
+os.write(fd, b"r")
+assert pump(lambda b: b.count(b"LYSTEN HQ") >= 2, 20), "r did not redraw"
+os.write(fd, b"q")
+pump(lambda b: False, 2)
+_, status = os.waitpid(pid, 0)
+assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0, status
+assert b"\x1b[?1049l" in buf and b"\x1b[?25h" in buf, "terminal not restored"
+print("pty-ok")
+EOF
+)"
+check "monitor pty session" "$([[ "$OUT" == pty-ok ]]; echo $?)" "$OUT"
+AFTER2="$(tree_sum "$FLEET_TASK_DIR"; tree_sum "$FLEET_MOCK_DIR"; tree_sum "$FLEET_INBOX")"
+check "the monitor changed nothing either" "$([[ "$BEFORE" == "$AFTER2" ]]; echo $?)"
+
+echo "== 4. navigation refusals that need no Rex"
+OUT="$(HQ_REX_BIN=/bin/true "$HQ" goto fleet/b-working 2>&1)"; RC=$?
+check "goto a mock-backend task: exit 3, says nothing was started" "$([[ $RC -eq 3 ]] && has "$OUT" "Nothing was started"; echo $?)" "$OUT"
+OUT="$(HQ_REX_BIN=/bin/true "$HQ" goto fleet/f-nohandle 2>&1)"; RC=$?
+check "goto a task with no handle: exit 1" "$([[ $RC -eq 1 ]] && has "$OUT" "no handle"; echo $?)" "$OUT"
+OUT="$(HQ_REX_BIN=/bin/true "$HQ" goto fleet/nope 2>&1)"; RC=$?
+check "goto an unknown task: exit 1" "$([[ $RC -eq 1 ]] && has "$OUT" "not an open task"; echo $?)" "$OUT"
+OUT="$("$HQ" goto 'fleet/../x' 2>&1)"; check "goto a malformed name: usage, exit 2" "$([[ $? -eq 2 ]]; echo $?)" "$OUT"
+OUT="$(HQ_REX_BIN="$KIT/bin/hq.sh" HQ_REX_SERVER=unix://"$T"/none.sock "$HQ" home 2>&1)"; RC=$?
+check "a rex binary that is not Rex is reported, exit 1" "$([[ $RC -eq 1 ]]; echo $?)" "$OUT"
+CALLS="$(grep -ohE '"fleet-(task|ctl)\.sh"\), "[a-z-]+"' "$KIT"/hq/*.py | sed -E 's/.*, "([a-z-]+)"/\1/' | sort -u | tr '\n' ' ')"
+check "hq sources run only: fleet-task.sh list, show; fleet-ctl.sh state" "$([[ "$CALLS" == "list show state " && "$(grep -cE 'fleet-(task|ctl)\.sh"' "$KIT"/hq/hq_status.py)" == 3 ]]; echo $?)" "$CALLS"
+
+echo "== 5. Rex: private server (layout, focus, return to HQ)"
+REAL="${HQ_TEST_REX_BIN:-}"
+if [[ -z "$REAL" ]]; then
+    REAL="$(command -v rex 2>/dev/null || true)"
+    [[ -z "$REAL" && -x "/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" ]] && REAL="/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+fi
+SOCK="$T/rex/s.sock"; ADDR="unix://$SOCK"
+if [[ -n "$REAL" && -x "$REAL" ]]; then
+    mkdir -p "$T/rex" && chmod 700 "$T/rex" && : > "$T/rex/init.lua"
+    "$REAL" server run --listen "$ADDR" --state-dir "$T/rex/state" --restore=false --config "$T/rex/init.lua" >"$T/rex/server.log" 2>&1 &
+    SERVER_PID=$!
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        "$REAL" --autostart=false -S "$ADDR" whoami --json 2>/dev/null | grep -q api_revision && break
+        sleep 0.5
+    done
+fi
+if [[ -z "$SERVER_PID" ]] || ! "$REAL" --autostart=false -S "$ADDR" whoami --json 2>/dev/null | grep -q api_revision; then
+    skip "no usable rex CLI (set HQ_TEST_REX_BIN) — the Rex part did not run"
+else
+    rx() { "$REAL" --autostart=false -S "$ADDR" "$@"; }
+    jq1() { python3 -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1]))' "$1"; }
+    nsess() { rx ls --json | jq1 'len(d["sessions"])'; }
+    labels() { rx block ls -s "$1" --json | jq1 'sorted((b["label"], b["block_id"]) for b in d["blocks"])'; }
+    echo "      server: $(rx whoami --json | jq1 '"build %s, API revision %s" % (d["rex_version"], d["api_revision"])')"
+    # The fake CLI: everything goes to the real one, except a client action
+    # (there is no Rex app on the private server), which is logged instead.
+    FAKE="$T/fake-rex"; export SELECT_LOG="$T/select.log"; : > "$SELECT_LOG"
+    cat > "$FAKE" <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do [[ "\$a" == session.select ]] && { echo "\$*" >> "$SELECT_LOG"; exit 0; }; done
+exec "$REAL" "\$@"
+EOF
+    chmod +x "$FAKE"
+    export HQ_REX_BIN="$FAKE" HQ_REX_SERVER="$ADDR" HQ_INTERVAL=5
+    # drivers/rex.sh resolves its own CLI (FLEET_REX_BIN, else PATH); give it the same one.
+    export FLEET_REX_BIN="$REAL"
+
+    OUT="$("$HQ" home 2>&1)"; check "home with no HQ open: error, exit 1" "$([[ $? -eq 1 ]] && has "$OUT" "not open"; echo $?)" "$OUT"
+
+    # --adopt: an existing "orchestrator" session is extended, never duplicated.
+    ORCH="$(rx new my-orchestrator -c "$T" --json -- sh -c 'echo ORCH-RUNNING; exec sleep 600')"
+    OSID="$(printf '%s' "$ORCH" | jq1 'd["session_id"]')"; OBID="$(printf '%s' "$ORCH" | jq1 'd["initial_windows"][0]["block_ids"][0]')"
+    OLABEL="$(rx block ls -s "$OSID" --json | jq1 'd["blocks"][0]["label"]')"
+    OUT="$(REX_SESSION="$OSID" REX_BLOCK="$OBID" "$HQ" open --adopt 2>&1)"; check "open --adopt: exit 0" $? "$OUT"
+    L1="$(labels "$OSID")"
+    OUT="$(REX_SESSION="$OSID" REX_BLOCK="$OBID" "$HQ" open --adopt 2>&1)"; check "open --adopt again: exit 0" $? "$OUT"
+    OUT3="$("$HQ" open 2>&1)"
+    L2="$(labels "$OSID")"
+    check "adopt: reopening (with and without --adopt) reuses the same panes" "$([[ "$L1" == "$L2" ]]; echo $?)" "$L1 / $L2"
+    check "adopt: one session, three panes, orchestrator pane label untouched" "$([[ "$(nsess)" == 1 && "$(rx block ls -s "$OSID" --json | jq1 'len(d["blocks"])')" == 3 ]] && has "$L2" "'$OLABEL', '$OBID'"; echo $?)" "$L2"
+    check "adopt: the orchestrator's program was not restarted or typed into" "$(C="$(rx capture -s "$OSID" -b "$OBID" --trim)"; [[ "$C" == "ORCH-RUNNING" ]]; echo $?)"
+    check "adopt: focus stayed on the orchestrator pane" "$([[ "$(rx session inspect "$OSID" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$OBID" ]]; echo $?)"
+    check "adopt: session label untouched" "$([[ "$(rx ls --json | jq1 'd["sessions"][0]["label"]')" == my-orchestrator ]]; echo $?)"
+    export HQ_REX_CLIENT=fake-app
+    OUT="$("$HQ" home 2>&1)"; check "home: asks the app for exactly the HQ session" "$([[ $? -eq 0 ]] && grep -q -- "-C fake-app do session.select session_id=$OSID window_id=window:" "$SELECT_LOG"; echo $?)" "$OUT $(cat "$SELECT_LOG")"
+    LUA="$(rx do "$KIT/hq/init.lua" --action lysten_hq_home --json 2>&1)"
+    check "init.lua lysten_hq_home finds the same session (no app here, so shown=false)" "$(has "$LUA" "$OSID" && has "$LUA" '"shown":false' || has "$LUA" '"shown": false'; echo $?)" "$LUA"
+    rx kill "$OSID" >/dev/null 2>&1
+
+    # A fresh HQ session.
+    OUT="$("$HQ" open 2>&1)"; check "open: exit 0" $? "$OUT"
+    HSID="$(rx ls --json | jq1 'd["sessions"][0]["session_id"]')"
+    L1="$(labels "$HSID")"
+    OUT="$("$HQ" open 2>&1)"; check "open again: exit 0" $? "$OUT"
+    L2="$(labels "$HSID")"
+    check "open twice: one session, the same three labelled panes" "$([[ "$(nsess)" == 1 && "$L1" == "$L2" ]] && has "$L1" hq-orchestrator && has "$L1" hq-monitor && has "$L1" hq-shell; echo $?)" "$L1"
+    HORCH="$(rx block ls -s "$HSID" --json | jq1 '[b["block_id"] for b in d["blocks"] if b["label"]=="hq-orchestrator"][0]')"
+    HMON="$(rx block ls -s "$HSID" --json | jq1 '[b["block_id"] for b in d["blocks"] if b["label"]=="hq-monitor"][0]')"
+    check "open: the orchestrator pane is a plain shell — no agent was launched" "$(P="$(rx block call -s "$HSID" -b "$HORCH" process 2>&1)"; ! has "$P" claude && ! has "$P" pi-orchestrator && ! has "$P" codex; echo $?)"
+    check "open: focus stayed on the first pane" "$([[ "$(rx session inspect "$HSID" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$HORCH" ]]; echo $?)"
+    SEEN=1; for _ in 1 2 3 4 5 6 7 8 9 10; do C="$(rx capture -s "$HSID" -b "$HMON" --trim 2>/dev/null)"; has "$C" "LYSTEN HQ" && has "$C" "fleet/a-blocked" && { SEEN=0; break; }; sleep 1; done
+    check "the monitor pane shows the synthetic fleet" $SEEN "$C"
+    rx block close -s "$HSID" "$HMON" >/dev/null 2>&1
+    OUT="$("$HQ" open 2>&1)"
+    L3="$(labels "$HSID")"
+    check "monitor pane closed, then open: only the monitor is recreated" "$(has "$OUT" "created monitor pane" && has "$OUT" "shell pane exists" && has "$L3" "$HORCH" && [[ "$(nsess)" == 1 && "$(rx block ls -s "$HSID" --json | jq1 'len(d["blocks"])')" == 3 ]]; echo $?)" "$OUT"
+
+    # Two synthetic "workers": plain sessions with two panes each, no agent.
+    mkworker() {   # NAME ISSUE -> sets WSID WBID WWIN WPID
+        local c; c="$(rx new "fleet/$1" -c "$T" --json -- sleep 600)"
+        WSID="$(printf '%s' "$c" | jq1 'd["session_id"]')"; WBID="$(printf '%s' "$c" | jq1 'd["initial_windows"][0]["block_ids"][0]')"
+        WWIN="$(printf '%s' "$c" | jq1 'd["initial_windows"][0]["window_id"]')"
+        rx split -s "$WSID" -b "$WBID" --json -- sleep 600 >/dev/null     # takes focus away from the worker's block
+        WPID="$(rx block call -s "$WSID" -b "$WBID" process 2>/dev/null | python3 -c 'import json,sys
+try:
+    d=json.load(sys.stdin); print(int((d.get("child") or {}).get("pid") or 0))
+except Exception: print(0)')"
+        claim fleet "$1" "$2" internal "rex:${WSID#session:}/${WBID#block:}/${WPID}@$ADDR"
+    }
+    HQ_FOCUS0="$(rx session inspect "$HSID" --json | jq1 'd["active_window_id"], d["windows"][0]["focused_block_id"]')"
+    mkworker w-one LYS-9101; S1="$WSID"; B1="$WBID"; W1="$WWIN"
+    mkworker w-two LYS-9102; S2="$WSID"; B2="$WBID"; W2="$WWIN"
+    check "background \`rex new\` (how drivers/rex.sh launches) left the HQ session's active window and focus alone (server side)" "$([[ "$(rx session inspect "$HSID" --json | jq1 'd["active_window_id"], d["windows"][0]["focused_block_id"]')" == "$HQ_FOCUS0" ]]; echo $?)"
+    N0="$(nsess)"; LB="$(tree_sum "$FLEET_TASK_DIR")"; : > "$SELECT_LOG"
+    snap
+    exp "rex handles read through fleet-ctl.sh and drivers/rex.sh: a backend state, not unknown" 't["fleet/w-one"]["worker"], t["fleet/w-one"]["backend"]' "('working', 'rex')"
+    OUT="$("$HQ" goto fleet/w-one 2>&1)"; check "goto worker one: exit 0" $? "$OUT"
+    check "goto one: the app is asked for exactly that session and window" "$(grep -qx -- ".* -C fake-app do session.select session_id=$S1 window_id=$W1" "$SELECT_LOG"; echo $?)" "$(cat "$SELECT_LOG")"
+    check "goto one: the worker's own block has focus in its session" "$([[ "$(rx session inspect "$S1" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$B1" ]]; echo $?)"
+    OUT="$(printf 'q\n' | "$HQ" pick 2>&1)"; check "pick, q: nothing chosen, exit 1" "$([[ $? -eq 1 ]] && has "$OUT" "nothing chosen"; echo $?)" "$OUT"
+    KEY="$(COLUMNS=200 "$HQ" pick </dev/null 2>/dev/null | awk '$2=="fleet/w-two"{print $1}')"
+    OUT="$(printf '%s\n' "$KEY" | "$HQ" pick 2>&1)"; check "pick worker two by its key ($KEY): exit 0" $? "$OUT"
+    check "pick two: exactly that session and window, block focused" "$(tail -1 "$SELECT_LOG" | grep -q -- "session_id=$S2 window_id=$W2\$" && [[ "$(rx session inspect "$S2" --json | jq1 'd["windows"][0]["focused_block_id"]')" == "$B2" ]]; echo $?)" "$(cat "$SELECT_LOG")"
+    OUT="$("$HQ" home 2>&1)"; check "home: back to the HQ session" "$([[ $? -eq 0 ]] && tail -1 "$SELECT_LOG" | grep -q -- "session_id=$HSID "; echo $?)" "$OUT"
+    check "navigation created no session and changed no ledger byte" "$([[ "$(nsess)" == "$N0" && "$(tree_sum "$FLEET_TASK_DIR")" == "$LB" ]]; echo $?)"
+    rx kill "$S2" >/dev/null 2>&1; : > "$SELECT_LOG"
+    OUT="$("$HQ" goto fleet/w-two 2>&1)"; RC=$?
+    check "goto a worker whose session is gone: error, exit 1, app not asked, nothing created" "$([[ $RC -eq 1 ]] && has "$OUT" "no longer exists" && has "$OUT" "Nothing was started" && [[ ! -s "$SELECT_LOG" && "$(nsess)" == $((N0 - 1)) ]]; echo $?)" "$OUT"
+    rx block close -s "$S1" "$B1" >/dev/null 2>&1
+    OUT="$("$HQ" goto fleet/w-one 2>&1)"; RC=$?
+    check "goto a worker whose block is gone: error, exit 1, app not asked" "$([[ $RC -eq 1 ]] && has "$OUT" "is gone" && [[ ! -s "$SELECT_LOG" ]]; echo $?)" "$OUT"
+    unset HQ_REX_CLIENT
+    OUT="$(HQ_REX_BIN="$REAL" "$HQ" home 2>&1)"; RC=$?
+    check "no Rex app connected: home says so, exit 1" "$([[ $RC -eq 1 ]] && has "$OUT" "no Rex app is connected"; echo $?)" "$OUT"
+    OUT="$("$HQ" doctor 2>&1)"; check "doctor: exit 0 on the private server" $? "$OUT"
+fi
+
+echo
+echo "hq-selftest: $PASS passed, $FAIL failed, $SKIP skipped"
+[[ $FAIL -eq 0 ]]
