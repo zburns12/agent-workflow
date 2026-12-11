@@ -1,0 +1,27 @@
+# routing/orchestrators.tsv — one row per orchestrator profile (LYS-791): who
+# reads Linear intake and dispatches workers, and which provider receives
+# what it reads.
+# This file is DATA: bin/fleet-policy.sh parses it field by field; it is never
+# sourced, evaluated or expanded by a shell. Every row is checked before any is
+# used: one invalid row blocks every intake read and every launch.
+# Format: whitespace-separated, five fields per row, `#` starts a comment line,
+# every field plain [A-Za-z0-9._/:@+-], `-` means "not applicable". Exactly
+# one row per name.
+#   name      the FLEET_ORCHESTRATOR value (bin/fleet-policy.sh
+#             fleet_policy_orchestrator)
+#   harness   the agent CLI the orchestrator runs in: claude | codex | pi
+#   provider  who receives what the orchestrator reads (the same pairs as
+#             routing/routes.tsv: claude -> anthropic; codex -> openai;
+#             pi -> openrouter | lmstudio)
+#   model     the model string, or `-` when the harness picks it
+#   key       the macOS keychain item NAME of the provider key: required for
+#             openrouter, `-` for every other provider (never a key value)
+# The orchestrator's highest class is the max-class of its (provider, key) row
+# in routing/providers.tsv, exactly as for a worker; no row there = it may
+# receive nothing. A separate table, not routes.tsv: those rows are worker
+# tiers that bin/launch-worker.sh --tier accepts, and an OpenRouter worker row
+# needs an upstream pin the Pi orchestrator does not have.
+#
+# name    harness  provider    model                    key
+claude    claude   anthropic   -                        -
+pi        pi       openrouter  google/gemini-4-carbon   fleet-openrouter-key

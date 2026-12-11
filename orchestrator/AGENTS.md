@@ -74,7 +74,13 @@ each OpenRouter key) may receive is in `routing/providers.tsv`, and
 (exit 5) is relaunched only on an eligible route (`T1C` for
 client-confidential pi work, `T0` for restricted). A Pi orchestrator session
 takes internal-class issues only until its own key carries a
-zero-data-retention guardrail (decision D-5; documented, not enforced).
+zero-data-retention guardrail (decision D-5). Enforced since LYS-791 by the
+tables, not by this sentence: the orchestrator's row in
+`routing/orchestrators.tsv` names its provider and key, `routing/providers.tsv`
+gives `fleet-openrouter-key` max class `internal`, `bin/fleet-intake.sh`
+withholds every issue above the asking orchestrator's class, and
+`bin/launch-worker.sh` denies a launch whose class is above it (see "Gated
+intake" below for how the asking orchestrator is known, and the limits).
 
 Escalation: a task that fails its single retry escalates ONE tier with the
 failure context attached. Decomposition exists to turn one T3 problem into
@@ -90,14 +96,21 @@ on GitHub — only the backend state query may create and remove its own temp
 file under `$TMPDIR`) before any other fleet
 action; handing a task between Claude Code and Pi is `bin/fleet-task.sh
 release` / `own` plus a reconcile, with no conversation history needed.
-Reconcile names the Linear issue to check but does not read Linear (that
-arrives with the gated intake script, LYS-791).
+Reconcile names the Linear issue to check but does not read Linear; read it
+with `bin/fleet-intake.sh show <LYS-n>` (LYS-791).
 
-1. Intake sweep — when Zach says "check intake" (or similar): query Linear
-   via MCP per `linear-intake.md` in this directory, pick up issues with
-   label `agent-intake` in state Todo, run the spec-writer
-   skill on each, post the spec + assumptions as an issue comment, move the
-   issue to In Progress, then dispatch.
+1. Intake sweep — when Zach says "check intake" (or similar): run
+   `~/code/agent-workflow/bin/fleet-intake.sh list` (per `linear-intake.md`
+   in this directory; never the Linear MCP connector), which lists issues
+   with label `agent-intake` in state Todo (then `pending-artifact` in
+   Backlog). For each shown issue run `bin/fleet-intake.sh show <LYS-n>` and
+   the spec-writer skill on that output; dispatch only an issue whose
+   approval line is `approval: approved …`, passing the four `--approval-*`
+   values the script printed. An issue printed as `withheld:`, or with
+   approval `none`, `void` or `unknown`, is reported to Zach, not fetched
+   another way and not dispatched. Post the spec + assumptions as an issue
+   comment and move the issue to In Progress (`bin/fleet-linear.sh`), then
+   dispatch.
 2. Dispatch — per task, follow the dispatch skill exactly: workers are
    launched ONLY via `~/code/agent-workflow/bin/launch-worker.sh`, which
    hands the launch to the selected backend driver (`drivers/`; T3 thread
@@ -248,7 +261,7 @@ Credentials (keychain items on this Mac; no values anywhere in the kit):
 |---|---|---|---|
 | `fleet-linear-engineering` | the engineering app's OAuth client secret (client ID in `bin/fleet-linear.conf`) | client-credentials tokens with `read,issues:create,comments:create` (fixed: another set replaces the app's credentials workspace-wide); 30-day token, one per command, revoked on exit | `bin/fleet-linear.sh` only (Pi's `linear-engineering` row stays disabled) |
 | `fleet-github-app-key` | the `lysten-fleet` App's private key (IDs in `bin/fleet-gh-token.conf`) | one-hour installation tokens: Contents read/write, Pull requests read/write, Metadata read; installed on the `lystening/*` repositories, not on the kit repo; no ruleset bypass | `bin/fleet-gh-token.sh` (directly, and as `--git-credential` for `bin/fleet-push.sh`) |
-| `fleet-linear-intake-read` | a read-only Linear personal API key (acts as Zach, team LYS) | read | nothing yet: reserved for the gated intake (LYS-791) |
+| `fleet-linear-intake-read` | a read-only Linear personal API key (acts as Zach, team LYS) | read | `bin/fleet-intake.sh` only (the gated intake, LYS-791): header on curl's stdin, never an argument, file or output |
 
 Provenance rule (LYS-796 §3): an approval counts only when it comes from a
 channel an agent credential cannot write as a human.
@@ -296,8 +309,9 @@ Remaining gaps, plainly (each with what closes it):
 - The kit repo (`zburns12/agent-workflow`) is outside the org: it has neither
   the App nor the org ruleset; its pushes stay the main-checkout push with
   Zach's login. Closes when the kit moves into `lystening`.
-- `fleet-linear-intake-read` is a personal key that acts as Zach (read-only).
-  Closes when the gated intake (LYS-791) reads with an app identity.
+- `fleet-linear-intake-read` is a personal key that acts as Zach (read-only),
+  used by `bin/fleet-intake.sh`. Closes when the intake reads with an app
+  identity.
 - All client projects share one Linear team (LYS): a token that can write one
   client's issue can write every client's. Closes with per-client teams or
   scoped apps.
@@ -324,6 +338,54 @@ Remaining gaps, plainly (each with what closes it):
   after a revoke (`FLEET_LINEAR_REVOKE_SETTLE`, default 3 s) and replaces a
   token rejected on its first request with 401 once; 403 / FORBIDDEN (a valid
   token that may not do this) is final, with no replacement.
+
+## Gated intake
+
+`bin/fleet-intake.sh` (LYS-791) is the only kit path to Linear issue
+content: `list`, `show <LYS-n>`, `approval <LYS-n> [--scope <hash>]`. It is
+read-only (writes stay in `bin/fleet-linear.sh`).
+
+- Rule: the asking orchestrator receives an issue only when the issue's class
+  is not higher than the orchestrator's highest class. The class comes from
+  the issue's project (`routing/projects.tsv` -> client ->
+  `routing/classes.tsv`); a label `data-class-client-confidential` or
+  `data-class-restricted` raises it, a label never lowers it; no project, or
+  a project with no row, is withheld as `unmapped`. The decision is made from
+  project and labels BEFORE any content is requested: a withheld issue's
+  title, description, comments, attachments and history are never fetched,
+  and it prints only its identifier, class and the reason. Today `claude`
+  receives internal and client-confidential, `pi` internal only, and
+  restricted goes to no orchestrator. Every decision is one `intake` line in
+  the decision log.
+- Execution approval: the newest move to Todo by a human account (or an issue
+  created in Todo by a human, with no state change). An edit of the title or
+  description after it voids it; re-approve by moving the issue to Todo
+  again. A comment is never an approval.
+- Which orchestrator is asking: `FLEET_ORCHESTRATOR=claude|pi`
+  (`bin/pi-orchestrator.sh` exports `pi`), `PI_CODING_AGENT_DIR` (pi) or
+  `CLAUDECODE=1` (claude); when they disagree the lower limit wins; none: the
+  script refuses (exit 2). `bin/launch-worker.sh` applies the same limit to
+  the task class (none declared: one `note:`, no check).
+
+Limits, plainly:
+- The asking orchestrator is declared by its environment, not proven.
+- Every orchestrator runs as the same macOS user, so one that goes looking
+  can read the keychain item and call Linear itself. The gate stops the
+  configured paths.
+- Claude Code's own Linear connector is Zach's account and is not controlled
+  by the kit. The rule for a Claude Code orchestrator: read intake only
+  through `fleet-intake.sh`, and never fetch an issue the script withheld.
+  For restricted work the mark is the label `data-class-restricted`, set by
+  the human at capture; the script decides from labels and project before
+  requesting any content. Nothing stops the connector from fetching such an
+  issue if the model ignores the rule.
+- A label can be removed by anyone with write access; the script reads the
+  labels as they are now.
+- An agent acting through Zach's own account (the interactive connector)
+  looks human to Linear. The approval rule cannot tell that apart.
+- Linear groups description edits; the void rule is conservative (it uses
+  `updatedAt` too) and can void an approval for an edit that started before
+  it.
 
 ## Conventions
 

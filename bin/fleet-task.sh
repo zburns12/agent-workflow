@@ -107,8 +107,8 @@
 # actor-kind is FLEET_ACTOR_KIND (human | engineering-agent | business-agent;
 # REQUIRED — a command without it is refused), actor-harness is
 # FLEET_ACTOR_HARNESS (claude | pi | -; unset = -). Both are DECLARED by the
-# caller: the ledger records them and does not prove them (separate agent
-# identities do not exist yet, LYS-796). Control characters in any field are
+# caller: the ledger records them and does not prove them (the agent
+# identities of LYS-796 act on Linear and GitHub, not on this ledger). Control characters in any field are
 # replaced by `?`, an empty field is `-`. The record is renamed into place
 # first, then its event line is appended.
 #

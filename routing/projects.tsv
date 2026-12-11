@@ -1,0 +1,33 @@
+# routing/projects.tsv — the client of every Linear project whose issues the
+# orchestrator may read through bin/fleet-intake.sh (LYS-791).
+# This file is DATA: bin/fleet-policy.sh parses it field by field; it is never
+# sourced, evaluated or expanded by a shell. Every row is checked before any is
+# used: one invalid row blocks every intake read and every launch.
+# Format: whitespace-separated, two fields per row, `#` starts a comment line,
+# every field plain [A-Za-z0-9._/:@+-]. Exactly one row per project.
+#   project  the Linear project id (a lowercase UUID; never the name)
+#   client   a client with a row in routing/classes.tsv, whose class is the
+#            class of every issue in the project (labels may raise it)
+# An issue with no project, or in a project with no row here, is WITHHELD as
+# `unmapped`: never given a default. The comment above each row names the
+# project (names change in Linear; the id does not).
+#
+# project                               client
+# Internal Work
+c30ca5ef-0286-4bfb-b007-e5f97d28a9fe  fleet
+# Better Blend Jan 7 Launch
+76314601-36b2-4b27-8ddb-7e27e39db1f7  betterblend
+# Better Blend Dashboard
+ceb59d5b-2658-424f-b7ce-a7f1a0dd35a6  betterblend
+# Better Blend - Library
+f26e8a48-ec06-4aca-8e8f-c88f0187271e  betterblend
+# Launch
+1b5ee74c-1bb1-447a-be16-af6ece49901b  betterblend
+# ABS Enrichment
+10d68e9e-1ce1-4109-9f92-d4a47d65d219  abs
+# ArcGIS
+d5301adc-eace-4cf4-8973-1c0d5d80e209  arcgis
+# Lysten Website
+cd76d13a-378f-410e-8350-a8e12e09965e  website
+# Outreach Tool
+4815f2ce-73b7-46bf-a592-8afa0ed4d0ee  outreach

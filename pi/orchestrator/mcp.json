@@ -1,9 +1,3 @@
 {
-  "mcpServers": {
-    "linear": {
-      "url": "https://mcp.linear.app/mcp",
-      "exposure": "deferred",
-      "description": "Linear: the fleet's intake queue (label agent-intake), issue comments and workflow states"
-    }
-  }
+  "mcpServers": {}
 }
