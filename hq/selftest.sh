@@ -318,6 +318,19 @@ for w in (1, 9, 20, 32, 40, 52, 64, 80, 100, 160):
     lines, keymap = hq_view.render(snap, w, max_rows=3 if w < 20 else None, message="x" * 300)
     assert max(len(x) for x in lines) <= w, (w, max(len(x) for x in lines))
     assert len(keymap) == (12 if w >= 20 else 3), (w, len(keymap))
+# 4a. ...nor taller: every row with a key is on screen, in panes of any height
+for h in (4, 6, 8, 12, 24):
+    lines, keymap = hq_view.fit(snap, 80, h, False, {}, None, "")
+    assert len(lines) + 2 <= max(h, 3), (h, len(lines))
+    shown = "\n".join(lines)
+    assert all(r["task"] in shown for r in keymap.values()), (h, sorted(keymap))
+# 4a2. an escape sequence is swallowed whole, never read as row keys
+r_fd, w_fd = os.pipe()
+rk = hq_view.RawKeys(); rk.fd = r_fd
+os.write(w_fd, b"\x1b[5~")
+assert rk.read(1) == "" and rk.read(0.2) == "", "escape bytes leaked"
+os.write(w_fd, b"5")
+assert rk.read(1) == "5"
 # 4b. a block list without placement, or a placed block without a window, is not an inventory
 class P(RealRex):
     def __init__(self): self.bin, self.server = "/bin/true", ""

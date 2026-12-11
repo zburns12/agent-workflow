@@ -307,7 +307,15 @@ class RawKeys(object):
         if not r:
             return ""
         try:
-            return os.read(self.fd, 1).decode("ascii", "replace")
+            k = os.read(self.fd, 1).decode("ascii", "replace")
+            if k == "\x1b":
+                # An escape sequence (arrows, PageUp = ESC [ 5 ~, ...): swallow all of it. Its
+                # bytes are not row keys.
+                while select.select([self.fd], [], [], 0.05)[0]:
+                    if not os.read(self.fd, 64):
+                        break
+                return ""
+            return k
         except OSError:
             return "q"
 
@@ -328,6 +336,19 @@ def with_stale(snap, last_good, stale_since):
     return shown, last_good, stale_since if stale_since is not None else last_good["read_at"]
 
 
+def fit(snap, width, height, color, previous, stale_since, message):
+    """render() with as many rows as the pane is TALL: the frame plus its two footer
+    lines never exceeds `height`, so no attention row scrolls away while its key still
+    works. Rows that do not fit get no key and are counted in the "... more" line."""
+    rows = len(snap["tasks"])
+    while True:
+        lines, keymap = render(snap, width, color, previous, stale_since, message, max_rows=rows)
+        over = len(lines) + 2 - height
+        if over <= 0 or rows == 0:
+            return lines[:max(1, height - 2)], keymap
+        rows = max(0, rows - over)
+
+
 def monitor(once=False):
     """The live fleet monitor: redraw every HQ_INTERVAL seconds until q."""
     every = interval()
@@ -344,8 +365,8 @@ def monitor(once=False):
                 snap, last_good, stale_since = with_stale(hq_status.snapshot(), last_good, stale_since)
                 width, height = term_size()
                 foot = "keys: %s go to worker   r refresh   q quit   every %ds" % ("1-9 a-z", every)
-                lines, keymap = render(snap, width, color, previous, stale_since, message,
-                                       max_rows=max(3, height - 12) if live else None)
+                lines, keymap = fit(snap, width, height, color, previous, stale_since, message) if live else \
+                    render(snap, width, color, previous, stale_since, message)
                 for t in snap["tasks"]:
                     if t["worker"] in hq_status.BACKEND_STATES and not t.get("stale"):
                         previous[t["task"]] = (t["worker"], snap["read_at"])
