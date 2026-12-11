@@ -49,8 +49,9 @@ is printed as `withheld: <LYS-n> (class <class>): <reason>` and nothing else
 of it is fetched.
 
 Approval rule: moving the issue to Todo yourself (a human account) is the
-execution approval; an issue you create directly in Todo, with no later
-state change, is approved at creation. Any edit of the title or description
+execution approval; an issue you create directly in Todo is approved at
+creation, and stays approved when the agent moves it to In Progress or In
+Review. Any edit of the title or description
 after that voids it (`approval void: scope changed`), as does a move out of
 Todo to anything but In Progress / In Review / Merged; to re-approve, move
 the issue to Todo again. A comment never approves, whatever it says, and a
@@ -58,7 +59,8 @@ move to Todo by an agent or by Linear automation is not an approval.
 Limits: the orchestrator is declared by its environment, not proven; an
 agent acting through your own account looks human to Linear; labels are
 read as they are now; Linear groups description edits, so an edit that
-started just before the approval can void it. Full list:
+started just before the approval can void it; an issue edited while it is
+being read shows `approval: unknown … run again` and no content. Full list:
 `orchestrator/AGENTS.md`, "Gated intake".
 
 ## Capture recipe (phone, between meetings)

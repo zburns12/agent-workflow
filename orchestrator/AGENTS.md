@@ -357,8 +357,10 @@ read-only (writes stay in `bin/fleet-linear.sh`).
   receives internal and client-confidential, `pi` internal only, and
   restricted goes to no orchestrator. Every decision is one `intake` line in
   the decision log.
-- Execution approval: the newest move to Todo by a human account (or an issue
-  created in Todo by a human, with no state change). An edit of the title or
+- Execution approval: the newest move to Todo by a human account, or an
+  issue created in Todo by a human (no state change and still in Todo, or
+  its oldest state change starts from Todo, so a later move to In Progress
+  keeps it). An edit of the title or
   description after it voids it; re-approve by moving the issue to Todo
   again. A comment is never an approval.
 - Which orchestrator is asking: `FLEET_ORCHESTRATOR=claude|pi`
@@ -386,6 +388,12 @@ Limits, plainly:
 - Linear groups description edits; the void rule is conservative (it uses
   `updatedAt` too) and can void an approval for an edit that started before
   it.
+- The class is read twice: in phase 1, and again with the content. If the
+  project or the class differs, the run fails closed with one line and prints
+  nothing, but the content was already requested by then. If the issue
+  changes between the content read and the end of the history read, the
+  approval is `unknown: the issue changed while it was being read; run
+  again`, and nothing but the identifier and class is printed for it.
 
 ## Conventions
 
