@@ -5,7 +5,7 @@
 #
 # Safety: every launch-worker.sh / fleet-ctl.sh run happens in a SANDBOX copy
 # of the kit under a temp dir, in which drivers/t3code.sh, drivers/cmux.sh and
-# drivers/herdr.sh are replaced by tripwires that fail the test if anything ever reaches them.
+# drivers/rex.sh are replaced by tripwires that fail the test if anything ever reaches them.
 # So even a selection bug, or the CMUX_* / T3 Code environment this may run
 # inside, cannot launch a real worker. Spawn runs set FLEET_BACKEND=mock
 # explicitly; selection checks run --plan only, with the detection variables
@@ -19,11 +19,7 @@
 # fleet-ctl cannot spawn; unsupported exit code; the t3code state-mapping
 # table (every t3 status + unknown/empty); drivers/t3code.sh's five operations
 # in a second sandbox whose t3/ws-client.mjs is a file-backed stub (no socket,
-# T3_WS_URL at the discard port); the herdr state-mapping table (every herdr
-# 0.9.5 status x explicit/heuristic + unknown/empty); drivers/herdr.sh's five
-# operations against a fake `herdr` on PATH and a fake session socket (HOME is
-# a temp dir, so its worktrees never land in the real ~/code/.worktrees); and
-# bin/t3-bump.sh's herdr section with the same fake; the Rex pieces of
+# T3_WS_URL at the discard port); the Rex pieces of
 # drivers/_contract.sh (rex_map_state for every table row, labels, server
 # refusal, CLI resolution, version compare, API fingerprint), drivers/rex.sh's
 # five operations against a fake `rex` (FLEET_REX_BIN; temp HOME), the
@@ -51,13 +47,20 @@ PASSES=0
 
 fail() { echo "SELFTEST FAIL: $*" >&2; exit 1; }
 ok()   { PASSES=$((PASSES + 1)); echo "   ok: $*" >&2; }
+# Per-section wall time (LYS-808). section_time N closes the running section
+# with one stderr line and starts N; section_time end closes the last one.
+# SECONDS is bash's whole-second clock, so a section under 1s reports 0s.
+SECTION_NOW="" SECTION_T0=0
+section_time() {
+    if [[ -n "$SECTION_NOW" ]]; then
+        echo "   time: section $SECTION_NOW $((SECONDS - SECTION_T0))s" >&2
+    fi
+    SECTION_NOW="$1" SECTION_T0=$SECONDS
+}
 
-FAKE_PID="" SOCK_PID="" HSOCK=""
+FAKE_PID=""
 cleanup() {
     [[ -n "$FAKE_PID" ]] && kill "$FAKE_PID" 2>/dev/null
-    [[ -n "$SOCK_PID" ]] && kill "$SOCK_PID" 2>/dev/null
-    [[ -n "$HSOCK" ]] && rm -f "$HSOCK"
-    rm -f "$WORK"/herdrstub/running-* 2>/dev/null   # fake herdr servers exit on this
     if [[ "$KEEP" != "--keep" ]]; then rm -rf "$WORK"; else echo "kept: $WORK" >&2; fi
 }
 trap cleanup EXIT
@@ -121,6 +124,7 @@ route_agent() {
     esac
 }
 
+section_time 1
 echo "== 1. launch-worker.sh has no backend-specific call" >&2
 LW="$KIT_ROOT/bin/launch-worker.sh"
 if grep -nE 'ws-client|dispatch\.sh|T3_WS_URL|T3CODE_THREADS_TOKEN|T3_PORT|websocket|api/auth|curl|start-turn' "$LW" >&2; then
@@ -132,6 +136,7 @@ if grep -vE '^[[:space:]]*#' "$LW" | grep -nE '(^|[;&|(]|\$\()[[:space:]]*cmux[[
 fi
 ok "no ws-client / dispatch.sh / T3 URL+token / cmux call"
 
+section_time 2
 echo "== 2. sandbox kit with tripwire drivers" >&2
 SB="$WORK/kit"
 mkdir -p "$SB/bin" "$SB/drivers" "$SB/t3" "$SB/routing"
@@ -140,7 +145,7 @@ policy_kit "$SB"
 cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$SB/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/mock.sh" "$SB/drivers/"
 cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB/t3/"
-for real in t3code cmux herdr rex; do
+for real in t3code cmux rex; do
     cat > "$SB/drivers/$real.sh" <<EOF
 #!/usr/bin/env bash
 echo "SELFTEST TRIPWIRE: drivers/$real.sh was invoked (\$*)" >&2
@@ -153,6 +158,7 @@ SB_LW="$SB/bin/launch-worker.sh"
 SB_CTL="$SB/bin/fleet-ctl.sh"
 ok "sandbox at $SB"
 
+section_time 3
 echo "== 3. scratch repo" >&2
 # make_scratch_repo DIR — a one-commit repo on main.
 make_scratch_repo() {
@@ -168,6 +174,7 @@ printf '# selftest spec\nSPEC-MARKER-7f3a\n' > "$SPEC"
 LAUNCH_ARGS=(--client selftest --task-slug seam --tier T3 --spec "$SPEC" --repo "$REPO")
 ok "scratch repo at $REPO"
 
+section_time 4
 echo "== 4. --plan is side-effect free" >&2
 snapshot() {
     git -C "$REPO" for-each-ref --format='%(refname) %(objectname)'
@@ -185,6 +192,7 @@ grep -qx 'branch: agent/selftest-seam' <<<"$PLAN_OUT" || fail "--plan branch lin
 [[ ! -e "$FLEET_MOCK_DIR" ]] || fail "--plan created the mock state dir"
 ok "--plan touched nothing and resolved backend mock"
 
+section_time 5
 echo "== 5. backend selection order (--plan only)" >&2
 # plan_backend [VAR=value ...] — the backend a clean environment plus the
 # given variables resolves to; prints 'exit:<rc>' when it fails.
@@ -213,19 +221,20 @@ expect_backend cmux   FLEET_BACKEND=cmux
 expect_backend exit:2 FLEET_BACKEND=bogus
 expect_backend exit:2 FLEET_BACKEND=../bin/launch-worker
 expect_backend exit:2 FLEET_CONTROL_PLANE=bogus
-expect_backend herdr  FLEET_BACKEND=herdr CMUX_WORKSPACE_ID=ws-selftest
-# herdr is selected explicitly only: a herdr pane's own environment never
-# selects it (LYS-699).
-expect_backend t3code HERDR_ENV=1 HERDR_SESSION=fleet HERDR_PANE_ID=w1:p1
-expect_backend cmux   HERDR_ENV=1 HERDR_PANE_ID=w1:p1 CMUX_SURFACE_ID=sf-selftest
-HPLAN="$(env -u FLEET_HERDR_SESSION -u FLEET_HERDR_PERMISSION_MODE FLEET_BACKEND=herdr "$SB_LW" "${LAUNCH_ARGS[@]}" --plan)" \
-    || fail "herdr --plan exited non-zero"
-grep -qx 'herdr-session: fleet' <<<"$HPLAN" && grep -qx 'herdr-permission-mode: auto' <<<"$HPLAN" \
-    || fail "herdr --plan lacks the session / permission-mode defaults: $HPLAN"
-HPLAN="$(FLEET_BACKEND=herdr FLEET_HERDR_SESSION=fleet-x FLEET_HERDR_PERMISSION_MODE=default "$SB_LW" "${LAUNCH_ARGS[@]}" --plan)"
-grep -qx 'herdr-session: fleet-x' <<<"$HPLAN" && grep -qx 'herdr-permission-mode: default' <<<"$HPLAN" \
-    || fail "herdr --plan ignores FLEET_HERDR_SESSION / FLEET_HERDR_PERMISSION_MODE: $HPLAN"
-ok "herdr --plan prints the session and permission mode it would use"
+# The herdr backend was removed (LYS-808): its name and its handle prefix are
+# refused exactly like any unknown backend / handle, and nothing is created.
+BEFORE5="$(snapshot)"
+rc=0; FLEET_BACKEND=herdr "$SB_LW" "${LAUNCH_ARGS[@]}" --plan >"$WORK/h5.out" 2>"$WORK/h5.err" || rc=$?
+if ! { [[ $rc -eq 2 && ! -s "$WORK/h5.out" ]] && grep -qx "error: FLEET_BACKEND must be one of: t3code cmux rex mock (got 'herdr')" "$WORK/h5.err"; }; then
+    fail "FLEET_BACKEND=herdr --plan -> exit $rc: $(cat "$WORK/h5.out" "$WORK/h5.err")"
+fi
+rc=0; "$SB_CTL" state herdr:x/y/z >"$WORK/h5.out" 2>"$WORK/h5.err" || rc=$?
+if ! { [[ $rc -eq 2 && ! -s "$WORK/h5.out" ]] \
+    && grep -qx "error: handle 'herdr:x/y/z' has no known backend prefix (expected one of: t3code cmux rex mock, as '<backend>:<id>')" "$WORK/h5.err"; }; then
+    fail "fleet-ctl state herdr:x/y/z -> exit $rc: $(cat "$WORK/h5.out" "$WORK/h5.err")"
+fi
+[[ "$(snapshot)" == "$BEFORE5" && ! -e "$WORK/TRIPPED" ]] || fail "a refused herdr backend / handle changed state"
+ok "FLEET_BACKEND=herdr --plan and fleet-ctl state herdr:x/y/z are refused as unknown (exit 2, the unknown-backend / unknown-prefix wording), nothing created"
 # Rex (LYS-725): a Rex terminal's REX_SESSION selects rex, ahead of the cmux
 # and T3 environment signals (stale CMUX_* / T3 values reach Rex terminals via
 # the Rex server's environment); explicit choices still win.
@@ -277,6 +286,7 @@ mv "$SB/drivers/mock.sh" "$SB/drivers/mock.sh.away"
 expect_backend exit:2 FLEET_BACKEND=mock
 mv "$SB/drivers/mock.sh.away" "$SB/drivers/mock.sh"
 
+section_time 6
 echo "== 6. spawn via launch-worker.sh (FLEET_BACKEND=mock)" >&2
 SPAWN_OUT="$(FLEET_BACKEND=mock "$SB_LW" "${LAUNCH_ARGS[@]}")" || fail "mock spawn exited non-zero: $SPAWN_OUT"
 echo "$SPAWN_OUT" | sed 's/^/   | /' >&2
@@ -301,6 +311,7 @@ fi
 grep -q 'branch already exists' "$WORK/respawn.err" || fail "second spawn refused for the wrong reason: $(cat "$WORK/respawn.err")"
 ok "spawn refuses an existing branch"
 
+section_time 6b
 echo "== 6b. inherited GIT_DIR / GIT_WORK_TREE cannot reach another repo" >&2
 # Decoys are throwaway repos in this temp dir — never a real repository.
 # decoy_fingerprint DIR — HEAD, every ref, and the index bytes.
@@ -341,6 +352,7 @@ GIT_DIR="$DECOY/.git" GIT_WORK_TREE="$DECOY" FLEET_BACKEND=mock \
 git -C "$REPO" show-ref --verify --quiet refs/heads/agent/selftest-gitenv || fail "mock spawn did not branch in the target repo"
 ok "mock spawn with inherited GIT_DIR/GIT_WORK_TREE branched the target repo, not the decoy"
 
+section_time 6c
 echo "== 6c. stale-kit warning (LYS-728; sandbox kit with its own git + local bare origin)" >&2
 # The kit copies above have no .git, so they never warn; this section gives a
 # copy of the mock sandbox kit its own history and a bare origin in $WORK.
@@ -518,6 +530,7 @@ grep -q "^WARNING: FLEET KIT IS STALE — $WORK/kit-partial is behind origin/mai
     || fail "partial-clone kit: expected 'behind' without a count: $(cat "$WORK/kpartial.err")"
 ok "partial-clone kit (blob:none) behind its origin -> 'behind' (count unknown), and --plan adds no objects or packs (control: plain cat-file lazy-fetches there)"
 
+section_time 7
 echo "== 7. prompt / state / output / kill via fleet-ctl.sh" >&2
 MOCK_STATE="$FLEET_MOCK_DIR/${HANDLE#mock:}/state"
 expect_state() {
@@ -556,6 +569,7 @@ expect_state_handle() {
 }
 expect_state_handle mock:w.doesnotexist dead
 
+section_time 8
 echo "== 8. entry-point and refusal rules" >&2
 expect_rc() {   # expect_rc WANT DESCRIPTION CMD...
     local want="$1" desc="$2" rc=0; shift 2
@@ -579,6 +593,7 @@ grep -qx 'unsupported: mock output — selftest' "$WORK/rc.err" || fail "unsuppo
 [[ ! -e "$WORK/TRIPPED" ]] || fail "a real driver (t3code/cmux) tripwire fired"
 ok "no real driver was invoked"
 
+section_time 9
 echo "== 9. t3code state mapping (pure function, no socket)" >&2
 # Every OrchestrationV2ShellThreadStatus at the t3 pin ("idle" + RunStatus).
 T3_STATUSES="idle preparing queued starting running waiting completed interrupted failed cancelled rolled_back"
@@ -642,54 +657,7 @@ ok "missing / archived / deleted thread -> dead, whatever its status"
   exit 0 ) || fail "fleet_valid_port accepts a non-canonical port or rejects a valid one"
 ok "fleet_valid_port: canonical decimal 1-65535 only (03773, 0x.., +n, spaces rejected)"
 
-echo "== 9b. herdr state mapping (pure function, no herdr)" >&2
-# Every herdr 0.9.5 AgentStatus (src/api/schema/common.rs).
-HERDR_STATUSES="idle working blocked done unknown"
-hmap() {   # hmap PRESENT STATUS EXPLICIT COMPLETED — herdr_map_state from the REAL contract
-    # shellcheck source=../drivers/_contract.sh
-    ( source "$KIT_ROOT/drivers/_contract.sh"; herdr_map_state "$@" )
-}
-expect_hmap() {   # expect_hmap WANT PRESENT STATUS EXPLICIT COMPLETED
-    local want="$1" got; shift
-    got="$(hmap "$@")"
-    [[ "$got" == "$want" ]] || fail "herdr_map_state $* -> '$got', expected '$want'"
-}
-for st in $HERDR_STATUSES; do
-    for explicit in true false; do
-        for completed in true false; do
-            case "$st:$explicit:$completed" in
-                blocked:*)          want=blocked ;;
-                done:true:*)        want=done ;;
-                idle:true:true)     want=done ;;
-                *)                  want=working ;;
-            esac
-            expect_hmap "$want" true "$st" "$explicit" "$completed"
-            expect_hmap dead false "$st" "$explicit" "$completed"
-        done
-    done
-    grep -qE "^#[[:space:]]+${st}[[:space:]]" "$KIT_ROOT/drivers/herdr.sh" \
-        || fail "drivers/herdr.sh mapping table comment does not list status '$st'"
-done
-ok "all 5 herdr statuses x explicit/heuristic x completion: blocked -> blocked; explicit done / explicit idle+completion -> done; heuristic done/idle -> working; gone -> dead; each listed in the driver's table"
-expect_hmap working true "" false false
-expect_hmap working true frobnicated true true
-expect_hmap working true "" true true
-expect_hmap dead "" "" "" ""
-expect_hmap dead false blocked true true
-ok "empty / unknown herdr status -> working (even explicit); not present -> dead even when blocked"
-hname() { ( source "$KIT_ROOT/drivers/_contract.sh"; herdr_agent_name "$@" ); }
-[[ "$(hname fleet herdr-driver)" == "fleet-herdr-driver" ]] || fail "short agent name changed: $(hname fleet herdr-driver)"
-[[ "$(hname BB 'Fix_It.now')" == "bb-fix_it-now" ]] || fail "agent name sanitising: $(hname BB 'Fix_It.now')"
-[[ "$(hname 9x y)" == "w-9x-y" ]] || fail "agent name must start with a letter: $(hname 9x y)"
-NA="$(hname fleet implement-long-running-worker-alpha)"; NB="$(hname fleet implement-long-running-worker-beta)"
-[[ "$NA" != "$NB" ]] || fail "two long slugs sharing a 32-char prefix collide: $NA"
-for n in "$NA" "$NB"; do
-    [[ "$n" =~ ^[a-z][a-z0-9_-]{0,31}$ ]] || fail "agent name '$n' is not a valid herdr name"
-done
-[[ "$NA" == "$(hname fleet implement-long-running-worker-alpha)" ]] || fail "agent name is not stable"
-[[ "${NA:0:23}" == "fleet-implement-long-ru" ]] || fail "long agent name lost its readable prefix: $NA"
-ok "herdr_agent_name: short names unchanged; long names keep a 23-char prefix + 8-hex hash (alpha/beta differ: $NA, $NB); always valid and stable"
-
+section_time 10
 echo "== 10. drivers/t3code.sh against a stub ws-client (sandbox, no socket)" >&2
 # Real launch-worker.sh / fleet-ctl.sh / t3code.sh; t3/ws-client.mjs replaced by
 # a stub that answers from files. T3_WS_URL points at the discard port so even
@@ -860,6 +828,7 @@ ok "output renders a ${BIG_BYTES}-byte transcript (control: the same JSON as arg
 expect_rc 2 "t3code handle with a malformed id" t3run "$SB3/bin/fleet-ctl.sh" state 't3code:bad id;rm'
 expect_rc 4 "t3code driver state invoked directly" env -u FLEET_DRIVER_CALLER "$SB3/drivers/t3code.sh" state "$H3"
 
+section_time 11
 echo "== 11. prompt '-' streams stdin through fleet-ctl (no ARG_MAX)" >&2
 BIGP="$WORK/big-prompt.txt"
 python3 -c 'import sys; sys.stdout.write("p" * 1_600_000 + "\nBIG-PROMPT-END-MARKER")' > "$BIGP"
@@ -877,6 +846,7 @@ grep -q 'BIG-PROMPT-END-MARKER' "$STUB/calls" || fail "t3code prompt did not pas
 ok "t3code prompt '-' reads stdin straight into its temp file (1.6 MB)"
 [[ ! -e "$WORK/TRIPPED" ]] || fail "a real driver (t3code/cmux) tripwire fired"
 
+section_time 12
 echo "== 12. t3code kill: real ws-client stop-thread against a fake T3 server" >&2
 # The fake server (node built-ins only) speaks just enough of the 0.1.8 wire
 # protocol — ticket, /ws upgrade with orchestrationProtocol=2, effect/rpc JSON
@@ -1025,629 +995,7 @@ fake_kill || fail "kill on a server without threadStop failed"
 ok "server without threadStop: run.interrupt on the active run, then archive"
 kill "$FAKE_PID" 2>/dev/null; wait "$FAKE_PID" 2>/dev/null || true; FAKE_PID=""
 
-echo "== 13. drivers/herdr.sh against a fake herdr (sandbox, temp HOME, no real herdr)" >&2
-# Real launch-worker.sh / fleet-ctl.sh / herdr.sh / dispatch.sh; `herdr` on PATH
-# is a stateful python fake (state in HSTUB_DIR), and the session socket is a
-# fake unix-socket server. HOME is a temp dir: dispatch.sh cuts worktrees under
-# $HOME/code/.worktrees, never the real one. The real herdr is never invoked.
-SB5="$WORK/kit-herdrstub"
-mkdir -p "$SB5/bin" "$SB5/drivers" "$SB5/t3" "$SB5/routing"
-cp "$KIT_ROOT/routing/routes.tsv" "$SB5/routing/"
-policy_kit "$SB5"
-cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$KIT_ROOT/bin/dispatch.sh" "$SB5/bin/"
-cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/herdr.sh" "$KIT_ROOT/drivers/herdr.env" "$SB5/drivers/"
-cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB5/t3/"
-for real in t3code cmux mock rex; do
-    printf '#!/usr/bin/env bash\necho "SELFTEST TRIPWIRE: drivers/%s.sh (herdr sandbox)" >&2\ntouch "%s/TRIPPED"\nexit 99\n' \
-        "$real" "$WORK" > "$SB5/drivers/$real.sh"
-done
-chmod +x "$SB5"/bin/*.sh "$SB5"/drivers/*.sh
-HSTUB="$WORK/herdrstub"; HBIN="$WORK/herdrbin"; HHOME="$WORK/hhome"
-mkdir -p "$HSTUB" "$HBIN" "$HHOME"
-cat > "$HBIN/herdr" <<'HERDRPY'
-#!/usr/bin/env python3
-# selftest fake herdr: the CLI subset drivers/herdr.sh and bin/t3-bump.sh use.
-# State: $HSTUB_DIR/state.json. Logs every argv to $HSTUB_DIR/calls.
-# Injection files in $HSTUB_DIR: version, protocol, schema, down (every API
-# call -> server_not_running), fail (every API call -> internal_error),
-# agent-start.mode (ok | blocked | fail | busy-once), close-fails.
-import json, os, sys
-# The driver starts `herdr server` with an allowlisted environment, so the
-# state dir also comes from a file next to this script.
-D = os.environ.get("HSTUB_DIR") or open(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".stubdir")).read().strip()
-argv = sys.argv[1:]
-with open(os.path.join(D, "calls"), "a") as fh:
-    fh.write(" ".join(argv) + "\n")
-def rd(name, default=""):
-    try:
-        with open(os.path.join(D, name)) as fh:
-            return fh.read().strip()
-    except OSError:
-        return default
-session = "default"
-if argv[:1] == ["--session"]:
-    session, argv = argv[1], argv[2:]
-stf = os.path.join(D, "state.json")
-st = json.load(open(stf)) if os.path.exists(stf) else {"next_ws": 1, "next_term": 1, "panes": {}, "ws": {}}
-def save():
-    json.dump(st, open(stf, "w"))
-def out(result):
-    print(json.dumps({"id": "cli", "result": result}))
-    sys.exit(0)
-def err(code, msg="stub error"):
-    sys.stderr.write(json.dumps({"error": {"code": code, "message": msg}, "id": "cli"}) + "\n")
-    sys.exit(1)
-# Version/protocol default to the sandbox pin (HERDR_PIN_FILE), so a pin bump
-# is not drift; the version/protocol files override for drift checks.
-pin = {}
-if os.environ.get("HERDR_PIN_FILE"):
-    for line in open(os.environ["HERDR_PIN_FILE"]):
-        if "=" in line and not line.startswith("#"):
-            k, v = line.strip().split("=", 1); pin[k] = v
-version = rd("version", pin.get("HERDR_VERSION", "0.9.5"))
-protocol = int(rd("protocol", pin.get("HERDR_PROTOCOL", "22")))
-if argv == ["--version"]:
-    print("herdr " + version); sys.exit(0)
-running = os.path.exists(os.path.join(D, "running-" + session))
-if argv[:1] == ["status"]:
-    print(json.dumps({"client": {"version": version, "protocol": protocol},
-                      "server": {"running": running, "version": version if running else None,
-                                 "socket": os.path.join(D, "srvsock-" + session)}}))
-    sys.exit(0)
-if argv[:2] == ["api", "schema"]:
-    sys.stdout.write(rd("schema", "STUB-SCHEMA") + "\n"); sys.exit(0)
-if argv == ["server"]:
-    # Stays alive (like the real server) while running-<session> exists, so
-    # the driver's pid/start-time ownership check has a process to look at.
-    import time
-    with open(os.path.join(D, "server-env"), "w") as fh:
-        fh.write("\n".join(sorted(os.environ)) + "\n")
-    open(os.path.join(D, "srvsock-" + session), "w").close()
-    runf = os.path.join(D, "running-" + session)
-    open(runf, "w").close()
-    while os.path.exists(runf):
-        time.sleep(0.2)
-    sys.exit(0)
-if argv[:3] == ["session", "list", "--json"]:
-    print(json.dumps({"sessions": [{"name": session, "running": running, "default": False,
-                                    "socket_path": rd("socket")}]}))
-    sys.exit(0)
-if os.path.exists(os.path.join(D, "down")) or not running:
-    err("server_not_running", "no herdr server is running")
-if os.path.exists(os.path.join(D, "fail")):
-    err("internal_error", "stub: injected failure")
-def opt(name):
-    return argv[argv.index(name) + 1] if name in argv else None
-P = st["panes"]
-cmd = argv[:2]
-if cmd == ["workspace", "create"]:
-    w = "w%d" % st["next_ws"]; st["next_ws"] += 1
-    t = "term_%d" % st["next_term"]; st["next_term"] += 1
-    pane = {"pane_id": w + ":p1", "terminal_id": t, "workspace_id": w, "tab_id": w + ":t1",
-            "cwd": opt("--cwd"), "agent_status": "unknown"}
-    P[pane["pane_id"]] = pane
-    st["ws"][w] = {"label": opt("--label"), "panes": [pane["pane_id"]]}
-    save()
-    out({"type": "workspace_created", "workspace": {"workspace_id": w, "label": opt("--label")},
-         "root_pane": pane, "tab": {"tab_id": w + ":t1"}})
-if cmd == ["pane", "rename"]:
-    if argv[2] not in P: err("pane_not_found")
-    P[argv[2]]["label"] = argv[3]; save(); out({"type": "ok"})
-if cmd == ["pane", "get"]:
-    if argv[2] not in P: err("pane_not_found", "pane %s not found" % argv[2])
-    out({"type": "pane_info", "pane": P[argv[2]]})
-if cmd == ["agent", "start"]:
-    pid = opt("--pane")
-    if pid not in P: err("agent_pane_not_found")
-    mode = rd("agent-start.mode", "ok")
-    if mode == "busy-once":
-        os.remove(os.path.join(D, "agent-start.mode")); err("agent_pane_busy", "shell not ready")
-    if mode == "fail":
-        err("agent_start_input_failed", "stub: could not type the command")
-    P[pid].update({"agent": opt("--kind"), "name": argv[2],
-                   "agent_status": "blocked" if mode == "blocked" else "idle"})
-    save()
-    if mode == "blocked":
-        err("agent_not_ready", "agent is blocked during startup and is not ready for prompts")
-    out({"type": "agent_started", "agent": P[pid], "argv": argv[argv.index("--") + 1:]})
-if cmd == ["agent", "get"]:
-    pane = P.get(argv[2]) or next((p for p in P.values() if p.get("agent") and p.get("name") == argv[2]), None)
-    if not pane or not pane.get("agent"): err("agent_not_found", "agent target %s not found" % argv[2])
-    out({"type": "agent_info", "agent": pane})
-if cmd == ["pane", "read"]:
-    if argv[2] not in P: err("pane_not_found")
-    print("SCREEN-MARKER for " + argv[2]); sys.exit(0)
-if cmd == ["workspace", "get"]:
-    w = st["ws"].get(argv[2])
-    if not w: err("workspace_not_found")
-    out({"type": "workspace_info", "workspace": {"workspace_id": argv[2], "pane_count": len(w["panes"])}})
-if cmd in (["workspace", "close"], ["pane", "close"]):
-    if os.path.exists(os.path.join(D, "close-fails")): err("internal_error", "stub: close failed")
-    if cmd[0] == "workspace":
-        w = st["ws"].pop(argv[2], None)
-        if not w: err("workspace_not_found")
-        for pid in w["panes"]: P.pop(pid, None)
-    else:
-        if argv[2] not in P: err("pane_not_found")
-        wid = P[argv[2]]["workspace_id"]
-        if os.path.exists(os.path.join(D, "split-on-close")):
-            # Another client splits the workspace right before our close lands.
-            os.remove(os.path.join(D, "split-on-close"))
-            P[wid + ":p9"] = {"pane_id": wid + ":p9", "terminal_id": "term_racer", "workspace_id": wid,
-                              "agent_status": "unknown"}
-            st["ws"][wid]["panes"].append(wid + ":p9")
-        P.pop(argv[2])
-        w = st["ws"].get(wid)
-        if w and argv[2] in w["panes"]:
-            w["panes"].remove(argv[2])
-        if w is not None and not w["panes"]:
-            st["ws"].pop(wid)        # herdr drops a workspace whose last pane closed
-    save(); out({"type": "ok"})
-err("stub_unsupported", "stub: unsupported " + " ".join(argv))
-HERDRPY
-chmod +x "$HBIN/herdr"
-printf '%s\n' "$HSTUB" > "$HBIN/.stubdir"
-# hset PANE JSON — merge JSON into the fake's pane record (null deletes a key).
-hset() {
-    python3 -c '
-import json, sys
-f, pane, patch = sys.argv[1], sys.argv[2], json.loads(sys.argv[3])
-st = json.load(open(f))
-for k, v in patch.items():
-    if v is None:
-        st["panes"][pane].pop(k, None)
-    else:
-        st["panes"][pane][k] = v
-json.dump(st, open(f, "w"))
-' "$HSTUB/state.json" "$1" "$2"
-}
-# Fake session socket: one JSON request per connection, logged to
-# $HSTUB/socket-requests (one JSON object per line); reply from
-# $HSTUB/socket-reply.json if present, else success. Short path: macOS caps
-# unix socket paths at 104 bytes.
-HSOCK="$(mktemp -u /tmp/fst-herdr.XXXXXX)"
-printf '%s\n' "$HSOCK" > "$HSTUB/socket"
-cat > "$WORK/fake-herdr-sock.py" <<'SOCKPY'
-import json, os, socket, sys
-path, logf, replyf, readyf = sys.argv[1:5]
-srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-srv.bind(path); srv.listen(4)
-open(readyf, "w").close()
-while True:
-    conn, _ = srv.accept()
-    buf = b""
-    while not buf.endswith(b"\n"):
-        chunk = conn.recv(1 << 20)
-        if not chunk:
-            break
-        buf += chunk
-    req = json.loads(buf.decode())
-    with open(logf, "a") as fh:
-        fh.write(json.dumps(req) + "\n")
-    if os.path.exists(replyf):
-        reply = json.load(open(replyf))
-    else:
-        reply = {"id": req["id"], "result": {"type": "agent_prompted", "agent": {}}}
-    conn.sendall((json.dumps(reply) + "\n").encode())
-    conn.close()
-SOCKPY
-python3 "$WORK/fake-herdr-sock.py" "$HSOCK" "$HSTUB/socket-requests" "$HSTUB/socket-reply.json" "$HSTUB/socket-ready" &
-SOCK_PID=$!
-for _ in $(seq 1 50); do [[ -e "$HSTUB/socket-ready" ]] && break; sleep 0.1; done
-[[ -e "$HSTUB/socket-ready" ]] || fail "fake herdr socket did not start"
-# The sandbox pin matches the fake's schema, so a clean spawn warns nothing.
-STUB_SCHEMA_SHA="$(printf 'STUB-SCHEMA\n' | shasum -a 256 | cut -d' ' -f1)"
-sed -i.bak "s/^HERDR_SCHEMA_SHA256=.*/HERDR_SCHEMA_SHA256=$STUB_SCHEMA_SHA/" "$SB5/drivers/herdr.env" && rm -f "$SB5/drivers/herdr.env.bak"
-HPIN="$(. "$SB5/drivers/herdr.env"; echo "$HERDR_VERSION")"
-# A repo with a local bare origin (dispatch.sh fetches origin and cuts from
-# origin's default branch).
-HREPO="$WORK/scratch-repo-herdr"
-make_scratch_repo "$HREPO"
-git clone -q --bare "$HREPO" "$WORK/herdr-origin.git"
-git -C "$HREPO" remote add origin "$WORK/herdr-origin.git"
-git -C "$HREPO" fetch -q origin
-git -C "$HREPO" remote set-head origin --auto >/dev/null
-# hrun CMD... — run with the fake herdr first on PATH, temp HOME, and the
-# caller-environment hazards the driver must keep out of the server env.
-hrun() {
-    env PATH="$HBIN:$PATH" HOME="$HHOME" HSTUB_DIR="$HSTUB" FLEET_HERDR_SESSION=fleet-selftest \
-        HERDR_PIN_FILE="$SB5/drivers/herdr.env" FLEET_HERDR_STATE_DIR="$WORK/herdr-own" CLAUDECODE=1 CMUX_SURFACE_ID=sf-selftest HERDR_SOCKET_PATH=/nonexistent/herdr.sock "$@"
-}
-hspawn() {   # hspawn SLUG [ENV=VAL...] — launch-worker.sh with FLEET_BACKEND=herdr
-    local slug="$1"; shift
-    hrun env FLEET_BACKEND=herdr "$@" "$SB5/bin/launch-worker.sh" --client selftest --task-slug "$slug" \
-        --tier T3 --spec "$SPEC" --repo "${HSPAWN_REPO:-$HREPO}"
-}
-
-HOUT="$(hspawn hstub 2>"$WORK/hspawn.err")" || fail "herdr spawn exited non-zero: $(cat "$WORK/hspawn.err")"
-echo "$HOUT" | sed 's/^/   | /' >&2
-hline() { sed -n "s/^$1: //p" <<<"$HOUT" | head -1; }
-HH="$(hline handle)"
-[[ "$HH" == "herdr:fleet-selftest/w1:p1/term_1" ]] || fail "herdr handle '$HH' (expected herdr:<session>/<pane>/<terminal>)"
-HWT="$(hline worktree)"
-[[ "$HWT" == "$HHOME/code/.worktrees/selftest/hstub" && -d "$HWT" ]] || fail "herdr worktree line '$HWT'"
-[[ "$(git -C "$HWT" rev-parse --abbrev-ref HEAD)" == "agent/selftest-hstub" ]] || fail "herdr worktree not on agent/selftest-hstub"
-if git -C "$HWT" rev-parse --abbrev-ref --symbolic-full-name '@{u}' >/dev/null 2>&1; then fail "herdr worktree branch has an upstream"; fi
-cmp -s "$SPEC" "$HWT/.agent/SPEC.md" || fail "spec not copied to <worktree>/.agent/SPEC.md"
-[[ "$(hline branch)" == "agent/selftest-hstub" ]] || fail "herdr branch line"
-[[ "$(hline base)" == origin/main* ]] || fail "herdr base line '$(hline base)'"
-T3_MODEL="$(route_col "$SB5" T3 4)"
-[[ -n "$T3_MODEL" ]] || fail "route table T3 model unreadable"
-[[ "$(hline model)" == "claudeAgent/${T3_MODEL} "* ]] || fail "herdr model line '$(hline model)'"
-hline session | grep -q '^fleet-selftest (server started by this spawn' || fail "herdr session line '$(hline session)'"
-hline session | grep -q 'herdr session attach fleet-selftest' || fail "session line lacks the attach command"
-START_CALL="$(grep '^--session fleet-selftest agent start ' "$HSTUB/calls")" || fail "no agent start call: $(cat "$HSTUB/calls")"
-for want in "--kind claude --pane w1:p1" "-- --model ${T3_MODEL} --permission-mode auto" ".agent/SPEC.md is your spec" "agent/selftest-hstub" "$HWT"; do
-    grep -qF -- "$want" <<<"$START_CALL" || fail "agent start call lacks '$want': $START_CALL"
-done
-grep -qF -- "--session fleet-selftest workspace create --cwd $HWT --label selftest/hstub --no-focus" "$HSTUB/calls" \
-    || fail "workspace create call: $(grep 'workspace create' "$HSTUB/calls")"
-grep -q '^--session fleet-selftest pane rename w1:p1 selftest/hstub$' "$HSTUB/calls" || fail "pane not renamed {client}/{slug}"
-if grep -qE '^(CLAUDECODE|CMUX_SURFACE_ID|HERDR_SOCKET_PATH|HSTUB_DIR|FLEET_DRIVER_CALLER|T3CODE_THREADS_TOKEN)$' "$HSTUB/server-env"; then
-    fail "headless server inherited a caller variable: $(tr '\n' ' ' < "$HSTUB/server-env")"
-fi
-grep -qx HOME "$HSTUB/server-env" && grep -qx PATH "$HSTUB/server-env" || fail "server env lost HOME/PATH"
-if grep -q 'DRIFT' "$WORK/hspawn.err"; then fail "drift warning with a matching pin: $(cat "$WORK/hspawn.err")"; fi
-if grep -E '^[^-]' "$HSTUB/calls" | grep -vqE '^(--version|api schema --json)$'; then
-    fail "a herdr API call ran without --session: $(grep -E '^[^-]' "$HSTUB/calls")"
-fi
-ok "spawn: handle herdr:<session>/<pane>/<terminal>, worktree via dispatch.sh (no upstream) + .agent/SPEC.md, workspace+pane {client}/{slug}, claude --model pin --permission-mode auto + spec preamble, server env scrubbed, every API call names the session"
-
-if hspawn hstub >/dev/null 2>"$WORK/hrespawn.err"; then fail "second herdr spawn of a live task succeeded"; fi
-grep -q "LAUNCH REFUSED: .*live agent named 'selftest-hstub'" "$WORK/hrespawn.err" \
-    || fail "re-spawn of a live task refused for the wrong reason: $(cat "$WORK/hrespawn.err")"
-git -C "$HREPO" branch -q agent/selftest-hexists
-if hspawn hexists >/dev/null 2>"$WORK/hexists.err"; then fail "herdr spawn on an existing branch succeeded"; fi
-grep -q 'LAUNCH FAILED: bin/dispatch.sh' "$WORK/hexists.err" && grep -q 'no worktree, no herdr workspace, no agent' "$WORK/hexists.err" \
-    || fail "existing-branch refusal does not say what exists: $(cat "$WORK/hexists.err")"
-ok "spawn refuses a live task (name check) and an existing branch (dispatch.sh), and says nothing was created"
-
-echo 9.9.9-selftest > "$HSTUB/version"
-hspawn hdrift >/dev/null 2>"$WORK/hdrift.err" || fail "drifted herdr spawn refused (must only warn)"
-grep -q 'HERDR VERSION DRIFT' "$WORK/hdrift.err" && grep -q 'herdr 9.9.9-selftest' "$WORK/hdrift.err" \
-    && grep -q "pins herdr ${HPIN}" "$WORK/hdrift.err" && grep -q 'bin/t3-bump.sh' "$WORK/hdrift.err" \
-    || fail "herdr drift warning missing or incomplete: $(cat "$WORK/hdrift.err")"
-rm -f "$HSTUB/version"; echo 99 > "$HSTUB/protocol"
-hspawn hdrift2 >/dev/null 2>"$WORK/hdrift2.err" || fail "protocol-drifted spawn refused"
-grep -q 'HERDR VERSION DRIFT.*protocol 99' "$WORK/hdrift2.err" || fail "no warning on protocol drift: $(cat "$WORK/hdrift2.err")"
-rm -f "$HSTUB/protocol"; echo OTHER-SCHEMA > "$HSTUB/schema"
-hspawn hdrift3 >/dev/null 2>"$WORK/hdrift3.err" || fail "schema-drifted spawn refused"
-grep -q 'HERDR VERSION DRIFT' "$WORK/hdrift3.err" || fail "no warning on schema drift: $(cat "$WORK/hdrift3.err")"
-rm -f "$HSTUB/schema"
-ok "version / protocol / schema drift -> loud warning naming installed vs pinned + bin/t3-bump.sh; launch continues"
-
-echo busy-once > "$HSTUB/agent-start.mode"
-hspawn hbusy >/dev/null 2>"$WORK/hbusy.err" || fail "spawn did not retry agent_pane_busy: $(cat "$WORK/hbusy.err")"
-[[ "$(grep -c 'agent start selftest-hbusy' "$HSTUB/calls")" == 2 ]] || fail "agent start not retried exactly once after agent_pane_busy"
-echo blocked > "$HSTUB/agent-start.mode"
-HBOUT="$(hspawn hblock 2>"$WORK/hblock.err")" || fail "blocked-at-startup spawn exited non-zero: $(cat "$WORK/hblock.err")"
-grep -q '^session: .*BLOCKED at startup' <<<"$HBOUT" && grep -q 'WARNING: herdr agent .* blocked at startup' "$WORK/hblock.err" \
-    || fail "blocked-at-startup spawn not reported: $HBOUT / $(cat "$WORK/hblock.err")"
-echo fail > "$HSTUB/agent-start.mode"
-rc=0; HFOUT="$(hspawn hfail 2>"$WORK/hfail.err")" || rc=$?
-rm -f "$HSTUB/agent-start.mode"
-[[ $rc -eq 1 ]] || fail "failed agent start -> exit $rc, expected 1"
-grep -q '^handle: herdr:fleet-selftest/w[0-9A-Z]*:p1/term_[0-9]*$' <<<"$HFOUT" && grep -q '^worktree: ' <<<"$HFOUT" \
-    || fail "failed agent start did not keep handle + worktree on stdout: $HFOUT"
-grep -q 'LAUNCH FAILED: herdr agent start' "$WORK/hfail.err" && grep -q 'exists:  worktree' "$WORK/hfail.err" \
-    && grep -q 'exists:  herdr workspace' "$WORK/hfail.err" && grep -q 'bin/fleet-ctl.sh kill herdr:' "$WORK/hfail.err" \
-    || fail "failed agent start does not say what exists: $(cat "$WORK/hfail.err")"
-ok "agent_pane_busy retried; blocked at startup -> exit 0 + BLOCKED warning; failed agent start -> exit 1 with handle, worktree and an exists/missing report"
-
-# Direct driver calls (as launch-worker.sh would make them) for flag errors.
-hdirect() {   # hdirect [ENV=VAL...] -- SPAWN-FLAGS...
-    local envs=()
-    while [[ $# -gt 0 && "$1" != "--" ]]; do envs+=("$1"); shift; done
-    shift
-    hrun env FLEET_DRIVER_CALLER=launch-worker "${envs[@]+"${envs[@]}"}" "$SB5/drivers/herdr.sh" spawn \
-        --repo "$HREPO" --branch agent/selftest-hx --spec "$SPEC" --client selftest --slug hx --tier T3 --model m1 "$@"
-}
-expect_rc 2 "herdr spawn with an unknown --agent" hdirect -- --agent frobAgent
-grep -q "unknown --agent 'frobAgent'" "$WORK/rc.err" || fail "unknown agent message: $(cat "$WORK/rc.err")"
-expect_rc 2 "herdr spawn into the default session" hdirect FLEET_HERDR_SESSION=default -- --agent claudeAgent
-expect_rc 2 "herdr spawn with a bad permission mode" hdirect FLEET_HERDR_PERMISSION_MODE=yolo -- --agent claudeAgent
-if git -C "$HREPO" show-ref --verify --quiet refs/heads/agent/selftest-hx; then fail "a refused herdr spawn cut a worktree"; fi
-ok "usage errors (unknown agent, default session, bad permission mode) exit 2 before anything is created"
-
-# Server ownership (FOLLOWUP-1 #1). fleet-selftest's server was started by the
-# first spawn above, so later spawns reused it as driver-started.
-[[ -s "$WORK/herdr-own/fleet-selftest.server" ]] || fail "spawn that started the server wrote no ownership marker"
-grep -q '^session: fleet-selftest (server running (driver-started)' <<<"$HBOUT" \
-    || fail "reusing the driver-started server is not reported as such: $HBOUT"
-# no_branch SLUG — the refused spawn cut nothing.
-no_branch() {
-    if git -C "$HREPO" show-ref --verify --quiet "refs/heads/agent/selftest-$1" || [[ -e "$HHOME/code/.worktrees/selftest/$1" ]]; then
-        fail "a refused spawn cut branch/worktree for $1"
-    fi
-}
-# A server this driver did not start: running, socket present, no marker.
-touch "$HSTUB/running-fleet-foreign" "$HSTUB/srvsock-fleet-foreign"
-rc=0; hspawn hforeign FLEET_HERDR_SESSION=fleet-foreign >/dev/null 2>"$WORK/hforeign.err" || rc=$?
-[[ $rc -eq 1 ]] || fail "spawn into a foreign server -> exit $rc, expected 1"
-grep -q "LAUNCH REFUSED: herdr session 'fleet-foreign' is running a server this driver did not start" "$WORK/hforeign.err" \
-    && grep -q 'herdr session stop fleet-foreign' "$WORK/hforeign.err" || fail "foreign-server refusal message: $(cat "$WORK/hforeign.err")"
-no_branch hforeign
-HFOV="$(hspawn hforeign FLEET_HERDR_SESSION=fleet-foreign FLEET_HERDR_ALLOW_FOREIGN_SERVER=1 2>"$WORK/hforeign2.err")" \
-    || fail "FLEET_HERDR_ALLOW_FOREIGN_SERVER=1 spawn failed: $(cat "$WORK/hforeign2.err")"
-grep -q 'WARNING: FOREIGN HERDR SERVER' "$WORK/hforeign2.err" && grep -q '^session: fleet-foreign (server FOREIGN' <<<"$HFOV" \
-    || fail "override did not warn / report FOREIGN: $HFOV / $(cat "$WORK/hforeign2.err")"
-rm -f "$HSTUB/running-fleet-foreign"
-# Marker present, but the server was restarted: new socket inode.
-hspawn hown1 FLEET_HERDR_SESSION=fleet-restart >/dev/null 2>"$WORK/hown1.err" || fail "spawn starting fleet-restart failed: $(cat "$WORK/hown1.err")"
-[[ -s "$WORK/herdr-own/fleet-restart.server" ]] || fail "no marker for fleet-restart"
-hspawn hown2 FLEET_HERDR_SESSION=fleet-restart >/dev/null 2>"$WORK/hown2.err" || fail "reuse of a driver-started server refused: $(cat "$WORK/hown2.err")"
-rm -f "$HSTUB/srvsock-fleet-restart"; touch "$WORK/inode-spacer" "$HSTUB/srvsock-fleet-restart"
-rc=0; hspawn hown3 FLEET_HERDR_SESSION=fleet-restart >/dev/null 2>"$WORK/hown3.err" || rc=$?
-[[ $rc -eq 1 ]] && grep -q 'session socket is not the one the recorded server created' "$WORK/hown3.err" \
-    || fail "restarted server (new socket) not treated as foreign (exit $rc): $(cat "$WORK/hown3.err")"
-no_branch hown3
-# Marker pid replaced by a live process that is not the server (pid reuse).
-sed -i.bak "s/^pid=.*/pid=$$/" "$WORK/herdr-own/fleet-restart.server" && rm -f "$WORK/herdr-own/fleet-restart.server.bak"
-rc=0; hspawn hown4 FLEET_HERDR_SESSION=fleet-restart >/dev/null 2>"$WORK/hown4.err" || rc=$?
-[[ $rc -eq 1 ]] && grep -q 'recorded server pid' "$WORK/hown4.err" || fail "marker pid not the server -> exit $rc: $(cat "$WORK/hown4.err")"
-no_branch hown4
-rm -f "$HSTUB/running-fleet-restart"
-ok "server ownership: driver-started server reused; foreign server refused before any worktree; override warns and proceeds; restarted server (new socket) or a non-server marker pid -> foreign"
-
-# Agent-name collision (FOLLOWUP-1 #4): a live agent already holds the name.
-hset w1:p1 '{"agent":"claude","name":"selftest-hclash"}'
-rc=0; hspawn hclash >/dev/null 2>"$WORK/hclash.err" || rc=$?
-hset w1:p1 '{"name":null}'
-[[ $rc -eq 1 ]] && grep -q "already has a live agent named 'selftest-hclash' (pane w1:p1)" "$WORK/hclash.err" \
-    || fail "agent-name collision -> exit $rc: $(cat "$WORK/hclash.err")"
-no_branch hclash
-ok "a live agent with the same name -> refused before the worktree is cut"
-
-# Spec copy vs repository-provided symlinks (FOLLOWUP-2 #1). Each case is its
-# own repo whose base commit carries the hazard, with a local bare origin.
-# finish_origin DIR — commit everything, then a bare origin + origin/HEAD.
-finish_origin() {
-    git -C "$1" add -A && git -C "$1" -c user.email=selftest@local -c user.name=selftest commit -qm hazard
-    git clone -q --bare "$1" "$1.origin.git"
-    git -C "$1" remote add origin "$1.origin.git"
-    git -C "$1" fetch -q origin
-    git -C "$1" remote set-head origin --auto >/dev/null
-}
-VICTIM="$WORK/victim"; mkdir -p "$VICTIM"
-printf 'VICTIM-SPEC\n' > "$VICTIM/SPEC.md"; printf 'VICTIM-FILE\n' > "$VICTIM/other-spec.md"
-VICTIM_SUM="$(cat "$VICTIM/SPEC.md" "$VICTIM/other-spec.md" | shasum)"
-SYM1="$WORK/sym-dir-repo"; make_scratch_repo "$SYM1"; ln -s "$VICTIM" "$SYM1/.agent"; finish_origin "$SYM1"
-rc=0; SOUT="$(HSPAWN_REPO="$SYM1" hspawn hsym1 2>"$WORK/hsym1.err")" || rc=$?
-[[ $rc -eq 1 ]] && grep -q 'LAUNCH FAILED: .*/.agent is a symlink' "$WORK/hsym1.err" \
-    && grep -q 'exists:  worktree' "$WORK/hsym1.err" && grep -q 'missing: herdr workspace and agent' "$WORK/hsym1.err" \
-    && grep -q '^worktree: ' <<<"$SOUT" || fail "committed .agent symlink -> exit $rc: $SOUT / $(cat "$WORK/hsym1.err")"
-SYM2="$WORK/sym-file-repo"; make_scratch_repo "$SYM2"; mkdir "$SYM2/.agent"; ln -s "$VICTIM/other-spec.md" "$SYM2/.agent/SPEC.md"; finish_origin "$SYM2"
-rc=0; HSPAWN_REPO="$SYM2" hspawn hsym2 >/dev/null 2>"$WORK/hsym2.err" || rc=$?
-[[ $rc -eq 1 ]] && grep -q 'LAUNCH FAILED: .*/.agent/SPEC.md is a symlink' "$WORK/hsym2.err" \
-    || fail "committed .agent/SPEC.md symlink -> exit $rc: $(cat "$WORK/hsym2.err")"
-[[ "$(cat "$VICTIM/SPEC.md" "$VICTIM/other-spec.md" | shasum)" == "$VICTIM_SUM" && ! -L "$VICTIM/SPEC.md" ]] \
-    || fail "a symlinked .agent / .agent/SPEC.md let the spec copy write outside the worktree"
-[[ "$(find "$VICTIM" -type f | wc -l | tr -d ' ')" == 2 ]] || fail "spec copy left files in the symlink target: $(ls -A "$VICTIM")"
-SYM3="$WORK/tracked-spec-repo"; make_scratch_repo "$SYM3"; mkdir "$SYM3/.agent"; printf 'OLD-TRACKED-SPEC\n' > "$SYM3/.agent/SPEC.md"; finish_origin "$SYM3"
-S3OUT="$(HSPAWN_REPO="$SYM3" hspawn hsym3 2>"$WORK/hsym3.err")" || fail "tracked regular .agent/SPEC.md -> spawn failed: $(cat "$WORK/hsym3.err")"
-S3WT="$(sed -n 's/^worktree: //p' <<<"$S3OUT")"
-[[ -f "$S3WT/.agent/SPEC.md" && ! -L "$S3WT/.agent/SPEC.md" ]] && cmp -s "$SPEC" "$S3WT/.agent/SPEC.md" \
-    || fail "tracked regular .agent/SPEC.md was not replaced by the spec"
-if ls -A "$S3WT/.agent" | grep -q '^\.SPEC\.md\.'; then fail "spec temp file left behind in .agent/"; fi
-SYM4="$WORK/dangling-repo"; make_scratch_repo "$SYM4"; ln -s "$WORK/does-not-exist" "$SYM4/.agent"; finish_origin "$SYM4"
-rc=0; HSPAWN_REPO="$SYM4" hspawn hsym4 >/dev/null 2>"$WORK/hsym4.err" || rc=$?
-[[ $rc -eq 1 ]] && grep -q 'after creating branch agent/selftest-hsym4' "$WORK/hsym4.err" \
-    || fail "dispatch.sh failing after worktree add must say the branch/worktree exist (exit $rc): $(cat "$WORK/hsym4.err")"
-[[ ! -e "$WORK/does-not-exist" ]] || fail "dangling .agent symlink target was created"
-ok "spec copy: committed .agent or .agent/SPEC.md symlink -> LAUNCH FAILED with exists/missing, link targets untouched; tracked regular SPEC.md replaced (temp + rename); dispatch failing after worktree add reports the branch"
-
-hctl() { hrun "$SB5/bin/fleet-ctl.sh" "$@"; }
-expect_hstate() {   # expect_hstate WANT DESCRIPTION
-    local got
-    got="$(hctl state "$HH" 2>"$WORK/hstate.err")" || fail "herdr state exited non-zero ($2): $(cat "$WORK/hstate.err")"
-    [[ "$got" == "$1" ]] || fail "herdr state '$got', expected '$1' ($2)"
-    ok "herdr state -> $1 ($2)"
-}
-hset w1:p1 '{"agent_status":"working"}';                                       expect_hstate working "agent working"
-hset w1:p1 '{"agent_status":"done","completion_seq":4}';                       expect_hstate working "heuristic done (screen) -> never done"
-hset w1:p1 '{"agent_status":"idle","completion_seq":4}';                       expect_hstate working "heuristic idle after work"
-hset w1:p1 '{"agent_status":"blocked"}';                                       expect_hstate blocked "herdr recognised an approval UI"
-hset w1:p1 '{"agent_status":"done","screen_detection_skipped":true}';          expect_hstate done "explicit (hook authority) done"
-hset w1:p1 '{"agent_status":"idle","screen_detection_skipped":true,"completion_seq":7}'; expect_hstate done "explicit idle after completed work (seen)"
-hset w1:p1 '{"agent_status":"idle","screen_detection_skipped":true,"completion_seq":null}'; expect_hstate working "explicit idle, no completed work"
-hset w1:p1 '{"agent_status":"unknown","screen_detection_skipped":null}';       expect_hstate working "unknown"
-hset w1:p1 '{"agent_status":"frobnicated"}';                                   expect_hstate working "unrecognised status"
-hset w1:p1 '{"agent_status":"working","terminal_id":"term_999"}'
-expect_hstate dead "pane id now hosts another terminal (restored / reused)"
-grep -q 'warn: the agent herdr:.* launched is gone; pane w1:p1 .* now hosts terminal term_999' "$WORK/hstate.err" \
-    || fail "no warning naming what occupies the pane now: $(cat "$WORK/hstate.err")"
-hset w1:p1 '{"terminal_id":"term_1","agent":null}';                            expect_hstate dead "agent exited, pane is a shell again"
-hset w1:p1 '{"agent":"claude","agent_status":"working"}'
-touch "$HSTUB/down";                                                           expect_hstate dead "session server not running"
-rm -f "$HSTUB/down"
-touch "$HSTUB/fail"
-rc=0; HSOUT="$(hctl state "$HH" 2>/dev/null)" || rc=$?
-rm -f "$HSTUB/fail"
-[[ $rc -eq 1 && -z "$HSOUT" ]] || fail "failed herdr call -> exit $rc with stdout '$HSOUT', expected exit 1 and no state"
-ok "failed herdr call (not a gone pane/agent/session) -> exit 1, no state word"
-expect_rc 2 "herdr handle without terminal id" hctl state "herdr:fleet-selftest/w1:p1"
-expect_rc 2 "herdr handle in the default session" hctl state "herdr:default/w1:p1/term_1"
-expect_rc 2 "herdr handle with shell metacharacters" hctl state 'herdr:fleet-selftest/w1:p1/term_1;rm'
-expect_rc 4 "herdr driver state invoked directly" env -u FLEET_DRIVER_CALLER "$SB5/drivers/herdr.sh" state "$HH"
-
-HO="$(hctl output "$HH")" || fail "herdr output failed"
-grep -q '^SCREEN-MARKER for w1:p1$' <<<"$HO" || fail "herdr output: $HO"
-grep -q '^--session fleet-selftest pane read w1:p1 --source recent-unwrapped --lines 1000$' "$HSTUB/calls" || fail "output read call"
-ok "output -> pane read recent-unwrapped (1000 lines) as text"
-
-: > "$HSTUB/socket-requests"
-hctl prompt "$HH" "selftest herdr follow-up" || fail "herdr prompt (argument) failed"
-python3 -c 'import sys; sys.stdout.write("q" * 600000 + "\nHERDR-STDIN-END-MARKER")' | hctl prompt "$HH" - \
-    || fail "herdr prompt - (600 KB stdin) failed"
-python3 -c '
-import json, sys
-reqs = [json.loads(l) for l in open(sys.argv[1])]
-assert [r["method"] for r in reqs] == ["agent.prompt", "agent.prompt"], reqs
-assert all(r["params"]["target"] == "w1:p1" for r in reqs)
-assert reqs[0]["params"]["text"] == "selftest herdr follow-up"
-assert reqs[1]["params"]["text"].endswith("\nHERDR-STDIN-END-MARKER") and len(reqs[1]["params"]["text"]) > 600000
-' "$HSTUB/socket-requests" || fail "socket did not receive both agent.prompt requests intact"
-if grep -q ' agent prompt ' "$HSTUB/calls"; then fail "prompt went through the herdr CLI (argv) instead of the socket"; fi
-ok "prompt (argument and '-' 600 KB stdin) -> agent.prompt on the session socket, never argv"
-: > "$HSTUB/socket-requests"
-rc=0; python3 -c 'import sys; sys.stdout.write("z" * 1100000)' | hctl prompt "$HH" - 2>"$WORK/hbig.err" || rc=$?
-[[ $rc -eq 1 && ! -s "$HSTUB/socket-requests" ]] || fail "over-limit prompt -> exit $rc, sent $(wc -c < "$HSTUB/socket-requests") bytes"
-grep -q 'accepts at most 1048576' "$WORK/hbig.err" || fail "over-limit prompt message: $(cat "$WORK/hbig.err")"
-printf '{"id":"x","error":{"code":"agent_blocked","message":"agent is blocked"}}\n' > "$HSTUB/socket-reply.json"
-rc=0; hctl prompt "$HH" "x" 2>"$WORK/hblocked.err" || rc=$?
-rm -f "$HSTUB/socket-reply.json"
-[[ $rc -eq 1 ]] && grep -q 'agent_blocked' "$WORK/hblocked.err" || fail "blocked-agent prompt -> exit $rc: $(cat "$WORK/hblocked.err")"
-ok "prompt over herdr's 1 MiB request cap -> exit 1, nothing sent; agent_blocked reply -> exit 1 with the reason"
-
-: > "$HSTUB/calls"
-hctl kill "$HH" || fail "herdr kill failed"
-grep -q '^--session fleet-selftest pane close w1:p1$' "$HSTUB/calls" || fail "kill did not close the agent's pane: $(cat "$HSTUB/calls")"
-python3 -c 'import json,sys; assert "w1" not in json.load(open(sys.argv[1]))["ws"]' "$HSTUB/state.json" \
-    || fail "the emptied task workspace is still there"
-expect_hstate dead "after kill"
-: > "$HSTUB/calls"
-hctl kill "$HH" 2>"$WORK/hkill2.err" || fail "second herdr kill not idempotent"
-if grep -q 'close' "$HSTUB/calls"; then fail "second kill closed something: $(cat "$HSTUB/calls")"; fi
-[[ -d "$HWT" ]] || fail "herdr kill removed the worktree"
-rc=0; hctl prompt "$HH" "too late" 2>/dev/null || rc=$?
-[[ $rc -eq 1 ]] || fail "prompt to a killed herdr worker -> exit $rc, expected 1"
-rc=0; hctl output "$HH" >/dev/null 2>&1 || rc=$?
-[[ $rc -eq 1 ]] || fail "output of a killed herdr worker -> exit $rc, expected 1"
-ok "kill closes the agent's pane (herdr drops the emptied workspace); second kill exits 0 and closes nothing; worktree kept; prompt/output after kill exit 1"
-# A workspace someone split: kill closes only our pane, never the other one.
-HSPLIT_OUT="$(hspawn hsplit 2>/dev/null)" || fail "spawn for the split check failed"
-HSPLIT="$(sed -n 's/^handle: //p' <<<"$HSPLIT_OUT")"
-HSPANE="$(cut -d/ -f2 <<<"${HSPLIT#herdr:}")"; HSWS="${HSPANE%%:*}"
-python3 -c '
-import json, sys
-f, w = sys.argv[1:3]
-st = json.load(open(f))
-st["panes"][w + ":p2"] = {"pane_id": w + ":p2", "terminal_id": "term_other", "workspace_id": w, "agent_status": "unknown"}
-st["ws"][w]["panes"].append(w + ":p2")
-json.dump(st, open(f, "w"))
-' "$HSTUB/state.json" "$HSWS"
-: > "$HSTUB/calls"
-hctl kill "$HSPLIT" || fail "kill in a split workspace failed"
-grep -q "^--session fleet-selftest pane close ${HSPANE}\$" "$HSTUB/calls" && ! grep -q 'workspace close' "$HSTUB/calls" \
-    || fail "split-workspace kill: $(cat "$HSTUB/calls")"
-python3 -c 'import json,sys; assert sys.argv[2] + ":p2" in json.load(open(sys.argv[1]))["panes"]' "$HSTUB/state.json" "$HSWS" \
-    || fail "kill removed the other pane in the workspace"
-# Race: another client splits the workspace right before our close lands.
-# Kill closes our pane by id and never a workspace, so the newcomer survives.
-HRACE_OUT="$(hspawn hrace 2>/dev/null)" || fail "spawn for the race check failed"
-HRACE="$(sed -n 's/^handle: //p' <<<"$HRACE_OUT")"
-HRPANE="$(cut -d/ -f2 <<<"${HRACE#herdr:}")"; HRWS="${HRPANE%%:*}"
-touch "$HSTUB/split-on-close"
-: > "$HSTUB/calls"
-hctl kill "$HRACE" 2>"$WORK/hrace.err" || fail "kill during a concurrent split failed: $(cat "$WORK/hrace.err")"
-[[ ! -e "$HSTUB/split-on-close" ]] || fail "race injection did not fire"
-python3 -c '
-import json, sys
-st = json.load(open(sys.argv[1])); w, ours = sys.argv[2], sys.argv[3]
-assert ours not in st["panes"], "our pane survived"
-assert w + ":p9" in st["panes"], "the concurrently split pane was closed"
-assert st["ws"][w]["panes"] == [w + ":p9"], st["ws"].get(w)
-' "$HSTUB/state.json" "$HRWS" "$HRPANE" || fail "race: wrong panes closed ($(cat "$HSTUB/calls"))"
-if grep -q 'workspace close' "$HSTUB/calls"; then fail "kill issued a workspace close: $(cat "$HSTUB/calls")"; fi
-ok "kill with a pane split into the workspace mid-kill closes only our pane (never a workspace close)"
-# Another task's pane survives every kill above.
-HBLOCK="$(sed -n 's/^handle: //p' <<<"$HBOUT")"
-[[ "$(hctl state "$HBLOCK")" == "blocked" ]] || fail "another task's herdr worker was disturbed by the kills"
-touch "$HSTUB/close-fails"
-rc=0; hctl kill "$HBLOCK" 2>/dev/null || rc=$?
-rm -f "$HSTUB/close-fails"
-[[ $rc -eq 1 ]] || fail "kill whose close fails -> exit $rc, expected 1"
-ok "kill in a split workspace closes only our pane; other tasks' panes untouched; a failed close exits 1"
-kill "$SOCK_PID" 2>/dev/null; wait "$SOCK_PID" 2>/dev/null || true; rm -f "$HSOCK"; SOCK_PID="" HSOCK=""
-[[ ! -e "$WORK/TRIPPED" ]] || fail "a tripwire driver fired in the herdr sandbox"
-
-echo "== 14. bin/t3-bump.sh herdr section (fake herdr, no ssh, no live T3)" >&2
-SB6="$WORK/kit-bump"
-mkdir -p "$SB6/bin" "$SB6/drivers" "$SB6/t3"
-cp "$KIT_ROOT/bin/t3-bump.sh" "$SB6/bin/"
-cp "$KIT_ROOT/drivers/_contract.sh" "$SB6/drivers/"
-cp "$SB5/drivers/herdr.env" "$SB6/drivers/"     # pin = the fake's schema
-cp "$KIT_ROOT/drivers/rex.env" "$SB6/drivers/"   # sourced by t3-bump.sh; rex itself is absent here (FLEET_REX_BIN)
-cp "$KIT_ROOT/t3/t3.env" "$SB6/t3/"
-chmod +x "$SB6/bin/t3-bump.sh"
-mkdir -p "$WORK/t3home-bump/userdata"
-T3PIN="$(. "$SB6/t3/t3.env"; echo "$T3_VERSION")"
-printf '{"serverVersion":"%s"}\n' "$T3PIN" > "$WORK/t3home-bump/userdata/server-runtime.json"
-printf '#!/bin/sh\necho %s\n' "$T3PIN" > "$HBIN/npm"; chmod +x "$HBIN/npm"
-printf '{"version":"%s","protocol":22}\n' "$HPIN" > "$WORK/latest.json"
-: > "$WORK/no-hosts.md"
-bump() {
-    env PATH="$HBIN:$PATH" HSTUB_DIR="$HSTUB" HERDR_PIN_FILE="$SB6/drivers/herdr.env" T3CODE_HOME="$WORK/t3home-bump" T3_BUMP_LOCAL_URL=http://127.0.0.1:9 \
-        T3_BUMP_HOSTS_FILE="$WORK/no-hosts.md" T3_BUMP_HERDR_LATEST_URL="file://$WORK/latest.json" \
-        "$SB6/bin/t3-bump.sh" "$@"
-}
-rc=0; BOUT="$(bump check)" || rc=$?
-[[ $rc -eq 0 ]] || fail "t3-bump check with both pins matching -> exit $rc: $BOUT"
-[[ "$(tail -1 <<<"$BOUT")" == "RESULT: OK — t3 and herdr match their pins" ]] || fail "check last line: $(tail -1 <<<"$BOUT")"
-grep -q "^OK: pin t3@$T3PIN matches the local server$" <<<"$BOUT" || fail "T3 part of check changed: $BOUT"
-grep -q "^herdr latest:  $HPIN " <<<"$BOUT" || fail "check does not show herdr latest.json: $BOUT"
-echo 9.9.9 > "$HSTUB/version"
-rc=0; BOUT="$(bump check)" || rc=$?
-[[ $rc -eq 1 ]] && tail -1 <<<"$BOUT" | grep -q '^RESULT: DRIFT in herdr' \
-    && grep -q 'DRIFT: local herdr 9.9.9 is AHEAD of pin' <<<"$BOUT" || fail "herdr drift -> exit $rc: $BOUT"
-HPROTO="$(. "$SB6/drivers/herdr.env"; echo "$HERDR_PROTOCOL")"
-rm -f "$HSTUB/version"; echo $((HPROTO + 1)) > "$HSTUB/protocol"
-rc=0; BOUT="$(bump check)" || rc=$?
-rm -f "$HSTUB/protocol"
-[[ $rc -eq 1 ]] && tail -1 <<<"$BOUT" | grep -q 'DRIFT in herdr' || fail "herdr protocol drift -> exit $rc: $BOUT"
-printf '{"serverVersion":"0.0.1"}\n' > "$WORK/t3home-bump/userdata/server-runtime.json"
-rc=0; BOUT="$(bump check)" || rc=$?
-[[ $rc -eq 1 ]] && tail -1 <<<"$BOUT" | grep -q '^RESULT: DRIFT in t3 —' || fail "t3-only drift -> exit $rc: $(tail -1 <<<"$BOUT")"
-echo 9.9.9 > "$HSTUB/version"
-rc=0; BOUT="$(bump check)" || rc=$?
-[[ $rc -eq 1 ]] && tail -1 <<<"$BOUT" | grep -q '^RESULT: DRIFT in t3 herdr' || fail "double drift last line: $(tail -1 <<<"$BOUT")"
-rm -f "$HSTUB/version"
-printf '{"serverVersion":"%s"}\n' "$T3PIN" > "$WORK/t3home-bump/userdata/server-runtime.json"
-printf '{"version":"99.0.0"}\n' > "$WORK/latest.json"
-rc=0; BOUT="$(bump check)" || rc=$?
-[[ $rc -eq 0 ]] && grep -q '^note: herdr 99.0.0 is released' <<<"$BOUT" || fail "newer latest.json must be a note, not drift (exit $rc): $BOUT"
-ok "t3-bump check: herdr pin vs local (version/protocol) vs latest.json; drift in either tool -> exit 1, last line names it; T3 lines unchanged"
-
-echo 0.9.6 > "$HSTUB/version"; echo NEW-SCHEMA > "$HSTUB/schema"
-NEW_SHA="$(printf 'NEW-SCHEMA\n' | shasum -a 256 | cut -d' ' -f1)"
-cp "$SB6/drivers/herdr.env" "$WORK/herdr.env.before"
-rc=0; T3_BUMP_SELFTEST=false bump herdr-to 0.9.6 >/dev/null 2>&1 || rc=$?
-[[ $rc -eq 1 ]] && cmp -s "$SB6/drivers/herdr.env" "$WORK/herdr.env.before" || fail "herdr-to with a red self-test -> exit $rc, pin not restored"
-rc=0; T3_BUMP_SELFTEST=true bump herdr-to 0.9.7 >/dev/null 2>&1 || rc=$?
-[[ $rc -eq 1 ]] && cmp -s "$SB6/drivers/herdr.env" "$WORK/herdr.env.before" || fail "herdr-to a version that is not installed must refuse"
-T3_BUMP_SELFTEST=true bump herdr-to 0.9.6 >/dev/null 2>&1 || fail "herdr-to with a green self-test failed"
-( . "$SB6/drivers/herdr.env"; [[ "$HERDR_VERSION" == 0.9.6 && "$HERDR_PROTOCOL" == "$HPROTO" && "$HERDR_SCHEMA_SHA256" == "$NEW_SHA" ]] ) \
-    || fail "herdr-to did not rewrite version/protocol/schema from the installed binary: $(grep ^HERDR "$SB6/drivers/herdr.env")"
-rm -f "$HSTUB/version" "$HSTUB/schema"
-ok "t3-bump herdr-to: refuses a version that is not installed; rewrites version/protocol/schema from the installed binary on green; restores on red"
-
-# The REAL bump path (FOLLOWUP-1 #3): herdr-to with its default self-test, on
-# a full kit copy, after "installing" a herdr whose version AND protocol differ
-# from the pin. The nested self-test's fake herdr reports the rewritten pin, so
-# it must pass. FLEET_SELFTEST_NESTED stops the nested run from recursing here.
-if [[ -z "${FLEET_SELFTEST_NESTED:-}" ]]; then
-    SB7="$WORK/kit-full"
-    mkdir -p "$SB7"
-    cp -R "$KIT_ROOT/bin" "$KIT_ROOT/drivers" "$KIT_ROOT/t3" "$KIT_ROOT/routing" "$SB7/"
-    # what section 19 (pi-orchestrator) reads; orchestrator/ minus inbox/ and specs/
-    cp -R "$KIT_ROOT/pi" "$KIT_ROOT/skills" "$SB7/"
-    mkdir -p "$SB7/orchestrator"
-    cp "$KIT_ROOT/orchestrator/AGENTS.md" "$KIT_ROOT/orchestrator/CLAUDE.md" "$SB7/orchestrator/"
-    OLD7="$(. "$SB7/drivers/herdr.env"; echo "$HERDR_VERSION/$HERDR_PROTOCOL")"
-    NEW7P="$(( $(. "$SB7/drivers/herdr.env"; echo "$HERDR_PROTOCOL") + 1 ))"
-    [[ "$OLD7" != "0.9.6/$NEW7P" ]] || fail "real-bump fixture: target equals the current pin"
-    echo 0.9.6 > "$HSTUB/version"; echo "$NEW7P" > "$HSTUB/protocol"; echo NEW-SCHEMA > "$HSTUB/schema"
-    rc=0
-    env -u T3_BUMP_SELFTEST -u HERDR_PIN_FILE PATH="$HBIN:$PATH" HSTUB_DIR="$HSTUB" FLEET_SELFTEST_NESTED=1 \
-        "$SB7/bin/t3-bump.sh" herdr-to 0.9.6 > "$WORK/realbump.log" 2>&1 || rc=$?
-    rm -f "$HSTUB/version" "$HSTUB/protocol" "$HSTUB/schema"
-    [[ $rc -eq 0 ]] || fail "herdr-to 0.9.6 with the REAL self-test failed (exit $rc): $(grep -E 'SELFTEST FAIL|RED|error' "$WORK/realbump.log" | head -5)"
-    grep -q '^SELFTEST PASS' "$WORK/realbump.log" || fail "real bump did not run the nested self-test"
-    ( . "$SB7/drivers/herdr.env"; [[ "$HERDR_VERSION" == 0.9.6 && "$HERDR_PROTOCOL" == "$NEW7P" && "$HERDR_SCHEMA_SHA256" == "$NEW_SHA" ]] ) \
-        || fail "real bump left pin $(grep ^HERDR "$SB7/drivers/herdr.env" | tr '\n' ' ')"
-    ok "t3-bump herdr-to 0.9.6 (protocol $NEW7P) passes the REAL nested self-test on a full kit copy (was pinned $OLD7)"
-fi
-
+section_time 15
 echo "== 15. Rex contract pieces (pure functions, no rex)" >&2
 # shellcheck source=../drivers/_contract.sh
 rmap() { ( source "$KIT_ROOT/drivers/_contract.sh"; rex_map_state "$@" ); }
@@ -1729,8 +1077,8 @@ ok "rex_api_fingerprint: ignores descriptions, changes with a schema or a missin
 # pin and the docs must not claim otherwise.
 [[ "$(. "$KIT_ROOT/drivers/rex.env"; echo "$REX_MIN_STATUS_API_REVISION")" == 7 ]] || fail "REX_MIN_STATUS_API_REVISION must be 7 (lowest known revision with program_status)"
 grep -q 'lower bound, NOT a proven minimum' "$KIT_ROOT/drivers/rex.env" || fail "rex.env must call the revision a lower bound, not a minimum"
-# The docs exist in the repo, not in the partial kit copy the nested herdr-to
-# self-test runs from; check whichever of them are present.
+# Check whichever of these docs are present (a partial kit copy may lack
+# some).
 A_FILES=()
 for f in computers.md drivers/rex.sh bin/t3-bump.sh skills/dispatch/SKILL.md; do
     [[ -f "$KIT_ROOT/$f" ]] && A_FILES+=("$KIT_ROOT/$f")
@@ -1744,6 +1092,7 @@ if [[ -f "$KIT_ROOT/computers.md" ]]; then
 fi
 ok "pin: program_status known from API revision 7 (a lower bound); no doc or message says revision 7 lacks it or that a restart is required for state"
 
+section_time 16
 echo "== 16. drivers/rex-status.sh hook (real pty, no Rex)" >&2
 HOOK="$KIT_ROOT/drivers/rex-status.sh"
 # hookrun MODE JSON [ENV=VAL...] — run the hook with FLEET_REX_TTY = a fresh
@@ -1845,6 +1194,7 @@ assert "permission_prompt" in nm and "idle_prompt" not in nm and "auth_success" 
 PY
 ok "rex-claude-settings.json: hooks only; prompt/tool events -> working, PermissionRequest -> permission, Notification (permission/elicitation/agent input, never idle_prompt) -> notify, Elicitation -> elicitation, Stop -> stop, StopFailure -> stop-failure; inert without FLEET_REX_HOOK"
 
+section_time 17
 echo "== 17. drivers/rex.sh against a fake rex (sandbox, temp HOME, no real Rex)" >&2
 # Real launch-worker.sh / fleet-ctl.sh / rex.sh / dispatch.sh; FLEET_REX_BIN is
 # a stateful python fake (state in RSTUB). HOME is a temp dir, so dispatch.sh
@@ -1858,7 +1208,7 @@ cp "$KIT_ROOT/bin/launch-worker.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$KIT_ROOT/bin/
 cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/rex.sh" "$KIT_ROOT/drivers/rex.env" \
    "$KIT_ROOT/drivers/rex-status.sh" "$KIT_ROOT/drivers/rex-claude-settings.json" "$SB8/drivers/"
 cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB8/t3/"
-for real in t3code cmux herdr mock; do
+for real in t3code cmux mock; do
     printf '#!/usr/bin/env bash\necho "SELFTEST TRIPWIRE: drivers/%s.sh (rex sandbox)" >&2\ntouch "%s/TRIPPED"\nexit 99\n' \
         "$real" "$WORK" > "$SB8/drivers/$real.sh"
 done
@@ -2519,26 +1869,32 @@ ok "kill closes the worker's block, then removes the emptied session; record rem
 [[ ! -e "$RSTUB/rex-server-env" ]] || fail "drivers/rex.sh let the caller's REX_SERVER reach rex: $(head -3 "$RSTUB/rex-server-env")"
 ok "no rex call from drivers/rex.sh ever saw the caller's REX_SERVER"
 
-echo "== 18. bin/t3-bump.sh rex section and rex-refresh (fake rex, no ssh, no live T3/herdr/Rex)" >&2
+section_time 18
+echo "== 18. bin/t3-bump.sh rex section and rex-refresh (fake rex, no ssh, no live T3/Rex)" >&2
 SB9="$WORK/kit-bump-rex"
 mkdir -p "$SB9/bin" "$SB9/drivers" "$SB9/t3"
 cp "$KIT_ROOT/bin/t3-bump.sh" "$SB9/bin/"; chmod +x "$SB9/bin/t3-bump.sh"
 cp "$KIT_ROOT/drivers/_contract.sh" "$SB9/drivers/"
-cp "$SB5/drivers/herdr.env" "$SB9/drivers/"
 cp "$SB8/drivers/rex.env" "$SB9/drivers/"       # pin = the fake's fingerprint
 cp "$KIT_ROOT/t3/t3.env" "$SB9/t3/"
+# The T3 part of check: a local server at the pin (runtime file; the URL is the
+# discard port), npm `latest` from a stub, no remote hosts.
+BBIN="$WORK/bumpbin"
+mkdir -p "$WORK/t3home-bump/userdata" "$BBIN"
+T3PIN="$(. "$SB9/t3/t3.env"; echo "$T3_VERSION")"
 printf '{"serverVersion":"%s"}\n' "$T3PIN" > "$WORK/t3home-bump/userdata/server-runtime.json"
-printf '{"version":"%s","protocol":22}\n' "$HPIN" > "$WORK/latest.json"
+printf '#!/bin/sh\necho %s\n' "$T3PIN" > "$BBIN/npm"; chmod +x "$BBIN/npm"
+: > "$WORK/no-hosts.md"
 RPIN="$(. "$SB9/drivers/rex.env"; echo "$REX_VERIFIED_VERSION")"
 rbump() {
-    env PATH="$HBIN:$PATH" HSTUB_DIR="$HSTUB" HERDR_PIN_FILE="$SB9/drivers/herdr.env" T3CODE_HOME="$WORK/t3home-bump" \
-        T3_BUMP_LOCAL_URL=http://127.0.0.1:9 T3_BUMP_HOSTS_FILE="$WORK/no-hosts.md" T3_BUMP_HERDR_LATEST_URL="file://$WORK/latest.json" \
+    env PATH="$BBIN:$PATH" T3CODE_HOME="$WORK/t3home-bump" \
+        T3_BUMP_LOCAL_URL=http://127.0.0.1:9 T3_BUMP_HOSTS_FILE="$WORK/no-hosts.md" \
         RSTUB_DIR="$RSTUB" REX_PIN_FILE="$SB9/drivers/rex.env" FLEET_REX_BIN="$RBIN/rex" FLEET_REX_SERVER="$RSOCK" \
         "$SB9/bin/t3-bump.sh" "$@"
 }
 : > "$RSTUB/calls"
 rc=0; BOUT="$(rbump check)" || rc=$?
-[[ $rc -eq 0 && "$(tail -1 <<<"$BOUT")" == "RESULT: OK — t3, herdr and rex match their pins" ]] || fail "rex check, all matching -> exit $rc: $BOUT"
+[[ $rc -eq 0 && "$(tail -1 <<<"$BOUT")" == "RESULT: OK — t3 and rex match their pins" ]] || fail "rex check, all matching -> exit $rc: $BOUT"
 grep -q "^rex server:    rex $RPIN (API revision [0-9]*), program_status yes" <<<"$BOUT" \
     && grep -q "^OK: the Rex server has program_status and its API fingerprint matches drivers/rex.env" <<<"$BOUT" \
     && grep -q "^rex record:    API sha .*, last verified with rex $RPIN" <<<"$BOUT" && ! grep -q '^note: ' <<<"$BOUT" \
@@ -2559,7 +1915,7 @@ rbump_drift() {   # rbump_drift DESCRIPTION GREP-PATTERN
 rbump_ok() {
     local rc=0 out
     out="$(rbump check)" || rc=$?
-    [[ $rc -eq 0 && "$(tail -1 <<<"$out")" == "RESULT: OK — t3, herdr and rex match their pins" ]] \
+    [[ $rc -eq 0 && "$(tail -1 <<<"$out")" == "RESULT: OK — t3 and rex match their pins" ]] \
         && grep -q '^OK: the Rex server has program_status and its API fingerprint matches' <<<"$out" \
         && grep -q "$2" <<<"$out" && ! grep -q '^DRIFT\|^UNKNOWN' <<<"$out" || fail "rex check $1 -> exit $rc: $out"
 }
@@ -2578,11 +1934,26 @@ rm -f "$RSTUB/api-extra"; touch "$RSTUB/down"
 rc=0; BOUT="$(rbump check)" || rc=$?
 rm -f "$RSTUB/down"
 [[ $rc -eq 3 ]] && tail -1 <<<"$BOUT" | grep -q 'UNKNOWN for rex' && grep -q '^UNKNOWN: the Rex server is not running' <<<"$BOUT" || fail "rex server down -> exit $rc: $BOUT"
-rc=0; BOUT="$(env PATH="$HBIN:$PATH" HSTUB_DIR="$HSTUB" HERDR_PIN_FILE="$SB9/drivers/herdr.env" T3CODE_HOME="$WORK/t3home-bump" \
-    T3_BUMP_LOCAL_URL=http://127.0.0.1:9 T3_BUMP_HOSTS_FILE="$WORK/no-hosts.md" T3_BUMP_HERDR_LATEST_URL="file://$WORK/latest.json" \
-    FLEET_REX_BIN="$WORK/no-rex-here/rex" "$SB9/bin/t3-bump.sh" check)" || rc=$?
-[[ $rc -eq 0 && "$(tail -1 <<<"$BOUT")" == "RESULT: OK — t3 and herdr match their pins" ]] && ! grep -qi 'rex' <<<"$BOUT" \
-    || fail "rex absent must be skipped without a word (exit $rc): $BOUT"
+# t3bump — check with no rex CLI at all: the T3 part alone.
+t3bump() {
+    env PATH="$BBIN:$PATH" T3CODE_HOME="$WORK/t3home-bump" \
+        T3_BUMP_LOCAL_URL=http://127.0.0.1:9 T3_BUMP_HOSTS_FILE="$WORK/no-hosts.md" \
+        FLEET_REX_BIN="$WORK/no-rex-here/rex" "$SB9/bin/t3-bump.sh" check
+}
+rc=0; BOUT="$(t3bump)" || rc=$?
+if ! { [[ $rc -eq 0 && "$(tail -1 <<<"$BOUT")" == "RESULT: OK — t3 matches its pin" ]] && ! grep -qi 'rex' <<<"$BOUT"; }; then
+    fail "rex absent must be skipped without a word (exit $rc): $BOUT"
+fi
+# The T3 part (moved here from the removed section 14, LYS-808): the OK line
+# at the pin, and T3-only drift -> exit 1 with the last line naming t3.
+grep -q "^OK: pin t3@$T3PIN matches the local server$" <<<"$BOUT" || fail "T3 part of check changed: $BOUT"
+printf '{"serverVersion":"0.0.1"}\n' > "$WORK/t3home-bump/userdata/server-runtime.json"
+rc=0; BOUT="$(t3bump)" || rc=$?
+printf '{"serverVersion":"%s"}\n' "$T3PIN" > "$WORK/t3home-bump/userdata/server-runtime.json"
+if ! { [[ $rc -eq 1 ]] && grep -q '^RESULT: DRIFT in t3 —' <<<"$(tail -1 <<<"$BOUT")"; }; then
+    fail "t3-only drift -> exit $rc: $(tail -1 <<<"$BOUT")"
+fi
+ok "t3-bump check t3: pin matching the local server -> OK line, exit 0; t3 drift -> exit 1, last line 'DRIFT in t3'"
 # FOLLOWUP-1 B5: api list unreadable -> UNKNOWN (exit 3), never the OK line.
 touch "$RSTUB/api-list-fails"
 rc=0; BOUT="$(rbump check)" || rc=$?
@@ -2597,15 +1968,15 @@ rm -f "$RSTUB/api-list-fails" "$RSTUB/server-version"
 # FOLLOWUP-1 B4: an inherited REX_SERVER never reaches the pin check (local server = no -S).
 rm -f "$RSTUB/rex-server-env"
 rc=0; BOUT="$(env -u FLEET_REX_SERVER REX_SERVER=unix:///remote/elsewhere.sock REX_SESSION=session:x RSTUB_DIR="$RSTUB" \
-    REX_PIN_FILE="$SB9/drivers/rex.env" FLEET_REX_BIN="$RBIN/rex" PATH="$HBIN:$PATH" HSTUB_DIR="$HSTUB" HERDR_PIN_FILE="$SB9/drivers/herdr.env" \
+    REX_PIN_FILE="$SB9/drivers/rex.env" FLEET_REX_BIN="$RBIN/rex" PATH="$BBIN:$PATH" \
     T3CODE_HOME="$WORK/t3home-bump" T3_BUMP_LOCAL_URL=http://127.0.0.1:9 T3_BUMP_HOSTS_FILE="$WORK/no-hosts.md" \
-    T3_BUMP_HERDR_LATEST_URL="file://$WORK/latest.json" "$SB9/bin/t3-bump.sh" check)" || rc=$?
+    "$SB9/bin/t3-bump.sh" check)" || rc=$?
 [[ ! -e "$RSTUB/rex-server-env" ]] || fail "t3-bump.sh let REX_SERVER reach rex: $(head -3 "$RSTUB/rex-server-env")"
 grep -q '^rex server:    rex .*(local Rex server)$' <<<"$BOUT" || fail "local pin check with REX_SERVER set: $BOUT"
 # FOLLOWUP-1 B3: no predictable temp path.
 if grep -nE '\$\$|t3-bump-rex' "$KIT_ROOT/bin/t3-bump.sh" >&2; then fail "bin/t3-bump.sh uses a predictable temp path (lines above)"; fi
 ok "t3-bump rex: api list unreadable -> UNKNOWN exit 3 (no OK line; drift still wins); inherited REX_SERVER/REX_SESSION never reach rex; no predictable temp file"
-ok "t3-bump check rex: versions are notes (newer CLI/server, server older than CLI -> exit 0, OK line); no program_status, API fingerprint -> exit 1 'DRIFT in rex'; server down -> 3 UNKNOWN; rex absent -> silent, t3/herdr lines unchanged"
+ok "t3-bump check rex: versions are notes (newer CLI/server, server older than CLI -> exit 0, OK line); no program_status, API fingerprint -> exit 1 'DRIFT in rex'; server down -> 3 UNKNOWN; rex absent -> silent, t3 lines unchanged"
 cp "$SB9/drivers/rex.env" "$WORK/rex.env.before"
 # rex-refresh refuses (file unchanged) when it cannot read what it records.
 for why in down api-list-fails; do
@@ -2624,6 +1995,7 @@ rc=0; T3_BUMP_SELFTEST=true rbump rex-to 0.1.0-preview.19 >/dev/null 2>&1 || rc=
 # covers them with a fake that plays the probe program.
 ok "t3-bump rex-refresh: no version argument (rex-to gone); refuses with the server down or its API list unreadable (green / red record paths: section 23, behind rex-verify)"
 
+section_time 19
 echo "== 19. bin/pi-orchestrator.sh against a fake pi (sandbox kit, temp HOME, env -i, no keychain, no network)" >&2
 # The Pi orchestrator launcher (LYS-750). Runs under `env -i` with PATH =
 # fake bin + /usr/bin:/bin, so `bash` is the system bash (3.2 on macOS), `pi`
@@ -2792,6 +2164,7 @@ pi_home_same "passthrough"
 grep -q 'GLOBAL-SENTINEL' "$PH/.pi/agent/auth.json" || fail "the global auth.json sentinel changed"
 ok "pi-orchestrator: extra args after -- reach pi; sandbox \$HOME/.pi byte-identical after every case"
 
+section_time 19b
 echo "== 19b. pi-orchestrator audit fixes (FOLLOWUP-1: key never in argv, case/identity containment, unclean HOME, session-path args, symlinks)" >&2
 # F1 — the key is never an argument of ANY process. A recording `env` sits
 # first on PATH: if the launcher hands Pi its environment through
@@ -2874,6 +2247,7 @@ pio_refused "F5 sessions/<cwd> symlink" FLEET_PI_HOME="$D5"
 pio_refused "F5 --plan sessions symlink" FLEET_PI_HOME="$WORK/pihome5-sessions" -- --plan
 ok "pi-orchestrator F5: a symlinked sessions / auth.json / mcp-auth.json / settings.json / mcp.json or sessions/<cwd> in the agent dir -> REFUSED (launch and --plan)"
 
+section_time 19c
 echo "== 19c. pi-orchestrator audit pass 2 (FOLLOWUP-2: xtrace, symlinks at any depth, dangling symlinks on protected paths)" >&2
 # X1 — a traced shell never prints the key: `bash -x` and an inherited
 # SHELLOPTS=xtrace, for --plan and a fake-pi launch (key from env and from the
@@ -2929,6 +2303,7 @@ pio_refused "X3 dangling component in caller PI_CODING_AGENT_DIR" PI_CODING_AGEN
 [[ ! -e "$WORK/nowhere8" ]] || fail "X3: a dangling component's target was created"
 ok "pi-orchestrator X3: dangling symlink as ~/.pi (launch and --plan) or inside the agent dir / caller PI_CODING_AGENT_DIR path -> REFUSED; targets never created"
 
+section_time 19d
 echo "== 19d. pi-orchestrator audit pass 3 (FOLLOWUP-3: no message echoes a credential-bearing argument)" >&2
 # A1 — --api-key's value never appears in any message, on either side of --
 # (a forgotten separator hits the outer parser's unknown-argument branch).
@@ -2946,6 +2321,7 @@ done
 pi_home_same "A1"
 ok "pi-orchestrator A1: --api-key=K / --api-key K, before and after --, with and without --plan -> exit 2, the value on neither stdout nor stderr"
 
+section_time 20
 echo "== 20. route table (routing/routes.tsv, LYS-769: unchanged T2/T3/X spawn args on every backend, fail-closed parsing, T0/T1 refused, X override, never executed)" >&2
 # Sandbox kit whose five drivers are recorders: each writes the exact argv it
 # received (one per line) to $R20/argv and reports a handle; drivers/mock.sh
@@ -2960,7 +2336,7 @@ cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB20/t3/"
 cp "$KIT_ROOT/routing/routes.tsv" "$SB20/routing/"
 policy_kit "$SB20"
 cp "$SB20/routing/routes.tsv" "$R20/routes.orig"
-for b in t3code cmux herdr rex mock; do
+for b in t3code cmux rex mock; do
     if [[ "$b" == mock ]]; then
         tail_cmd='exec "$(dirname "$0")/mock-real.sh" "$@"'
     else
@@ -2995,7 +2371,7 @@ want_argv20() {
 }
 for t in T2 T3 X; do
     read -r a20 m20 <<<"$(pin20 "$t")"
-    for b in mock rex herdr t3code cmux; do
+    for b in mock rex t3code cmux; do
         slug="r20-$t-$b"
         rm -f "$R20/argv"
         lw20 "$b" "$t" "$slug" >"$R20/out" 2>"$R20/err" </dev/null || fail "20: $t on $b exited non-zero: $(cat "$R20/err")"
@@ -3018,7 +2394,7 @@ for t in T2 T3 X; do
     [[ "$(sed -n 3,5p "$R20/plan")" == "harness: $(route_col "$SB20" "$t" 2)"$'\n'"provider: $(route_col "$SB20" "$t" 3)"$'\n'"route-model: $m20" ]] \
         && ! grep -q '^launchable:\|^upstream:\|^key:' "$R20/plan" || fail "20: --plan $t route lines: $(cat "$R20/plan")"
 done
-ok "T2/T3/X: driver spawn argv byte-identical to f29ffdb on mock, rex, herdr, t3code and cmux; --plan keeps every old line in order, route lines follow backend:"
+ok "T2/T3/X: driver spawn argv byte-identical to f29ffdb on mock, rex, t3code and cmux; --plan keeps every old line in order, route lines follow backend:"
 
 # X override: environment only, X only, marked.
 rm -f "$R20/argv"
@@ -3120,7 +2496,7 @@ ok "metacharacter fields (\$(...), backticks, ;) on the tier's row or another ro
 
 # T0 / T1: resolvable, not launchable on any backend but rex (LYS-771; rex: section 22).
 for t in T0 T1; do
-    for b in mock herdr t3code cmux; do
+    for b in mock t3code cmux; do
         lw20 "$b" "$t" "plan-$t" --plan >"$R20/plan" 2>/dev/null || fail "20: --plan $t on $b exited non-zero"
         [[ "$(sed -n 3p "$R20/plan")" == "harness: pi" && "$(tail -1 "$R20/plan")" == "launchable: no (backend $b has no pi harness yet, LYS-771)" ]] \
             && grep -qx "route-model: $(route_col "$SB20" "$t" 4)" "$R20/plan" && grep -qx "tier: $t -> pi/$(route_col "$SB20" "$t" 4)" "$R20/plan" \
@@ -3144,6 +2520,7 @@ if grep -rn 'T3_TIER_' "$KIT_ROOT/bin" "$KIT_ROOT/drivers" "$KIT_ROOT/t3" | grep
 fi
 ok "t3/t3.env has no tier pins; only the T3_TIER_X_MODEL environment override remains"
 
+section_time 21
 echo "== 21. data classes and the eligibility gate (LYS-770: policy tables, launcher gate, decision log, codex-audit.sh, never executed)" >&2
 # Sandbox kit with the REAL policy tables (no `selftest` row: the clients here
 # are fleet, betterblend and unknown ones) and a recorder mock driver: it
@@ -3589,6 +2966,7 @@ CX21_ENV="FLEET_ROUTING_LOG=$LOG21"
 ok "codex-audit.sh: log path /dev/null, a directory, an unreadable file or a symlink -> exit 5, one DENIED: line, nothing sent; --data-class with no record -> exit 0 and one note: line naming the log path used"
 ok "codex-audit.sh (fake codex, env -i, temp HOME): no record and no flag -> exit 5 asking for --data-class; restricted (flag or launch record) and a flag below the record -> exit 5, one DENIED: line, codex never given a prompt (doctor only); internal by flag and by the launcher's own launched record -> exit 0, verdict unchanged"
 
+section_time 22
 echo "== 22. Pi worker on the rex backend (LYS-771: fake rex, fake pi, fake security, fake curl, temp HOME, env -i)" >&2
 # Real launch-worker.sh / fleet-ctl.sh / rex.sh / dispatch.sh / pi-worker.sh in
 # a sandbox kit; rex is section 17's stateful fake (its own state dir here).
@@ -3605,7 +2983,7 @@ cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/rex.sh" "$KIT_ROOT/driver
 cp "$SB8/drivers/rex.env" "$SB22/drivers/"     # section 17's copy, pinned to the fake's API fingerprint
 cp -R "$KIT_ROOT/pi/worker" "$SB22/pi/"
 cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB22/t3/"
-for real in t3code cmux herdr mock; do
+for real in t3code cmux mock; do
     printf '#!/usr/bin/env bash\necho "SELFTEST TRIPWIRE: drivers/%s.sh (pi sandbox)" >&2\ntouch "%s/TRIPPED"\nexit 99\n' \
         "$real" "$WORK" > "$SB22/drivers/$real.sh"
 done
@@ -3671,11 +3049,11 @@ no_branch22() {
 }
 
 # a. contract: pi on rex only
-for b in t3code cmux herdr mock; do
+for b in t3code cmux mock; do
     [[ "$( source "$SB22/drivers/_contract.sh"; fleet_backend_harnesses "$b" )" == "claude codex" ]] || fail "22: fleet_backend_harnesses $b changed"
 done
 [[ "$( source "$SB22/drivers/_contract.sh"; fleet_backend_harnesses rex )" == "claude codex pi" ]] || fail "22: fleet_backend_harnesses rex is not 'claude codex pi'"
-ok "fleet_backend_harnesses: rex -> claude codex pi; t3code, cmux, herdr, mock -> claude codex"
+ok "fleet_backend_harnesses: rex -> claude codex pi; t3code, cmux, mock -> claude codex"
 
 # b. T1 (openrouter) and T0 (lmstudio) spawns through launch-worker.sh on rex
 for t in T1 T0; do
@@ -3788,12 +3166,12 @@ cp "$KIT_ROOT/drivers/_contract.sh" "$SB22L/drivers/"
 cp "$KIT_ROOT/t3/t3.env" "$KIT_ROOT/t3/clients.map" "$SB22L/t3/"
 cp "$KIT_ROOT/routing/routes.tsv" "$SB22L/routing/"
 policy_kit "$SB22L"
-for b in t3code cmux herdr rex mock; do
+for b in t3code cmux rex mock; do
     printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "%s/argv"\necho "handle: %s:rec"; echo "worktree: %s/wt"\n' "$R22L" "$b" "$R22L" > "$SB22L/drivers/$b.sh"
 done
 chmod +x "$SB22L"/bin/*.sh "$SB22L"/drivers/*.sh
 for t in T0 T1; do
-    for b in t3code cmux herdr mock; do
+    for b in t3code cmux mock; do
         rm -f "$R22L/argv"
         env FLEET_BACKEND="$b" "$SB22L/bin/launch-worker.sh" --client selftest --task-slug "l22-$b" --tier "$t" --spec "$SPEC" \
             --repo "$RREPO22" --plan >"$R22L/plan" 2>/dev/null || fail "22: --plan $t on $b exited non-zero"
@@ -3807,7 +3185,7 @@ for t in T0 T1; do
     if grep -q '^launchable:' "$R22L/plan"; then fail "22: --plan $t on rex still says not launchable"; fi
 done
 no_branch22 l22-mock
-ok "T0/T1 on t3code, cmux, herdr, mock: --plan says 'launchable: no', a real launch exits 2 before the driver runs (sandbox route table, recorder drivers); on rex --plan has no launchable line"
+ok "T0/T1 on t3code, cmux, mock: --plan says 'launchable: no', a real launch exits 2 before the driver runs (sandbox route table, recorder drivers); on rex --plan has no launchable line"
 
 # f. fleet-ctl state / output / prompt / kill on the T1 Pi worker's handle
 ctl22() { rrun22 "$SB22/bin/fleet-ctl.sh" "$@"; }
@@ -4196,6 +3574,7 @@ set --
 pi22_same "FOLLOWUP-1"
 ok "pi-worker agent dir <client>/<slug>: a--b/c and a/b--c differ; '.', '..', a leading dot or a '/' in client or slug -> exit 2"
 
+section_time 23
 echo "== 23. bin/t3-bump.sh rex-verify, the live contract probe, and rex-refresh behind it (LYS-788: fake rex that plays the probe program, temp HOME/TMPDIR, no real Rex)" >&2
 # Real t3-bump.sh / fleet-ctl.sh / rex.sh / rex-status.sh in a sandbox kit. The
 # fake rex keeps the probe session's state in a file and answers each input
@@ -4208,7 +3587,7 @@ SB23="$WORK/kit23"
 mkdir -p "$SB23/bin" "$SB23/drivers" "$SB23/t3"
 cp "$KIT_ROOT/bin/t3-bump.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$SB23/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/rex.sh" "$KIT_ROOT/drivers/rex.env" "$KIT_ROOT/drivers/rex-status.sh" \
-   "$KIT_ROOT/drivers/herdr.env" "$SB23/drivers/"
+   "$SB23/drivers/"
 cp "$KIT_ROOT/t3/t3.env" "$SB23/t3/"
 chmod +x "$SB23"/bin/*.sh "$SB23"/drivers/*.sh
 SB23="$(cd "$SB23" && pwd -P)"
@@ -4584,6 +3963,7 @@ for tdir in . rel/tmp; do
 done
 ok "rex-verify refuses a relative TMPDIR (., rel/tmp) with one line, exit 3, nothing created"
 
+section_time 24
 echo "== 24. codex-audit.sh logs every audit decision (LYS-790: fake codex, scratch FLEET_ROUTING_LOG, env -i, temp HOME)" >&2
 # Its own sandbox kit (codex-audit.sh, fleet-policy.sh, the real tables), a
 # fake codex that records each call and, on `exec`, a copy of the decision log
@@ -4925,6 +4305,7 @@ env -i HOME="$CXH24" PATH="$WCB24:$CXB24:/usr/bin:/bin" TMPDIR="$WORK" CXREC="$C
     || fail "24: NUL check with a log appended to between reads: exit $RC24, want allowed: $(cat "$CXR24.err")"
 ok "codex-audit.sh NUL check: one read of the log; an append after each wc call (a racing launcher) does not refuse a clean log"
 
+section_time 27
 echo "== 27. pi-orchestrator credential selection (LYS-787: keychain only, one table, stray credentials removed; fake pi, fake security, recording env, temp HOME, env -i)" >&2
 # Reuses section 19's sandbox kit ($PK), fake pi / security ($WORK/pibin) and
 # pio. Markers: INH27 = an inherited value, KC27 = the keychain value, STRAY27
@@ -5170,9 +4551,10 @@ done
 pi_home_same "27l"
 ok "pi-orchestrator: REDIS_URL, HTTPS_PROXY and QUERY_URL (password + query) with a URL password, and APP_DSN, removed and named (launch and --plan); passwords reach neither pi nor any output; HOMEPAGE_URL, NO_PROXY and a URL with a port and an @ in its query pass"
 
+section_time 25
 echo "== 25. task ledger (LYS-789: bin/fleet-task.sh and launch-worker.sh --issue; mock + rex-stub drivers, temp FLEET_TASK_DIR, stub rex for liveness, never the real ledger)" >&2
 # Sandbox kit with a recorder mock driver (argv, then the real mock driver) and
-# tripwires for t3code / cmux / herdr. Every ledger lives under $WORK; the
+# tripwires for t3code / cmux. Every ledger lives under $WORK; the
 # owner ids are fake Rex block ids; liveness asks a stub rex (FLEET_REX_BIN).
 SB25="$WORK/kit25" R25="$WORK/rec25" REPO25="$WORK/repo25" T25="$WORK/tasks25" LOG25="$WORK/log25/decisions.log"
 mkdir -p "$SB25/bin" "$SB25/drivers" "$SB25/t3" "$SB25/routing" "$R25"
@@ -5200,7 +4582,7 @@ if [[ \$rc -eq 0 && -e "$R25/worker-commits" ]]; then
 fi
 exit \$rc
 EOF
-for real in t3code cmux herdr rex; do
+for real in t3code cmux rex; do
     printf '#!/usr/bin/env bash\necho "SELFTEST TRIPWIRE: drivers/%s.sh (ledger sandbox)" >&2\ntouch "%s/TRIPPED"\nexit 99\n' \
         "$real" "$WORK" > "$SB25/drivers/$real.sh"
 done
@@ -5735,9 +5117,10 @@ rm -f "$R25/worker-commits" "$R25/base-at"
     || fail "25: base fallback without a reflog: $(rec25 bs25c base): $(tail -1 "$T25/selftest/bs25c.events")"
 ok "FOLLOWUP-1 #4 / FOLLOWUP-2 #2: base = the branch's creation commit from its reflog, not the worker's HEAD; a disagreeing driver 'base: <ref> @ <short sha>' line is noted in the event, not stored; without a reflog the line is the fallback, expanded to the full SHA"
 
+section_time 26
 echo "== 26. worker push restrictions and credentials (LYS-786: dispatch.sh push block, the drivers' credential block, the orchestrator's push, the Pi key out of the environment, bin/fleet-gh-token.sh with fakes; local bare repos only)" >&2
 # Every push goes to a local bare repo or to a URL that git must refuse before
-# connecting. No real remote, keychain, GitHub API, rex, herdr or pi.
+# connecting. No real remote, keychain, GitHub API, rex or pi.
 SB26="$WORK/kit26"
 mkdir -p "$SB26/bin" "$SB26/drivers"
 cp "$KIT_ROOT/bin/dispatch.sh" "$SB26/bin/"
@@ -5853,7 +5236,7 @@ grep -qF 'git -C "$REPO" push origin "refs/heads/$BRANCH:refs/heads/$BRANCH"' "$
     || fail "26: the dispatch skill does not document the orchestrator's push command"
 ok "orchestrator push: git -C <repo> push origin refs/heads/<branch>:refs/heads/<branch> from the main checkout succeeds against the bare origin, sets no upstream, and the worktree still refuses afterwards (the skill documents the command)"
 
-# e. the credential block on every Rex launch line (claude, codex, pi) and the herdr server
+# e. the credential block on every Rex launch line (claude, codex, pi)
 CRED26_UNSET="SSH_AUTH_SOCK GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GIT_ASKPASS SSH_ASKPASS"
 # check_env26 WHAT ENVFILE — a worker's recorded environment (VAR=value lines)
 check_env26() {
@@ -5908,19 +5291,6 @@ rc=0; pw22 GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=credential.
 [[ $rc -eq 0 ]] || fail "26: pi-worker with the credential block: $(cat "$WORK/pw26.err")"
 check_env26 "pi via pi-worker.sh" "$PR22/env" >/dev/null || exit 1
 ok "rex claude (T2), codex (X) and pi (T1) launch lines, run with SSH_AUTH_SOCK / GH_TOKEN / GITHUB_TOKEN / GH_ENTERPRISE_TOKEN / GIT_ASKPASS / SSH_ASKPASS / a keychain helper in Rex's environment: the worker gets none of them, GIT_TERMINAL_PROMPT=0, an empty credential helper, the push rewrite, and GH_CONFIG_DIR = an empty 0700 dir in the worktree's git dir; pi-worker.sh passes the block to pi"
-
-# herdr: the headless server (every pane's parent) gets the block; a wrapper
-# around section 13's fake records the server's environment with values.
-HWRAP26="$WORK/herdrwrap26"; mkdir -p "$HWRAP26"
-printf '#!/bin/bash\ncase " $* " in *" server "*) /usr/bin/env > "%s/herdr-server-env26" ;; esac\nexec "%s/herdr" "$@"\n' "$WORK" "$HBIN" > "$HWRAP26/herdr"
-chmod +x "$HWRAP26/herdr"
-rc=0; hrun env PATH="$HWRAP26:$HBIN:$PATH" FLEET_HERDR_SESSION=fleet-selftest26 FLEET_BACKEND=herdr "${HAZ26[@]}" \
-    "$SB5/bin/launch-worker.sh" --client selftest --task-slug h26 --tier T3 --spec "$SPEC" --repo "$HREPO" >"$WORK/h26.out" 2>"$WORK/h26.err" || rc=$?
-rm -f "$HSTUB/running-fleet-selftest26"
-[[ $rc -eq 0 ]] || fail "26: herdr spawn failed: $(cat "$WORK/h26.err")"
-gh="$(check_env26 "herdr server" "$WORK/herdr-server-env26")" || exit 1
-[[ "$gh" == "$WORK/herdr-own/fleet-selftest26.gh-config."* ]] || fail "26: herdr GH_CONFIG_DIR '$gh' is not in the driver's state dir"
-ok "herdr: the headless server every worker pane inherits from gets no SSH_AUTH_SOCK / tokens / askpass, GIT_TERMINAL_PROMPT=0, an empty credential helper, the push rewrite, and an empty 0700 GH_CONFIG_DIR in the driver's state dir"
 
 # f. rex-verify's copy of the launch wrapper (LYS-799) carries the same block:
 # one passing probe with section 23's fake, then its `rex new` argv.
@@ -6107,7 +5477,7 @@ for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/orchestrator/AGENTS.md"
     { grep -q 'LYS-786' "$WORK/doc26" && grep -qi 'supervised internal' "$WORK/doc26" && grep -qi 'not pushed' "$WORK/doc26" && grep -qi 'looking for credentials' "$WORK/doc26" \
         ; } || fail "26: $f does not state the LYS-786 controls, the not-pushed check, Pi's supervised-internal limit and what the controls do not stop"
 done
-# (section 14's nested run uses a kit copy without README.md)
+# (a partial kit copy may lack README.md)
 if [[ -f "$KIT_ROOT/README.md" ]]; then
     { grep -q 'fleet-gh-token.sh' "$KIT_ROOT/README.md" && grep -q 'LYS-786' "$KIT_ROOT/README.md" ; } || fail "26: README lacks the fleet-gh-token.sh entry / worker-restriction text"
 fi
@@ -6219,57 +5589,6 @@ if git -C "$REPO26" show-ref --verify --quiet refs/heads/agent/selftest-oldgit26
 fi
 ok "FOLLOWUP-4: dispatch.sh refuses, in one line naming git 2.26, a git without config --show-scope, before any branch or worktree"
 
-# F3 / F6. herdr: a driver-owned server without the current credential block is
-# refused; recorded GH_CONFIG_DIRs are removed once their server is gone and
-# when a start fails.
-HWRAP26B="$WORK/herdrwrap26b"; mkdir -p "$HWRAP26B"
-printf '#!/bin/bash\ncase " $* " in *" server "*) [ -e "%s/herdr-noserver26" ] && exit 1 ;; esac\nexec "%s/herdr" "$@"\n' "$WORK" "$HBIN" > "$HWRAP26B/herdr"
-chmod +x "$HWRAP26B/herdr"
-h26b() {   # h26b SLUG — a herdr spawn in session fleet-selftest26b
-    hrun env PATH="$HWRAP26B:$HBIN:$PATH" FLEET_HERDR_SESSION=fleet-selftest26b FLEET_BACKEND=herdr \
-        "$SB5/bin/launch-worker.sh" --client selftest --task-slug "$1" --tier T3 --spec "$SPEC" --repo "$HREPO"
-}
-M26="$WORK/herdr-own/fleet-selftest26b.server"
-stop26b() {   # stop the fake server of fleet-selftest26b and wait for it to exit
-    local pid; pid="$(sed -n 's/^pid=//p' "$M26" 2>/dev/null)"
-    rm -f "$HSTUB/running-fleet-selftest26b"
-    for _ in $(seq 1 50); do { [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null ; } || break; sleep 0.1; done
-}
-rc=0; h26b f3a >"$WORK/f3.out" 2>"$WORK/f3.err" || rc=$?
-[[ $rc -eq 0 ]] || fail "26 F3: first herdr spawn: $(cat "$WORK/f3.err")"
-grep -qx 'cred=lys786-v1' "$M26" || fail "26 F3: the marker does not record the credential block: $(cat "$M26")"
-GHD26A="$(sed -n 's/^ghdir=//p' "$M26")"
-[[ "$GHD26A" == "$WORK/herdr-own/fleet-selftest26b.gh-config."* && -d "$GHD26A" ]] || fail "26 F6: marker ghdir '$GHD26A'"
-sed -i.bak '/^cred=/d' "$M26" && rm -f "$M26.bak"     # a server started before the block
-rc=0; h26b f3b >"$WORK/f3.out" 2>"$WORK/f3.err" || rc=$?
-{ [[ $rc -eq 1 ]] && grep -q "LAUNCH REFUSED: herdr session 'fleet-selftest26b' runs a server this driver started WITHOUT the current worker credential block" "$WORK/f3.err" \
-    && grep -q 'herdr session stop fleet-selftest26b' "$WORK/f3.err" ; } || fail "26 F3: pre-block server reused (exit $rc): $(cat "$WORK/f3.err")"
-{ [[ ! -e "$HHOME/code/.worktrees/selftest/f3b" ]] && ! git -C "$HREPO" show-ref --verify --quiet refs/heads/agent/selftest-f3b \
-    ; } || fail "26 F3: the refused launch created a worktree or branch"
-ok "F3: herdr marker records cred=lys786-v1; a driver-owned server whose marker lacks it is REFUSED (herdr session stop guidance), nothing created"
-stop26b
-mkdir "$GHD26A/sub" && : > "$GHD26A/sub/state.yml"       # gh may have written into it
-rc=0; h26b f6a >"$WORK/f6.out" 2>"$WORK/f6.err" || rc=$?
-[[ $rc -eq 0 ]] || fail "26 F6: spawn after the server stopped: $(cat "$WORK/f6.err")"
-[[ ! -e "$GHD26A" ]] || fail "26 F6: the stopped server's GH_CONFIG_DIR $GHD26A was not removed"
-GHD26B="$(sed -n 's/^ghdir=//p' "$M26")"
-[[ "$GHD26B" != "$GHD26A" && -d "$GHD26B" ]] || fail "26 F6: no fresh GH_CONFIG_DIR recorded: $(cat "$M26")"
-stop26b
-# a failed start: its own directory goes too, and the stopped one before it
-touch "$WORK/herdr-noserver26"
-rc=0; h26b f6b >"$WORK/f6.out" 2>"$WORK/f6.err" || rc=$?
-rm -f "$WORK/herdr-noserver26"
-{ [[ $rc -eq 1 ]] && grep -q 'did not come up' "$WORK/f6.err" ; } || fail "26 F6: failed start -> exit $rc: $(cat "$WORK/f6.err")"
-[[ -z "$(find "$WORK/herdr-own" -maxdepth 1 -name 'fleet-selftest26b.gh-config.*' -print)" ]] \
-    || fail "26 F6: GH_CONFIG_DIRs left after a failed start: $(find "$WORK/herdr-own" -maxdepth 1 -name 'fleet-selftest26b.gh-config.*')"
-# the guard: a recorded ghdir outside the pattern is never removed
-mkdir -p "$WORK/keep26"; : > "$WORK/keep26/precious"
-printf 'pid=1\nstart=x\nsocket=/nonexistent\ninode=1\ncred=lys786-v1\nghdir=%s\n' "$WORK/keep26" > "$M26"
-rc=0; h26b f6c >"$WORK/f6.out" 2>"$WORK/f6.err" || rc=$?
-stop26b
-[[ $rc -eq 0 && -f "$WORK/keep26/precious" ]] || fail "26 F6: a forged ghdir outside the driver's pattern was removed (exit $rc): $(cat "$WORK/f6.err")"
-ok "F6: herdr removes a recorded GH_CONFIG_DIR (contents included) once its server is gone and the new start begins, removes its own on a failed start, and never a recorded path outside <state>/<session>.gh-config.XXXXXX"
-
 # F4. the token helper never exports key material through an inherited name
 rm -rf "${TR26:?}"/*
 rc=0; tok26 KEY=caller-KEY-26 JWT=caller-JWT-26 TOKEN=caller-TOKEN-26 PEM=caller-PEM-26 SIG=caller-SIG-26 RESP=caller-RESP-26 \
@@ -6320,7 +5639,7 @@ ok "F7: pi-worker drops credentials by shape (NPM_TOKEN, TWINE_PASSWORD, GH_ENTE
 
 # F2. the limit sentences name git send-pack and the unencrypted ssh key
 for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/README.md"; do
-    [[ -f "$f" ]] || continue     # section 14's nested kit copy has no README.md
+    [[ -f "$f" ]] || continue     # a partial kit copy may lack README.md
     tr -s ' \n' '  ' < "$f" > "$WORK/doc26"
     # shellcheck disable=SC2016  # literal text / a script body, not an expansion
     { grep -q 'git send-pack' "$WORK/doc26" && grep -q 'unencrypted `~/.ssh` key' "$WORK/doc26" && grep -q 'pushurl' "$WORK/doc26" \
@@ -6328,6 +5647,7 @@ for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/README.md"; do
 done
 ok "F2: the skill and README limit sentences name git send-pack (works over ssh with the unencrypted key) and a worker-set pushurl"
 
+section_time 29
 echo "== 29. reconcile and host-verified close-out (LYS-793: bin/fleet-reconcile.sh, bin/closeout.sh; stub gh, stub rex, local bare repos, temp ledger / inbox / HOME, never the real ones)" >&2
 # Sandbox kit: closeout, reconcile, the ledger, fleet-ctl with the mock driver
 # (tripwires for the rest). gh is a stub that answers from fixture files and
@@ -6339,7 +5659,7 @@ mkdir -p "$SB29/bin" "$SB29/drivers" "$R29" "$H29" "$IN29" "$WR29/selftest" "$GH
 cp "$KIT_ROOT/bin/closeout.sh" "$KIT_ROOT/bin/fleet-reconcile.sh" "$KIT_ROOT/bin/fleet-task.sh" "$KIT_ROOT/bin/fleet-ctl.sh" \
     "$KIT_ROOT/bin/fleet-agent-identities.txt" "$SB29/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/mock.sh" "$SB29/drivers/"
-for real in t3code cmux herdr rex; do
+for real in t3code cmux rex; do
     printf '#!/usr/bin/env bash\necho "SELFTEST TRIPWIRE: drivers/%s.sh (section 29)" >&2\ntouch "%s/TRIPPED"\nexit 99\n' \
         "$real" "$WORK" > "$SB29/drivers/$real.sh"
 done
@@ -6486,7 +5806,7 @@ grep -qxF "task selftest/r29a issue=$IA29 phase=dispatched delivery=not-required
 grep -qxF "task selftest/r29b issue=$IB29 phase=in-review delivery=not-required owner=$OWN29 worker=done worktree=present ahead=1 dirty=no remote=present marker=selftest--r29b.finished pr=open#$NB29 next=wait check=$IB29" "$R29/rc.out" \
     || fail "29a: in-review task line: $(cat "$R29/rc.out")"
 # shellcheck disable=SC2016  # literal text / a script body, not an expansion
-grep -qF 'reconcile: read-only — changes nothing in the ledger, the inbox, any worktree or repository, any Rex or herdr session, or on GitHub (the backend state query may create and remove its own temp file under $TMPDIR) — 2 open ledger record(s). Linear is NOT read' "$R29/rc.out" \
+grep -qF 'reconcile: read-only — changes nothing in the ledger, the inbox, any worktree or repository, any Rex session, or on GitHub (the backend state query may create and remove its own temp file under $TMPDIR) — 2 open ledger record(s). Linear is NOT read' "$R29/rc.out" \
     || fail "29a: header line (FOLLOWUP-1 #3 wording): $(cat "$R29/rc.out")"
 if grep -q "nothing was changed" "$R29/rc.out"; then fail "29a: the header still claims nothing was changed"; fi
 [[ "$(grep -c '^orphan-worktree:\|^missing-worktree:\|^stale-rex-record:' "$R29/rc.out")" == 0 ]] || fail "29a: unexpected list entries: $(cat "$R29/rc.out")"
@@ -6765,6 +6085,7 @@ rc=0; co29 -- r29r --discard > "$R29/co.out" 2>&1 || rc=$?
 { [[ $rc -eq 0 ]] && grep -q "^  $SV29 saved by tag$" "$R29/co.out" && ! kept29 r29r; } || fail "29l: --discard did not list the tagged commit: $(cat "$R29/co.out")"
 ok "29l: a commit reachable only through an annotated tag in refs/worktree/* refuses close-out (named) and is listed by --discard; a fatal show-ref (exit 128) in the discard listing refuses and removes nothing"
 
+section_time 28
 echo "== 28. completion watch (LYS-792: bin/fleet-watch.sh on the ledger, section-17 rex stub for worker state, a wrapper stub for the owner's block, bin/announce-done.sh with a stale .surface-ref; temp ledger, inbox and HOME)" >&2
 # Sandbox kit: the real watcher, ledger, fleet-ctl.sh and drivers/rex.sh (with
 # section 17's pinned rex.env); tripwires for the other drivers. Worker state
@@ -6777,7 +6098,7 @@ mkdir -p "$SB28/bin" "$SB28/drivers" "$IN28" "$RS28" "$D28"
 cp "$KIT_ROOT/bin/fleet-watch.sh" "$KIT_ROOT/bin/fleet-task.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$SB28/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/rex.sh" "$SB28/drivers/"
 cp "$SB8/drivers/rex.env" "$SB28/drivers/"
-for real in t3code cmux herdr mock; do
+for real in t3code cmux mock; do
     printf '#!/usr/bin/env bash\necho "SELFTEST TRIPWIRE: drivers/%s.sh (watch sandbox)" >&2\ntouch "%s/TRIPPED"\nexit 99\n' \
         "$real" "$WORK" > "$SB28/drivers/$real.sh"
 done
@@ -7053,10 +6374,11 @@ reset28
 H28="$(wsess28 t28g "$REC28W")"
 mkrec28 t28g follow-up "$OWN28" "$H28" LYS-2809
 B28="$(sum28)"
-SECONDS=0
+T28G=$SECONDS   # a saved value, not SECONDS=0: the per-section timing reads SECONDS (LYS-808)
 run28 0 -- --max-wait 2 --interval 1
 expect28 "fleet-event timeout"
-(( SECONDS >= 2 && SECONDS < 15 )) || fail "28: --max-wait 2 took ${SECONDS}s"
+E28G=$((SECONDS - T28G))
+(( E28G >= 2 && E28G < 15 )) || fail "28: --max-wait 2 took ${E28G}s"
 run28 0 -- --max-wait 0
 expect28 "fleet-event timeout"
 run28 1 -- --once
@@ -7153,12 +6475,16 @@ alive28() {   # prints the recorded fake-query pids still running
     done < "$WORK/hang28.pids"
     return 0
 }
+# poll28 CMD... — the 1 s the fixed `sleep 1` gave, as a 0.1 s poll that
+# returns as soon as CMD holds (LYS-808). The assertions after it are unchanged.
+poll28() { local i; for ((i = 0; i < 10; i++)); do "$@" && return 0; sleep 0.1; done; return 0; }
+gone28() { [[ -z "$(alive28)" ]]; }
 H28="$(wsess28 t28k "$REC28W")"
 mkrec28 t28k dispatched "$OWN28" "$H28" LYS-2810
 rm -f "$WORK/hang28.pids"
 KIT28="$SB28H" wd28 12 1 -- --once --state-timeout 1
 [[ ! -s "$WORK/w28.out" ]] || fail "28: a hanging query produced output: $(cat "$WORK/w28.out")"
-sleep 1
+poll28 gone28
 [[ -s "$WORK/hang28.pids" && -z "$(alive28)" ]] || fail "28: the expired query left processes running: $(alive28)"
 : > "$IN28/selftest--t28k.finished"
 KIT28="$SB28H" wd28 12 0 -- --once --state-timeout 1
@@ -7166,7 +6492,7 @@ expect28 "fleet-event selftest/t28k state=unknown marker=finished issue=LYS-2810
 rm "$IN28/selftest--t28k.finished"
 KIT28="$SB28H" wd28 14 0 -- --max-wait 1
 expect28 "fleet-event timeout"
-sleep 1
+poll28 gone28
 [[ -z "$(alive28)" ]] || fail "28: processes left after --max-wait: $(alive28)"
 for bad in "--state-timeout 0" "--state-timeout 601" "--state-timeout x"; do
     # shellcheck disable=SC2086  # split on purpose: option and value
@@ -7260,12 +6586,13 @@ EOF
 chmod +x "$SB28N/bin/fleet-ctl.sh"
 for k in 1 2 3 4; do mkrec28 "t28n$k" dispatched "$OWN28" "mock:n28-$k" "LYS-285$k"; done
 : > "$WORK/n28.calls"   # exists even when the budget is spent before the first query (loaded machine)
-SECONDS=0
+T28N=$SECONDS   # a saved value, not SECONDS=0 (LYS-808)
 KIT28="$SB28N" wd28 30 0 -- --max-wait 1 --interval 1
 expect28 "fleet-event timeout"
 N28="$(wc -l < "$WORK/n28.calls" | tr -d ' ')"
 (( N28 <= 2 )) || fail "28: --max-wait 1 with four hung tasks started $N28 state queries (want at most 2: the budget is spent after the first)"
-(( SECONDS < 20 )) || fail "28: --max-wait 1 with four hung tasks took ${SECONDS}s"
+E28N=$((SECONDS - T28N))
+(( E28N < 20 )) || fail "28: --max-wait 1 with four hung tasks took ${E28N}s"
 : > "$IN28/selftest--t28n4.finished"
 : > "$WORK/n28.calls"   # exists even when the budget is spent before the first query (loaded machine)
 KIT28="$SB28N" wd28 30 0 -- --max-wait 1 --interval 1
@@ -7292,7 +6619,17 @@ rm -f "$WORK/o28.list" "$WORK/o28.pids"
 KIT28="$SB28O" wd28 15 1 TMPDIR="$CT28" -- --once --state-timeout 1
 KIT28="$SB28O" wd28 20 0 TMPDIR="$CT28" -- --max-wait 3 --interval 1 --state-timeout 1
 expect28 "fleet-event timeout"
-sleep 1
+# quiet28o — every recorded temp file gone, the caller's TMPDIR empty, every recorded child gone.
+quiet28o() {
+    local f p
+    [[ -z "$(ls -A "$CT28")" ]] || return 1
+    while IFS= read -r f; do [[ ! -e "$f" ]] || return 1; done < "$WORK/o28.list"
+    while IFS= read -r p; do
+        if [[ "$p" =~ ^[0-9]+$ ]] && kill -0 "$p" 2>/dev/null; then return 1; fi
+    done < "$WORK/o28.pids"
+    return 0
+}
+poll28 quiet28o 2>/dev/null
 [[ -s "$WORK/o28.list" ]] || fail "28: the fake query created no temp file"
 while IFS= read -r f; do
     [[ "$f" == "$CT28"/fleet-watch.*/q/ctl28.* ]] || fail "28: a state query's temp file was created outside the watcher's directory: $f"
@@ -7306,12 +6643,13 @@ ok "a hung query's temp file lands in the watcher's private q/ directory and is 
 
 # j. The docs name the watcher where the procedures live.
 for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/orchestrator/AGENTS.md" "$KIT_ROOT/README.md"; do
-    [[ -f "$f" ]] || continue     # section 14's nested kit copy has no README.md
+    [[ -f "$f" ]] || continue     # a partial kit copy may lack README.md
     grep -q 'bin/fleet-watch.sh' "$f" || fail "28: $f does not name bin/fleet-watch.sh"
 done
 ok "the dispatch skill, orchestrator/AGENTS.md and README.md name bin/fleet-watch.sh"
 [[ ! -e "$WORK/TRIPPED" ]] || fail "28: a tripwire driver ran"
 
+section_time 30
 echo "== 30. block kind and bounded retry (LYS-794: fleet-ctl.sh blockinfo / retry, drivers/rex.sh against the section-17 fake rex behind a state-flipping wrapper, temp FLEET_TASK_DIR and launch records, never the real ledger or a real Rex)" >&2
 # Sandbox kit: the real fleet-ctl.sh, fleet-task.sh and rex driver; tripwires
 # for every other driver (blockinfo / retry must answer exit 3 without them).
@@ -7319,7 +6657,7 @@ SB30="$WORK/kit30" RS30="$WORK/rexstub30" RB30="$WORK/rexbin30" T30="$WORK/tasks
 mkdir -p "$SB30/bin" "$SB30/drivers" "$RS30" "$RB30" "$O30"
 cp "$KIT_ROOT/bin/fleet-ctl.sh" "$KIT_ROOT/bin/fleet-task.sh" "$SB30/bin/"
 cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/rex.sh" "$KIT_ROOT/drivers/rex.env" "$SB30/drivers/"
-for real in t3code cmux herdr mock; do
+for real in t3code cmux mock; do
     printf '#!/usr/bin/env bash\necho "SELFTEST TRIPWIRE: drivers/%s.sh (retry sandbox)" >&2\ntouch "%s/TRIPPED30"\nexit 99\n' \
         "$real" "$WORK" > "$SB30/drivers/$real.sh"
 done
@@ -7570,7 +6908,7 @@ for args30 in "retry $H30 continue" "retry $H30 --owner" "blockinfo $H30 extra";
     rc=0; read -ra a30 <<<"$args30"; fc30 -- "${a30[@]}" >/dev/null 2>&1 || rc=$?
     [[ $rc -eq 2 ]] || fail "30f: fleet-ctl.sh $args30 -> exit $rc, want 2"
 done
-for b30 in t3code cmux herdr mock; do
+for b30 in t3code cmux mock; do
     for op30 in blockinfo retry; do
         rc=0; fc30 -- "$op30" "$b30:x30" >"$O30/out" 2>"$O30/err" || rc=$?
         { [[ $rc -eq 3 && ! -s "$O30/out" ]] && grep -q "^unsupported: $b30 $op30 — " "$O30/err"; } || fail "30f: $op30 on $b30 -> exit $rc: $(cat "$O30/err")"
@@ -7579,7 +6917,7 @@ done
 [[ ! -e "$WORK/TRIPPED30" ]] || fail "30f: an unsupported backend's driver was reached"
 rc=0; env FLEET_TASK_DIR="$T30" FLEET_ACTOR_KIND=human REX_BLOCK="$OWN30" "$SB30/bin/fleet-task.sh" retried --handle "$H30" --reason 'Rate Limit' >/dev/null 2>&1 || rc=$?
 [[ $rc -eq 2 ]] || fail "30f: fleet-task.sh retried with a non-token reason -> exit $rc"
-ok "retry takes no text (an extra argument -> usage, exit 2); blockinfo and retry on t3code, cmux, herdr, mock -> exit 3 'unsupported:' without reaching the driver; the ledger refuses a reason that is not a token"
+ok "retry takes no text (an extra argument -> usage, exit 2); blockinfo and retry on t3code, cmux, mock -> exit 3 'unsupported:' without reaching the driver; the ledger refuses a reason that is not a token"
 
 # h. End to end, hook -> record -> blockinfo: the class comes from the
 # structured fields (`error`, `error_details`), never from the assistant's text,
@@ -7639,7 +6977,7 @@ ok "hook -> blockinfo end to end: the class comes from error + error_details onl
 { [[ "$(grep -c '^REX_RETRY_TRANSIENT_CLASSES="rate-limit overloaded unavailable network"$' "$KIT_ROOT/drivers/rex.sh")" == 1 ]] \
     && ! grep -q 'REX_RETRY_PATTERNS\|too many requests' "$KIT_ROOT/drivers/rex.sh"; } || fail "30g: the transient class list is not one token line in drivers/rex.sh"
 for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/README.md" "$KIT_ROOT/drivers/rex.sh" "$KIT_ROOT/bin/fleet-ctl.sh"; do
-    [[ -f "$f" ]] || continue     # section 14's nested kit copy has no README.md
+    [[ -f "$f" ]] || continue     # a partial kit copy may lack README.md
     tr -s ' \n#' '   ' < "$f" > "$O30/doc"
     { grep -q 'blockinfo' "$O30/doc" && grep -q 'retry' "$O30/doc" && grep -q 'unlikely, not impossible' "$O30/doc" \
         && grep -q 'end of the paste-and-Enter' "$O30/doc"; } \
@@ -7647,6 +6985,7 @@ for f in "$KIT_ROOT/skills/dispatch/SKILL.md" "$KIT_ROOT/README.md" "$KIT_ROOT/d
 done
 ok "the transient list is one token line in drivers/rex.sh, with no text patterns left; the skill, README, driver header and fleet-ctl header document blockinfo, retry and the residual Enter risk"
 
+section_time 31
 echo "== 31. agent identities (LYS-796: fleet-gh-token.sh token charset + --git-credential, bin/fleet-push.sh, bin/fleet-linear.sh, closeout.sh bot logins, docs; fake security / openssl / curl / git, local bare repos, temp HOME and log, never a real credential or service)" >&2
 K31="$WORK/kit31" T31="$WORK/tools31" R31="$WORK/rec31" S31="$WORK/sec31" H31="$WORK/home31" O31="$WORK/out31" B31="$WORK/bare31"
 mkdir -p "$K31/bin" "$T31" "$R31" "$S31" "$H31" "$O31" "$B31"
@@ -8758,7 +8097,7 @@ tr -s ' \n' '  ' < "$KIT_ROOT/orchestrator/AGENTS.md" > "$O31/doc"
     && grep -q 'fleet-linear-intake-read' "$O31/doc" && grep -q 'fleet-github-app-key' "$O31/doc" && grep -q 'Lysten Business Agent' "$O31/doc" \
     && grep -qi 'merge is not delivery' "$O31/doc" && grep -q 'bin/fleet-push.sh' "$O31/doc" && grep -q 'bin/fleet-linear.sh' "$O31/doc"; } \
     || fail "31l: orchestrator/AGENTS.md lacks the identities section (identity table, credential table, merge is not delivery, the two scripts)"
-# (section 14's nested run copies orchestrator/AGENTS.md but not linear-intake.md or README.md)
+# (a partial kit copy may lack linear-intake.md or README.md)
 if [[ -f "$KIT_ROOT/orchestrator/linear-intake.md" ]]; then
 tr -s ' \n' '  ' < "$KIT_ROOT/orchestrator/linear-intake.md" > "$O31/doc"
 { grep -q '| Merged |' "$KIT_ROOT/orchestrator/linear-intake.md" && grep -q 'bin/fleet-linear.sh' "$O31/doc" && grep -qi 'delivered, moved by a human' "$O31/doc"; } \
@@ -8777,6 +8116,7 @@ grep -q 'disabled: the item holds an OAuth client secret, not an API key; Pi rea
     || fail "31l: the pi-orchestrator linear-engineering row reason"
 ok "31l: README, orchestrator/AGENTS.md (identities and approval provenance), linear-intake.md (Merged; Done = delivered by a human), the dispatch skill (fleet-push.sh, fleet-linear.sh, Merged) and the Pi row's reason are updated"
 
+section_time 32
 echo "== 32. gated intake (LYS-791: bin/fleet-intake.sh with fake security / curl / python3 and a stubbed Linear, the orchestrator check in launch-worker.sh, the Pi profile without Linear MCP; sandbox decision log and ledger, never a real credential or service)" >&2
 K32="$WORK/kit32" T32="$WORK/tools32" R32="$WORK/rec32" S32="$WORK/sec32" H32="$WORK/home32" O32="$WORK/out32"
 mkdir -p "$K32/bin" "$K32/routing" "$T32" "$R32" "$S32" "$H32" "$O32"
@@ -9413,4 +8753,6 @@ if [[ -f "$KIT_ROOT/orchestrator/linear-intake.md" ]]; then
 fi
 ok "32l: AGENTS.md (gated intake section, limits, no 'documented, not enforced'), linear-intake.md, the dispatch and spec-writer skills and the Pi system prompt name bin/fleet-intake.sh"
 
-echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, herdr stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection, task ledger, push restrictions, reconcile + host-verified close-out, completion watch, bounded retry, agent identities, gated intake) verified" >&2
+section_time end
+echo "   time: total ${SECONDS}s" >&2
+echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection, task ledger, push restrictions, reconcile + host-verified close-out, completion watch, bounded retry, agent identities, gated intake) verified" >&2

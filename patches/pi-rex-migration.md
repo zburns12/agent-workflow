@@ -3,6 +3,7 @@
 **Status:** Phase A, the committed part, written 2026-11-29 on branch `agent/fleet-pi-orchestrator`. The live part (§7) is checked by the orchestrator on Zach's Mac after merge-readiness.
 **Scope:** Adds Pi as a **second, alternative** orchestrator. It runs in a Rex terminal and uses the same context, skills and scripts as the Claude Code orchestrator. Pi orchestrates only. Workers stay `claude` / `codex`, launched by `bin/launch-worker.sh` through the Rex driver.
 **Non-goals:** copied from the issue in §10. They are binding.
+**2026-12-11:** the herdr backend was removed from the kit (LYS-808); herdr mentions below are history.
 **Update 2026-12-11 (LYS-791):** the Linear MCP server is gone from the Pi profile (`pi/orchestrator/mcp.json` is `{"mcpServers": {}}`). Pi reads Linear only through `bin/fleet-intake.sh` (internal-class issues only; the launcher exports `FLEET_ORCHESTRATOR=pi` and refuses to start when the `pi` row of `routing/orchestrators.tsv` does not match its model and key) and writes only through `bin/fleet-linear.sh --harness pi`. The `linear` MCP text below (§0, §3 decisions, §6 sign-in) is history. An agent dir that still holds `mcp-auth.json` gets one launcher line asking Zach to delete it.
 
 ---

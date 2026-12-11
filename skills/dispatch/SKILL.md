@@ -90,7 +90,7 @@ scripts so they cannot drift.
    The script resolves repo / tier / model / branch, then launches through
    a backend driver (`drivers/{backend}.sh`; contract in
    `drivers/_contract.sh`). Backend selection, in order: explicit
-   `FLEET_BACKEND=t3code|cmux|herdr|rex` (or `mock`, self-test only); else the legacy
+   `FLEET_BACKEND=t3code|cmux|rex` (or `mock`, self-test only); else the legacy
    `FLEET_CONTROL_PLANE=t3|cmux`; else the app you are running in — a Rex
    terminal (`REX_BLOCK` or `REX_SESSION`; `REX_SERVER` alone is not one) → rex,
    cmux environment (`CMUX_WORKSPACE_ID`) → cmux, T3 Code environment →
@@ -147,28 +147,6 @@ scripts so they cannot drift.
    failure-layer triage (server / transport / provider): record it
    verbatim and STOP — no alternate launch paths, no direct provider CLI,
    no spec edits.
-
-   **herdr path** (`FLEET_BACKEND=herdr` only — never auto-detected) — the
-   script does the whole launch: worktree via `dispatch.sh` (origin's
-   default branch, no upstream), the spec copied to
-   `{worktree}/.agent/SPEC.md` for you, then a workspace + pane named
-   `{client}/{slug}` in herdr session `${FLEET_HERDR_SESSION:-fleet}`
-   (its headless server is started if needed, with a scrubbed
-   environment; the launch is REFUSED if the session's running server was
-   not started by the driver — e.g. by `herdr session attach fleet` from
-   your shell — because its environment would reach the worker: run
-   `herdr session stop fleet` and relaunch; never the `default`
-   session) running the tier's CLI (`claude` / `codex`) with `--model`
-   pinned, permission mode `${FLEET_HERDR_PERMISSION_MODE:-auto}`, and a
-   short opening prompt that points at `.agent/SPEC.md`. Record the
-   `handle: herdr:<session>/<pane>/<terminal>` line. Watch or answer the
-   worker with `herdr session attach fleet`. `session: … BLOCKED at
-   startup` means the agent is waiting on a human before its first turn —
-   usually claude's folder-trust dialog on a repo's first worktree, or a
-   permission prompt; attach and answer it. On a failed launch the
-   driver prints what exists (worktree, workspace, half-started agent)
-   and the `fleet-ctl.sh kill` line to stop it: record it and STOP, as
-   for t3. A `HERDR VERSION DRIFT` warning means `bin/t3-bump.sh check`.
 
    **rex path** (`FLEET_BACKEND=rex`, or automatic when you run in a Rex
    terminal) — the full launch on this Mac's LOCAL Rex server (the Rex
@@ -269,12 +247,12 @@ scripts so they cannot drift.
      `bypassPermissions` on cmux) is acceptable if Zach has approved it for
      that repo.
    - Push restrictions (LYS-786), for every harness (claude, codex, pi), on
-     top of the repo's deny rules. (1) Credentials: the rex and herdr
-     drivers start the worker with no `SSH_AUTH_SOCK`, `GH_TOKEN`,
+     top of the repo's deny rules. (1) Credentials: the rex
+     driver starts the worker with no `SSH_AUTH_SOCK`, `GH_TOKEN`,
      `GITHUB_TOKEN`, `GH_ENTERPRISE_TOKEN`, `GIT_ASKPASS` or `SSH_ASKPASS`,
      with `GIT_TERMINAL_PROMPT=0`, an empty git credential helper, every push
      rewritten to a helper that does not exist, and `GH_CONFIG_DIR` an empty
-     private directory. (2) The worktree: `bin/dispatch.sh` (rex, herdr,
+     private directory. (2) The worktree: `bin/dispatch.sh` (rex,
      cmux) sets, in the worktree's own git config outside the worktree,
      `url.fleet-worker-push-refused::.pushInsteadOf ""` and a `pre-push`
      hook that refuses; the repo's other hooks still run, and the main
@@ -340,18 +318,7 @@ scripts so they cannot drift.
      archived, or its run failed; anything else (including an interrupted
      run) is `working` — the mapping table is in `drivers/t3code.sh`.
      t3code `output` prints the thread's transcript; `kill` stops the run
-     and archives the thread (worktree kept). herdr supports all four too,
-     but with herdr 0.9.5 claude/codex state is screen-heuristic, so it
-     answers `working` until the worker blocks (`blocked` = herdr
-     recognised an approval/question UI) or exits (`dead`); it never says
-     `done` for them — the inbox marker and the filesystem are your
-     completion signal. herdr `output` is the pane's last 1000 lines;
-     `prompt` refuses a turn over herdr's 1 MiB request cap (point the
-     worker at a file instead) and a blocked agent; `kill` closes the
-     agent's pane only (herdr drops the emptied workspace; a pane someone
-     split in survives; worktree kept). After a herdr server restart a
-     handle reads `dead` even if herdr resumed the conversation in the
-     restored pane — that resume drops the model pin; close it by hand.
+     and archives the thread (worktree kept).
      rex supports all four, and claude workers report their own state
      through OSC 7501 status hooks: `blocked` = a permission prompt,
      question or an API error that stopped the turn (`state` prints the
@@ -611,7 +578,7 @@ it. (Zach may also nudge you manually — same procedure.)
 5. Delete the remote branch once it is merged (by hand; close-out never
    pushes).
 6. Confirm the T3 thread is archived, or the ephemeral cmux workspace closed,
-   for the task (herdr, rex: killed in step 3).
+   for the task (rex: killed in step 3).
 7. The Linear issue goes to Merged, not Done: the GitHub merge automation
    does it on `lystening/*`; on a repo without the automation (the kit
    repo) run `bin/fleet-linear.sh state <LYS-n> Merged` after `closeout.sh`
@@ -621,8 +588,8 @@ it. (Zach may also nudge you manually — same procedure.)
 Never close out a task Zach hasn't reviewed. An open task thread (T3) or
 an ephemeral workspace in the sidebar (cmux) means in-flight work — that
 invariant is the whole organizational scheme. `bin/fleet-reconcile.sh`
-(read-only: nothing in the ledger, inbox, worktrees, repositories, Rex or
-herdr sessions or GitHub changes; the backend state query may create and
+(read-only: nothing in the ledger, inbox, worktrees, repositories, Rex
+sessions or GitHub changes; the backend state query may create and
 remove its own temp file under `$TMPDIR`) shows which tasks are ready: `next=close-out` means the host
 reports the pull request merged while the task is `in-review`.
 

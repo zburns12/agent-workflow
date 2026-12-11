@@ -3,7 +3,7 @@
 One section per machine that runs fleet work. Facts as of 2026-11-12; anything
 not confirmed is `TBD`. Documentation only: nothing parses this file except
 `bin/t3-bump.sh check`, which reads the `**SSH:**` lines to find remote hosts
-for both its T3 and its herdr section (a host whose ssh is not
+for its T3 section (a host whose ssh is not
 non-interactive-ready is skipped quietly).
 
 ## T3 pin and bump cadence
@@ -24,39 +24,6 @@ non-interactive-ready is skipped quietly).
 - Between bumps, `drivers/t3code.sh spawn` prints a loud `T3 VERSION DRIFT`
   warning (never a refusal) when the live server's version differs from the pin.
 
-## herdr pin and how each host is held at it
-
-- **Pinned herdr:** `0.9.5`, socket protocol `22`, plus a sha256 of
-  `herdr api schema --json` — all three in `drivers/herdr.env`, the single
-  source of truth (LYS-699). herdr has no pin of its own: `herdr update`
-  replaces the binary and `[update] version_check` only controls the
-  background check, so each host is held at the pin by how it is installed.
-  **Not applied yet** — these are orchestrator steps after LYS-699 merges:
-  - **MacBook (Homebrew):** `brew pin herdr` — `brew upgrade` then skips it.
-    Unpin (`brew unpin herdr`) only for a deliberate bump.
-  - **nuc (manual binary at `~/.local/bin/herdr`):** never run `herdr update`
-    there; set `[update] version_check = false` in `~/.config/herdr/config.toml`
-    so it stops offering one. A bump = replace the binary by hand
-    (sha256-verified, as for 0.9.5).
-  - Both hosts: herdr also refreshes its agent-DETECTION rules from
-    herdr.dev on its own (`[update] manifest_check`, default on; the claude
-    rules were `remote … claude.toml 2026.10.11.1` on 2026-11-12). That
-    changes `state` behaviour without changing the binary. Consider
-    `manifest_check = false` alongside the pin (LYS-700 decision).
-  - Both hosts: `[session] resume_agents_on_restore` defaults to on — after a
-    herdr server restart it resumes claude in restored panes with
-    `claude --resume <id>`, WITHOUT the `--model` pin. Consider turning it
-    off for fleet hosts (LYS-700 decision); the driver reads such a pane as
-    `dead` either way.
-- **Weekly:** the same `bin/t3-bump.sh check` covers herdr: pin vs the local
-  binary (version, protocol, schema), `https://herdr.dev/latest.json`, and
-  each remote host's `herdr --version`. Drift in either tool exits 1; the
-  last line names which. To move the pin: install the new herdr locally,
-  then `bin/t3-bump.sh herdr-to <version>` on a branch (re-pins from the
-  installed binary, runs `bin/fleet-selftest.sh`, restores on red), then
-  re-verify the state table in `drivers/herdr.sh` against upstream.
-- Between bumps, `drivers/herdr.sh spawn` prints `HERDR VERSION DRIFT`
-  (never a refusal) when the installed herdr differs from the pin.
 ## Rex pin and the server/CLI skew (LYS-725, LYS-727)
 
 - **No version pin — a compatibility record.** `drivers/rex.env` holds a
@@ -118,8 +85,7 @@ non-interactive-ready is skipped quietly).
   T3 Connect (mobile only — dispatch never uses it). Data dir `~/.t3`.
 - **Default `FLEET_BACKEND`:** `rex` when the orchestrator runs in a Rex
   terminal, else `cmux` when it runs in cmux, else `t3code`
-  (`bin/launch-worker.sh` selects it from the environment). `herdr` only when
-  set explicitly (`FLEET_BACKEND=herdr`).
+  (`bin/launch-worker.sh` selects it from the environment).
 - **Rex:** `Rex Beta.app`. The CLI is NOT on PATH outside a Rex terminal; it is
   `/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex`
   (`drivers/rex.sh` finds it there; `FLEET_REX_BIN` overrides). Local server:
@@ -127,11 +93,6 @@ non-interactive-ready is skipped quietly).
   a launchd job owned by the app — the fleet driver never starts, stops or
   restarts it. Fleet workers are Rex sessions labelled `{client}/{slug}` on
   this server, opened from the Mac or iOS app's session picker.
-- **herdr:** **0.9.5** via Homebrew (`/opt/homebrew/bin/herdr`), protocol 22.
-  Config `~/.config/herdr/config.toml`; Zach's own `default` session stays
-  his — fleet dispatches use the named session `fleet`
-  (`herdr session attach fleet`), whose headless server the driver starts on
-  demand. Held at the pin with `brew pin herdr` (see above; not yet applied).
 - **Other fleet tools:** cmux 0.65.2.
 - **Measured concurrency ceiling:** TBD — filled from probation dispatches (LYS-700).
 
@@ -151,11 +112,6 @@ non-interactive-ready is skipped quietly).
   (`ss -ltnp | grep 3773`). Pre-upgrade data backup:
   `~/.t3/userdata.bak-0.0.42`.
 - **Default `FLEET_BACKEND`:** `t3code`
-- **herdr:** **0.9.5**, user-level binary at `~/.local/bin/herdr`
-  (manually installed, sha256-verified). Held at the pin by never running
-  `herdr update` there plus `[update] version_check = false` (see above;
-  not yet applied). The fleet driver runs on the orchestrator's host, not
-  over `herdr --machine`; a dispatch on nuc is LYS-700's to try.
 - **Other fleet tools:** node v24.21.0 (nvm), `claude` at `~/.local/bin`,
   `codex`, `rex` server. No Tailscale Serve.
 - **Measured concurrency ceiling:** TBD — filled from probation dispatches (LYS-700).
