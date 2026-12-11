@@ -287,7 +287,7 @@ kit scripts, and a private `rex server run` (own socket and state directory,
 `bin/hq.sh`.
 
 **Passed on macOS** (Darwin 27, bash 3.2.57, Python 3.15, Rex
-1.0.2-preview.2, server API revision 37) — 107 checks, 0 failed, 0 skipped.
+1.0.2-preview.2, server API revision 37) — 108 checks, 0 failed, 0 skipped.
 The NUC prototype's 71 checks passed unchanged on this Mac before anything
 was edited; on Linux (Debian 13, API revision 14) only those 71 have been run.
 
@@ -320,7 +320,7 @@ was edited; on Linux (Debian 13, API revision 14) only those 71 have been run.
 
 **Independent audit** (2026-12-11): `bin/codex-audit.sh` (gpt-6-astra, class
 `internal`) over the whole branch against `origin/main`, re-run after every
-round of fixes — 16 passes. Every finding was reproduced, fixed and
+round of fixes — 19 passes. Every finding was reproduced, fixed and
 given a test before the next pass; none is open. The verdicts:
 
 | Passes | Verdict | What was found |
@@ -328,7 +328,10 @@ given a test before the next pass; none is open. The verdicts:
 | 1 | fail / high | restricted slug in navigation and ledger-error text; open lock keyed by address spelling; monitor navigating by a remembered handle |
 | 2–8 | fail / medium (5: high) | the open path: lock location, sessions left half-made, a cleanup of mine that could have killed a session that was not HQ's (pass 5 — replaced by "complete it on the next open", no kill at all), listings that were not complete inventories; plus unreadable inbox, display limit used for lookup, panes narrower than the table |
 | 9–15 | concerns / low | one or two minor items each: closed left pane, PR reference bounds and "unknown" review, stale keypress, short panes, escape sequences (three rounds), adopted session named `lysten-hq`, terminal picker without a monitor pane |
-| 16 | **pass** / low | no findings, on commit `db09eb9` (the code as it stands; only this README changed after it) |
+| 16 | **pass** / low | no findings, on commit `db09eb9` |
+| 17 | concerns / low | after the visual trial's picker change (a row with no Rex session asks again): the reopened list dropped the adapter's warning |
+| 18 | concerns / low | the monitor's key drain could cut an escape sequence in two at a redraw |
+| 19 | **pass** / low | no findings, on commit `9000cfe` (the code as it stands; only this README changed after it) |
 
 The final pass is clean. It reviewed the code by reading and in-memory
 probes; it did not run `hq/selftest.sh` or the Rex app (those are the 107
