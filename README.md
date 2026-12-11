@@ -168,7 +168,8 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   one explicit URL and refspec, never forced, every other credential helper
   cleared, hooks off, credential / http / url / push / include and similar
   keys in the repo's own config refused (a worker's worktree shares that
-  config), exactly one ref updated, no change to the repo's config; any other owner — the kit repo
+  config), exactly one ref updated, git run with an empty HOME (`/var/empty`)
+  so `~/.netrc` is not read, no change to the repo's config; any other owner — the kit repo
   included — is refused with the pointer to the manual push),
   `fleet-linear.sh` (Linear writes AS THE ENGINEERING AGENT, LYS-796:
   `whoami`, `comment <LYS-n> --harness <claude|pi> --body-file <file>`,
@@ -181,7 +182,8 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   `last-revoke` there and the next mint waits until it is
   `FLEET_LINEAR_REVOKE_SETTLE` seconds old (default 3, 0-30), so back-to-back
   commands are spaced automatically — Linear can hand out a dead token right
-  after a revoke; a token rejected on its first request is replaced once)
+  after a revoke; a token rejected on its first request with 401 is replaced
+  once; 403 / FORBIDDEN is final)
 - `bin/fleet-task.sh` — the shared task ledger (LYS-789): one private
   `key=value` record per dispatched task under
   `${FLEET_TASK_DIR:-~/.local/state/fleet-tasks}`, claimed by

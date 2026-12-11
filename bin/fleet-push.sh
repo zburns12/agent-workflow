@@ -44,7 +44,10 @@ set +xv
 # credential.username=x-access-token, credential.useHttpPath=true (the
 # helper then checks the lystening/ path), http.proxy= , http.sslVerify=true,
 # http.extraHeader= (empty resets the list), protocol.allow=never with only
-# https allowed. GIT_TERMINAL_PROMPT=0, global and system git config not read
+# https allowed. git runs with HOME and XDG_CONFIG_HOME set to /var/empty
+# (checked: a directory, not a symlink, not writable, no .netrc / _netrc /
+# .gitconfig / .config), so ~/.netrc is not read and cannot authenticate the
+# push. GIT_TERMINAL_PROMPT=0, global and system git config not read
 # (GIT_CONFIG_GLOBAL=/dev/null, GIT_CONFIG_NOSYSTEM=1), an `env -i`
 # environment (no GIT_ASKPASS, GIT_SSH*, GIT_CONFIG_*, proxy, GIT_SSL_* or
 # GIT_TRACE* variable reaches git), no ssh. The porcelain answer must report
@@ -64,7 +67,7 @@ set +xv
 # export of the same name would keep its export attribute).
 unset -v TOKEN RESP REPO_ROOT BRANCH DRAFT TITLE BODY_FILE OWNER REPO ORIGIN_URL URLS PUSH_URL DEFAULT LOCAL_DEFAULT \
     GIT_DIR_ABS COMMON_DIR TOP HELPER SELF KIT_ROOT API TOOL_USR GIT CURL PYTHON3 RUN GITRUN OUT PORC FLAG SHA \
-    n rc line a PR_URL MAPPED REQ DENY_KEYS DENY KEYS key low pat shown EXTRA 2>/dev/null \
+    n rc line a PR_URL MAPPED REQ EMPTY_HOME t DENY_KEYS DENY KEYS key low pat shown EXTRA 2>/dev/null \
     || { echo "fleet-push: a variable this script uses is read-only in the calling environment; refusing" >&2; exit 1; }
 
 set -euo pipefail
@@ -83,8 +86,13 @@ HELPER="$KIT_ROOT/bin/fleet-gh-token.sh"
 refuse() { echo "fleet-push: $*" >&2; exit 1; }
 usage() { echo "fleet-push: $*" >&2; echo "usage: fleet-push.sh <repo_root> <branch> [--draft-pr --title <text> --body-file <file>]" >&2; exit 2; }
 RUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=${HOME:-/}")
-# GITRUN — git with no global/system config and no prompt: what the push reads.
-GITRUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=${HOME:-/}" GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1)
+# EMPTY_HOME — the HOME (and XDG_CONFIG_HOME) every git command gets: an empty
+# directory this user cannot write, so libcurl never reads a ~/.netrc (which a
+# worker could plant) and git no ~/.gitconfig or ~/.config/git. ONE line, so
+# bin/fleet-selftest.sh can point it elsewhere to test the check.
+EMPTY_HOME=/var/empty
+# GITRUN — git with no global/system config, no prompt, the empty HOME.
+GITRUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=$EMPTY_HOME" "XDG_CONFIG_HOME=$EMPTY_HOME" GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1)
 # clean — untrusted text made printable, one line, at most 300 characters.
 clean() { printf '%s' "$1" | LC_ALL=C "${RUN[@]}" tr -c '[:print:]' '?' | "${RUN[@]}" cut -c1-300; }
 
@@ -113,6 +121,11 @@ fi
 
 for t in "$GIT" "$CURL" "$PYTHON3" "$HELPER"; do
     [[ -x "$t" ]] || refuse "required tool $t not found"
+done
+[[ -d "$EMPTY_HOME" && ! -L "$EMPTY_HOME" && ! -w "$EMPTY_HOME" ]] \
+    || refuse "$EMPTY_HOME is not an existing, unwritable directory; git needs it as an empty HOME"
+for t in .netrc _netrc .gitconfig .config; do
+    [[ ! -e "$EMPTY_HOME/$t" && ! -L "$EMPTY_HOME/$t" ]] || refuse "$EMPTY_HOME holds $t; git needs it as an empty HOME"
 done
 # git runs the helper through a shell: its path must need no quoting.
 [[ "$HELPER" =~ ^/[A-Za-z0-9/._-]+$ ]] || refuse "the kit path $(clean "$KIT_ROOT") has characters a git credential helper path cannot carry"

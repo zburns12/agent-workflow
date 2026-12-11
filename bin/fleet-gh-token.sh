@@ -17,6 +17,8 @@ set +xv
 #
 # Usage: fleet-gh-token.sh            # prints the token, nothing else
 #        fleet-gh-token.sh --git-credential <get|store|erase>
+#   Children (security, openssl, curl) get the HOME of this user from the
+#   user database, not the caller's HOME, in both forms.
 #   The second form is a git credential helper (bin/fleet-push.sh passes it
 #   for one push with `-c credential.helper= -c credential.helper=<abs path>
 #   --git-credential`). For `get` it reads git's request on stdin and answers
@@ -62,7 +64,7 @@ set +xv
 # environment (FOLLOWUP-1 #4). A read-only one cannot be cleared: refuse.
 unset -v KEY JWT TOKEN RESP SIG SIGNING_INPUT HEADER PAYLOAD NOW APP_ID INSTALLATION_ID \
     CONF CONF_TEXT SELF KIT_ROOT KEY_ITEM API TOOL_USR SECURITY OPENSSL CURL PYTHON3 RUN PEM esc i t rc \
-    MODE CRED_OK 2>/dev/null \
+    MODE CRED_OK USER_HOME 2>/dev/null \
     || { echo "fleet-gh-token: a variable this script uses is read-only in the calling environment; refusing" >&2; exit 1; }
 
 set -euo pipefail
@@ -83,7 +85,13 @@ CONF="${FLEET_GH_TOKEN_CONFIG:-$KIT_ROOT/bin/fleet-gh-token.conf}"
 refuse() { echo "fleet-gh-token: $*" >&2; exit 1; }
 # RUN — every child process runs with an explicit minimal environment, never
 # this shell's exports (second layer behind the unset above).
-RUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=${HOME:-/}")
+# The HOME every child gets comes from the user database, never from the
+# caller: git hands this helper whatever HOME it was given (bin/fleet-push.sh
+# runs git with an empty, unwritable HOME so ~/.netrc is never read), and the
+# keychain needs the real one. The lookup goes through the TOOL_USR seam.
+USER_HOME="$(/usr/bin/env -i "PATH=/usr/bin:/bin" "$PYTHON3" -I -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)' 2>/dev/null)" || USER_HOME=""
+[[ "$USER_HOME" == /* && "$USER_HOME" != *$'\n'* && -d "$USER_HOME" ]] || refuse "cannot resolve this user's home directory from the user database"
+RUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=$USER_HOME")
 
 MODE=token
 case "${1:-}" in

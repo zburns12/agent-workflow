@@ -283,7 +283,8 @@ scripts so they cannot drift.
      open one it found). It refuses a repository whose own config sets
      credential, http, url, push, include, hook-path, askpass, ssh-command
      and similar keys (a worker's worktree shares that config: remove the
-     key, or push by hand after looking), runs no hooks, and refuses an
+     key, or push by hand after looking), runs git with an empty HOME
+     (`/var/empty`) so `~/.netrc` is not read, runs no hooks, and refuses an
      answer that updates any ref but the branch. The org ruleset refuses the
      App's pushes to the default branch, and a pull request the App opens
      needs one person's approval (measured on `lystening/fleet-sandbox`, the

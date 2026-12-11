@@ -304,7 +304,8 @@ Remaining gaps, plainly (each with what closes it):
 - Linear can return a token that is dead on arrival when it is minted right
   after a revoke (measured 2026-12-11): `bin/fleet-linear.sh` spaces mints
   after a revoke (`FLEET_LINEAR_REVOKE_SETTLE`, default 3 s) and replaces a
-  token rejected on its first request once.
+  token rejected on its first request with 401 once; 403 / FORBIDDEN (a valid
+  token that may not do this) is final, with no replacement.
 
 ## Conventions
 

@@ -7666,6 +7666,7 @@ cat > "$T31/security" <<EOF
 #!/bin/sh
 echo "\$*" >> "$R31/security-calls"
 /usr/bin/env >> "$R31/child-env"
+/usr/bin/env > "$R31/security-env"
 [ "\$1" = find-generic-password ] && [ "\$2" = -s ] && [ -f "$S31/\$3" ] || exit 44
 cat "$S31/\$3"; echo
 EOF
@@ -7750,6 +7751,14 @@ if url == "https://api.linear.app/oauth/token":
         if top: os.kill(top, signal.SIGTERM)
         time.sleep(0.3)
         reply(200, {"access_token": TOKS[0], "token_type": "Bearer", "expires_in": 2591999, "scope": "read,issues:create,comments:create"})
+    if mode("lin-mint") == "signal-group":
+        # A signal to the whole process group (Ctrl-C, a supervisor), this
+        # fake curl included, while Linear "has issued" the token.
+        import signal
+        rec("lin-calls-note", "killpg")
+        os.killpg(os.getpgid(0), signal.SIGTERM)
+        time.sleep(0.3)
+        reply(200, {"access_token": TOKS[0], "token_type": "Bearer", "expires_in": 2591999, "scope": "read,issues:create,comments:create"})
     mm = mode("lin-mint")
     if mm == "none": reply(401, {"error": "invalid_client"})
     if mm == "429": reply(429, {"error": "rate_limited\x1b[31m", "error_description": "slow down %s" % C["lsec"]})
@@ -7761,6 +7770,7 @@ if url == "https://api.linear.app/oauth/token":
     reply(200, {"access_token": TOKS[min(nmint, 1)], "token_type": "Bearer", "expires_in": 2591999, "scope": "read,issues:create,comments:create"})
 if url == "https://api.linear.app/oauth/revoke":
     rec("lin-calls", "revoke token=%s" % tokidx(stdin.decode()))
+    if mode("lin-gql") in ("doa1", "http401", "gqlauth") and tokidx(stdin.decode()) == "ok": reply(401, "")
     rec("lin-times", "revoke %.6f" % time.time())
     reply(int(mode("lin-revoke", "200")), "")
 if url == "https://api.linear.app/graphql":
@@ -7780,6 +7790,8 @@ if url == "https://api.linear.app/graphql":
     if m == "down": sys.exit(7)
     if m == "http401": reply(401, {"errors": [{"message": "Unauthorized"}]})
     if m == "doa1" and who == "ok": reply(401, {"errors": [{"message": "Unauthorized"}]})
+    if m == "http403": reply(403, {"errors": [{"message": "Forbidden"}]})
+    if m == "gqlforbidden": reply(200, {"errors": [{"message": "You do not have access to this issue; not authenticated for it", "extensions": {"code": "FORBIDDEN"}}]})
     if m == "auth-second" and ngql >= 1: reply(401, {"errors": [{"message": "Unauthorized"}]})
     if m == "gqlauth": reply(200, {"errors": [{"message": "Authentication required, not authenticated", "extensions": {"code": "AUTHENTICATION_ERROR"}}]})
     q, v = req["query"], req["variables"]
@@ -8241,7 +8253,7 @@ for m in http401 gqlauth; do
             comment) fl31 comment LYS-31 --harness claude --body-file "$O31/cbody" ;;
         esac >"$O31/out" 2>"$O31/err" || rc=$?
         { [[ $rc -eq 1 && ! -s "$O31/out" && "$(wc -l < "$O31/err" | tr -d ' ')" == 2 \
-            && "$(lincalls31)" == "token secret=ok|graphql auth=ok|token secret=ok|graphql auth=ok2|revoke token=ok2|" ]] \
+            && "$(lincalls31)" == "token secret=ok|graphql auth=ok|revoke token=ok|token secret=ok|graphql auth=ok2|revoke token=ok2|" ]] \
             && grep -q '^fleet-linear: the first token was rejected on arrival (HTTP [0-9]*); minted one replacement$' "$O31/err" \
             && [[ "$(tail -1 "$O31/err")" =~ ^fleet-linear:\ Linear\ rejected\ the\ token\ \(authentication\ error,\ HTTP\ [0-9]+\)\;\ not\ re-minted$ ]]; } \
             || fail "31i: $m on $cmd -> exit $rc, err '$(cat "$O31/err")', calls $(lincalls31)"
@@ -8276,7 +8288,7 @@ for l in open(sys.argv[1]):
         e = json.loads(l)
         # the fakes run under /usr/bin/python3, whose Xcode shim adds the SDK names
         assert set(e) <= {"PATH", "HOME", "GIT_TERMINAL_PROMPT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "PWD", "SHLVL", "_",
-                          "__CF_USER_TEXT_ENCODING", "LC_CTYPE", "CPATH", "LIBRARY_PATH", "MANPATH", "SDKROOT"}, sorted(e)
+                          "__CF_USER_TEXT_ENCODING", "LC_CTYPE", "CPATH", "LIBRARY_PATH", "MANPATH", "SDKROOT", "XDG_CONFIG_HOME"}, sorted(e)
 PY
 ok "31j: fleet-linear.sh: the client secret and the Linear token are in no child's arguments, environment (env -i: PATH and HOME only) or ps, no file, no output and no xtrace; inherited SECRET / TOKEN exports do not leak"
 
@@ -8385,12 +8397,13 @@ env -i HOME="$H31" PATH=/usr/bin:/bin TMPDIR="$WORK" GIT_ASKPASS="$WORK/askpass3
     GIT_SSH_COMMAND="touch $WORK/GITSSH31-ran" GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=push.followTags GIT_CONFIG_VALUE_0=true \
     GIT_CONFIG_PARAMETERS="'credential.helper'='!echo password=$VAL31'" https_proxy=http://127.0.0.1:9 HTTPS_PROXY=http://127.0.0.1:9 \
     ALL_PROXY=http://127.0.0.1:9 GIT_SSL_NO_VERIFY=1 GIT_SSL_CAINFO="/tmp/$VAL31" GIT_CURL_VERBOSE=1 GIT_TRACE="$WORK/gittrace31" \
-    GIT_TRACE_CURL="$WORK/gittrace31c" GIT_TRACE_PACKET="$WORK/gittrace31p" "$K31/bin/fleet-push.sh" "$REPO31" agent/selftest-p31 >"$O31/out" 2>"$O31/err" || rc=$?
+    GIT_TRACE_CURL="$WORK/gittrace31c" GIT_TRACE_PACKET="$WORK/gittrace31p" NETRC="$WORK/netrc31" CURL_HOME="$WORK" "$K31/bin/fleet-push.sh" "$REPO31" agent/selftest-p31 >"$O31/out" 2>"$O31/err" || rc=$?
 [[ $rc -eq 0 && "$(cat "$R31/git-cred")" == cred-ok+path ]] || fail "31m: with git variables in the environment -> exit $rc: $(cat "$O31/err") cred $(cat "$R31/git-cred" 2>/dev/null)"
 python3 - "$R31/child-env" <<'PY' || fail "31m: a git-steering variable reached a child"
 import json, sys
 bad = ("GIT_ASKPASS", "SSH_ASKPASS", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_CONFIG_PARAMETERS",
-       "https_proxy", "HTTPS_PROXY", "ALL_PROXY", "GIT_SSL_NO_VERIFY", "GIT_SSL_CAINFO", "GIT_CURL_VERBOSE", "GIT_TRACE", "GIT_TRACE_CURL", "GIT_TRACE_PACKET")
+       "https_proxy", "HTTPS_PROXY", "ALL_PROXY", "GIT_SSL_NO_VERIFY", "GIT_SSL_CAINFO", "GIT_CURL_VERBOSE", "GIT_TRACE", "GIT_TRACE_CURL", "GIT_TRACE_PACKET",
+       "NETRC", "CURL_HOME")
 for l in open(sys.argv[1]):
     if l.startswith("{"):
         e = json.loads(l)
@@ -8399,7 +8412,7 @@ PY
 [[ ! -e "$WORK/gittrace31" && ! -e "$WORK/gittrace31c" && ! -e "$WORK/gittrace31p" && ! -e "$WORK/GITSSH31-ran" && ! -e "$WORK/ASKPASS31-ran" ]] || fail "31m: a GIT_TRACE / GIT_SSH_COMMAND / askpass variable took effect"
 if grep -qF -- "$GHT31" "$O31/out" "$O31/err"; then fail "31m: a token was printed with git variables in the environment"; fi
 no_leak31 "push config"; no_child_leak31 "push config"
-ok "31m3: an extra ref line in the porcelain answer is refused (unexpected ref update, nothing forced); GIT_ASKPASS, SSH_ASKPASS, GIT_SSH, GIT_SSH_COMMAND, GIT_CONFIG_COUNT/KEY/VALUE, GIT_CONFIG_PARAMETERS, https_proxy, HTTPS_PROXY, ALL_PROXY, GIT_SSL_NO_VERIFY, GIT_SSL_CAINFO, GIT_CURL_VERBOSE and GIT_TRACE* in the caller's environment reach no child, take no effect and print no token"
+ok "31m3: an extra ref line in the porcelain answer is refused (unexpected ref update, nothing forced); GIT_ASKPASS, SSH_ASKPASS, GIT_SSH, GIT_SSH_COMMAND, GIT_CONFIG_COUNT/KEY/VALUE, GIT_CONFIG_PARAMETERS, https_proxy, HTTPS_PROXY, ALL_PROXY, GIT_SSL_NO_VERIFY, GIT_SSL_CAINFO, GIT_CURL_VERBOSE, GIT_TRACE*, NETRC and CURL_HOME in the caller's environment reach no child, take no effect and print no token"
 
 # n. FOLLOWUP-1 items 5-6: fleet-linear.sh signal window, revoke spacing, dead-on-arrival token.
 # n1. SIGTERM while the mint request is in flight still ends in exactly one revoke
@@ -8443,9 +8456,9 @@ ok "31n2: every revoke (whoami too) touches an empty 0600 last-revoke stamp in t
 for cmd in whoami state comment; do
     reset31; echo doa1 > "$R31/lin-gql"; rc=0
     case "$cmd" in
-        whoami) fl31 whoami; want="token secret=ok|graphql auth=ok|token secret=ok|graphql auth=ok2|revoke token=ok2|" ;;
-        state) fl31 state LYS-31 Merged; want="token secret=ok|graphql auth=ok|token secret=ok|graphql auth=ok2|graphql auth=ok2|revoke token=ok2|" ;;
-        comment) fl31 comment LYS-31 --harness claude --body-file "$O31/cbody"; want="token secret=ok|graphql auth=ok|token secret=ok|graphql auth=ok2|graphql auth=ok2|revoke token=ok2|" ;;
+        whoami) fl31 whoami; want="token secret=ok|graphql auth=ok|revoke token=ok|token secret=ok|graphql auth=ok2|revoke token=ok2|" ;;
+        state) fl31 state LYS-31 Merged; want="token secret=ok|graphql auth=ok|revoke token=ok|token secret=ok|graphql auth=ok2|graphql auth=ok2|revoke token=ok2|" ;;
+        comment) fl31 comment LYS-31 --harness claude --body-file "$O31/cbody"; want="token secret=ok|graphql auth=ok|revoke token=ok|token secret=ok|graphql auth=ok2|graphql auth=ok2|revoke token=ok2|" ;;
     esac >"$O31/out" 2>"$O31/err" || rc=$?
     { [[ $rc -eq 0 && "$(lincalls31)" == "$want" && "$(cat "$O31/err")" == "fleet-linear: the first token was rejected on arrival (HTTP 401); minted one replacement" ]] \
         && [[ "$(tokreq31)" == 2 ]]; } || fail "31n: dead-on-arrival $cmd -> exit $rc, calls $(lincalls31), err '$(cat "$O31/err")'"
@@ -8465,6 +8478,77 @@ for cmd in state comment; do
 done
 no_leak31 "linear follow-up"
 ok "31n3: a first request rejected with 401 gets exactly one replacement token after the settle (one stderr line, exit 0, only the replacement revoked, two token requests, the write sent once); rejected twice -> exit 1 with two token requests (31i); a 401 on the write after a good first request is final: no re-mint, the write not resent, one revoke"
+
+# o. FOLLOWUP-2 item 1: git never reads ~/.netrc; the helper's HOME comes from the user database.
+printf 'machine github.com login zburns password NETRC31-%s\n' "$$" > "$H31/.netrc"; chmod 600 "$H31/.netrc"
+reset31; rc=0; fp31 "$REPO31" agent/selftest-p31 >"$O31/out" 2>"$O31/err" || rc=$?
+[[ $rc -eq 0 && "$(cat "$R31/git-cred")" == cred-ok+path ]] || fail "31o: push with a ~/.netrc in HOME -> exit $rc, cred $(cat "$R31/git-cred" 2>/dev/null): $(cat "$O31/err")"
+python3 - "$R31/child-env" <<'PY' || fail "31o: git did not run with the empty HOME"
+import json, sys
+push = [json.loads(l) for l in open(sys.argv[1]) if l.startswith("{") and "GIT_CONFIG_GLOBAL" in l]
+assert push, "no git environment recorded"
+for e in push:
+    assert e.get("HOME") == "/var/empty" and e.get("XDG_CONFIG_HOME") == "/var/empty", (e.get("HOME"), e.get("XDG_CONFIG_HOME"))
+PY
+grep -q '"HOME": "/var/empty"' "$R31/child-env" || fail "31o: no child saw HOME=/var/empty"
+UHOME31="$(python3 -I -c 'import os, pwd; print(pwd.getpwuid(os.getuid()).pw_dir)')"
+# the helper started under HOME=/var/empty (as git starts it) still reads the fake keychain, its children get the user-database HOME
+reset31; rc=0
+CRED31="$(printf 'protocol=https\nhost=github.com\npath=lystening/repo31.git\n\n' | env -i HOME=/var/empty PATH=/usr/bin:/bin "$K31/bin/fleet-gh-token.sh" --git-credential get 2>"$O31/err")" || rc=$?
+[[ $rc -eq 0 && "$CRED31" == "username=x-access-token"$'\n'"password=$GHT31" ]] || fail "31o: the helper under HOME=/var/empty did not answer (exit $rc): $(cat "$O31/err")"
+CRED31=""
+grep -qx "HOME=$UHOME31" "$R31/security-env" || fail "31o: the keychain lookup ran with HOME $(grep '^HOME=' "$R31/security-env"), not the user database's $UHOME31"
+reset31; rc=0; OUT31="$(env -i HOME="$H31" PATH=/usr/bin:/bin "$K31/bin/fleet-gh-token.sh" 2>"$O31/err")" || rc=$?
+{ [[ $rc -eq 0 && "$OUT31" == "$GHT31" ]] && grep -qx "HOME=$UHOME31" "$R31/security-env"; } || fail "31o: token mode with a caller HOME -> exit $rc, security HOME $(grep '^HOME=' "$R31/security-env")"
+OUT31=""
+# the empty-HOME check, through the one-line EMPTY_HOME seam
+grep -q '^EMPTY_HOME=/var/empty$' "$K31/bin/fleet-push.sh" || fail "31o: fleet-push.sh has no one-line EMPTY_HOME=/var/empty"
+EH31="$WORK/emptyhome31"
+for case in writable netrc gitconfig config symlink missing; do
+    chmod -R u+w "$WORK"/emptyhome31* 2>/dev/null || true; rm -rf "${EH31:?}" "$EH31.real"
+    case "$case" in
+        writable) mkdir "$EH31" ;;
+        netrc) mkdir "$EH31"; : > "$EH31/.netrc"; chmod 555 "$EH31" ;;
+        gitconfig) mkdir "$EH31"; : > "$EH31/.gitconfig"; chmod 555 "$EH31" ;;
+        config) mkdir -p "$EH31/.config"; chmod 555 "$EH31" ;;
+        symlink) mkdir "$EH31.real"; chmod 555 "$EH31.real"; ln -s "$EH31.real" "$EH31" ;;
+        missing) ;;
+    esac
+    sed "s|^EMPTY_HOME=/var/empty\$|EMPTY_HOME=$EH31|" "$K31/bin/fleet-push.sh" > "$K31/bin/fleet-push-eh.sh"; chmod +x "$K31/bin/fleet-push-eh.sh"
+    reset31; rc=0; env -i HOME="$H31" PATH=/usr/bin:/bin TMPDIR="$WORK" "$K31/bin/fleet-push-eh.sh" "$REPO31" agent/selftest-p31 >"$O31/out" 2>"$O31/err" || rc=$?
+    { [[ $rc -eq 1 && "$(wc -l < "$O31/err" | tr -d ' ')" == 1 && ! -e "$R31/curl-argv" && ! -e "$R31/security-calls" && ! -e "$R31/git-push-argv" ]] \
+        && grep -q "git needs it as an empty HOME" "$O31/err"; } || fail "31o: EMPTY_HOME $case -> exit $rc, err '$(cat "$O31/err")'"
+done
+chmod -R u+w "$WORK"/emptyhome31* 2>/dev/null || true; rm -rf "${EH31:?}" "$EH31.real"
+rm -f "$H31/.netrc"
+no_leak31 "netrc"
+grep -rlF "NETRC31-$$" "$WORK" 2>/dev/null | grep -v "^$H31/" && fail "31o: the .netrc password reached a file"
+ok "31o: git runs with HOME and XDG_CONFIG_HOME = /var/empty, so a ~/.netrc in the caller's HOME is never read and the push still gets the App token from the helper; the helper started under HOME=/var/empty (as git starts it) or a caller HOME reads the keychain with the user database's HOME; an EMPTY_HOME that is writable, holds .netrc / .gitconfig / .config, is a symlink or is missing is refused before any token"
+
+# p. FOLLOWUP-2 item 2: a signal to the whole process group during the mint still ends in the revoke.
+# Run in a new session the test controls (python os.setsid launcher), so the group signal cannot reach the selftest.
+reset31; echo signal-group > "$R31/lin-mint"; rc=0
+/usr/bin/python3 -I -c 'import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' /usr/bin/env -i HOME="$H31" PATH=/usr/bin:/bin TMPDIR="$WORK" \
+    FLEET_LINEAR_LOG="$L31" FLEET_LINEAR_REVOKE_SETTLE=0 "$K31/bin/fleet-linear.sh" state LYS-31 Merged >"$O31/out" 2>"$O31/err" || rc=$?
+{ [[ $rc -eq 143 && "$(lincalls31)" == "token secret=ok|revoke token=ok|" && "$(cat "$R31/lin-calls-note" 2>/dev/null)" == killpg ]]; } \
+    || fail "31p: process-group SIGTERM during the mint -> exit $rc, calls $(lincalls31), err '$(cat "$O31/err")'"
+ok "31p: a SIGTERM to the whole process group (curl included) while the mint is in flight: the mint's curl and parser ignore it and finish, the script exits 143 afterwards and revokes exactly that token (one token request, one revoke)"
+
+# q. FOLLOWUP-2 item 3: 403 / FORBIDDEN is final, not a dead-on-arrival token.
+for m in http403 gqlforbidden; do
+    for cmd in whoami state comment; do
+        reset31; echo "$m" > "$R31/lin-gql"; rc=0
+        case "$cmd" in
+            whoami) fl31 whoami ;;
+            state) fl31 state LYS-31 Merged ;;
+            comment) fl31 comment LYS-31 --harness claude --body-file "$O31/cbody" ;;
+        esac >"$O31/out" 2>"$O31/err" || rc=$?
+        { [[ $rc -eq 1 && ! -s "$O31/out" && "$(lincalls31)" == "token secret=ok|graphql auth=ok|revoke token=ok|" && "$(tokreq31)" == 1 ]] \
+            && [[ "$(cat "$O31/err")" == "fleet-linear: Linear refused the request (not permitted, HTTP "[0-9][0-9][0-9]")" ]]; } \
+            || fail "31q: $m on $cmd -> exit $rc, calls $(lincalls31), err '$(cat "$O31/err")'"
+    done
+done
+ok "31q: HTTP 403 and a GraphQL FORBIDDEN (even with 'authenticated' in the message) on the first request are final for whoami, state and comment: one line 'Linear refused the request (not permitted, HTTP n)', exit 1, one token request, the token revoked, no replacement; 401 / AUTHENTICATION_ERROR keep the one replacement, now after one quiet revoke of the dead token (31i, 31n3)"
 
 # l. the documents.
 if [[ -f "$KIT_ROOT/README.md" ]]; then

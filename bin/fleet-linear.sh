@@ -29,15 +29,18 @@ set +xv
 # a non-zero exit: never retried. One exception (live finding, FOLLOWUP-1):
 # Linear can hand out a token that is dead on arrival when it is minted just
 # after another token was revoked. If the FIRST request of an invocation (a
-# read) gets an authentication error, that token never worked: it is dropped
-# without a revoke, and ONE replacement is minted after the settle time and
-# the first request repeated. Never after a write was attempted, never twice.
+# read) gets HTTP 401 or a GraphQL AUTHENTICATION_ERROR / UNAUTHENTICATED,
+# that token never worked: one quiet revoke attempt, then ONE replacement is
+# minted after the settle time and the first request repeated. Never after a
+# write was attempted, never twice. 403 / FORBIDDEN (a valid token that may
+# not do this) is final: one line, exit 1, the token revoked as usual.
 # Spacing: every revoke touches ${FLEET_LINEAR_LOG's directory}/last-revoke
 # (empty, 0600; its mtime is the only content), and a mint waits until that
 # stamp is ${FLEET_LINEAR_REVOKE_SETTLE:-3} seconds old (0 to 30), so
 # back-to-back commands are spaced automatically. Signals (INT, TERM, HUP)
-# are held from the mint request until the token is assigned, so a signal in
-# that window still ends in the revoke. Nothing is cached, written or exported: there is nothing long-lived
+# are held from the mint request until the token is assigned, and the mint's
+# and the revoke's curl ignore them (a process-group signal cannot end them
+# early), so a signal in that window still ends in the revoke. Nothing is cached, written or exported: there is nothing long-lived
 # to renew. A failed revoke is one line on stderr and does not change the
 # exit status (the token then expires on its own after 30 days).
 #
@@ -191,13 +194,19 @@ log_write() {
 
 # ── revoke on every exit path after the mint ──
 # shellcheck disable=SC2329  # called from the EXIT trap
+# revoke [quiet] — one attempt; `quiet` (the dead-on-arrival token) prints no
+# failure line for 401, the expected answer for a token that never worked.
+# The curl runs with INT/TERM/HUP ignored (inherited across exec), so a signal
+# to the whole process group cannot cut the revoke short; --max-time bounds it.
 revoke() {
     [[ -n "$TOKEN" ]] || return 0
     local code
-    code="$(printf '%s' "$TOKEN" | "${RUN[@]}" "$CURL" -q -sS --max-time 30 -o /dev/null -w '%{http_code}' -X POST \
+    code="$(trap '' INT TERM HUP; printf '%s' "$TOKEN" | "${RUN[@]}" "$CURL" -q -sS --max-time 30 -o /dev/null -w '%{http_code}' -X POST \
         --data-urlencode token@- https://api.linear.app/oauth/revoke 2>/dev/null)" || code=""
     TOKEN=""   # cleared whatever the answer; one attempt, never retried
-    [[ "$code" == 200 ]] || echo "fleet-linear: revoking the token failed (HTTP ${code:-none}); it expires on its own in 30 days" >&2
+    if [[ "$code" != 200 && ! ( "${1:-}" == quiet && "$code" == 401 ) ]]; then
+        echo "fleet-linear: revoking the token failed (HTTP ${code:-none}); it expires on its own in 30 days" >&2
+    fi
     # The revoke stamp: empty, 0600, its mtime is the only content.
     if state_dir && [[ ! -L "$STAMP" ]]; then
         ( umask 077; "${RUN[@]}" touch -- "$STAMP" ) 2>/dev/null && "${RUN[@]}" chmod 600 -- "$STAMP" 2>/dev/null || true
@@ -251,7 +260,11 @@ SECRET="$("${RUN[@]}" "$SECURITY" find-generic-password -s "$ITEM" -w 2>/dev/nul
 [[ -n "$SECRET" ]] || refuse "keychain item $ITEM is missing or empty"
 [[ "$SECRET" =~ ^[A-Za-z0-9_.~-]{8,255}$ ]] || { SECRET=""; refuse "keychain item $ITEM does not hold a client secret of the expected form"; }
 hold_signals
-RESP="$(printf '%s' "$SECRET" | "${RUN[@]}" "$CURL" -q -sS --max-time 30 -w '\n%{http_code}' -X POST \
+# The mint's curl and the parser run with INT/TERM/HUP ignored: a signal to
+# the whole process group (Ctrl-C, a supervisor) must not end curl after
+# Linear issued the token and before this shell has it. The parent recorded
+# the signal (hold_signals) and exits after TOKEN is set, through the revoke.
+RESP="$(trap '' INT TERM HUP; printf '%s' "$SECRET" | "${RUN[@]}" "$CURL" -q -sS --max-time 30 -w '\n%{http_code}' -X POST \
     --data-urlencode grant_type=client_credentials --data-urlencode "client_id=$CLIENT_ID" --data-urlencode "scope=$SCOPES" \
     --data-urlencode client_secret@- https://api.linear.app/oauth/token 2>/dev/null)" || { SECRET=""; release_signals; refuse "the Linear token request failed (network or curl error)"; }
 SECRET=""
@@ -260,7 +273,7 @@ SECRET=""
 # Issuance failures are classified (rate-limited, rejected, not JSON, no
 # token): one fixed line, the error code at most (40 safe characters), never
 # the body; no retry, nothing written to Linear.
-v="$(printf '%s' "$RESP" | "${RUN[@]}" "$PYTHON3" -I -c '
+v="$(trap '' INT TERM HUP; printf '%s' "$RESP" | "${RUN[@]}" "$PYTHON3" -I -c '
 import json, re, sys
 raw = sys.stdin.read()
 body, _, code = raw.rpartition("\n")
@@ -321,6 +334,13 @@ raw = sys.stdin.read()
 body, _, code = raw.rpartition("\n")
 def c(s): return re.sub(r"[^ -~]", "?", str(s))[:200]
 def bad(m): sys.stdout.write(c(m) + "\n"); sys.exit(1)
+def dead(): sys.stdout.write("Linear rejected the token (authentication error, HTTP %s); not re-minted\n" % c(code.strip()[:3])); sys.exit(3)
+def forbidden(): bad("Linear refused the request (not permitted, HTTP %s)" % code.strip()[:3])
+# Only HTTP 401 or a GraphQL AUTHENTICATION_ERROR / UNAUTHENTICATED code means
+# the token itself is dead (exit 3). 403 / FORBIDDEN is a valid token that is
+# not allowed to do this: an ordinary final error.
+if code.strip()[:3] == "401": dead()
+if code.strip()[:3] == "403": forbidden()
 try: d = json.loads(body)
 except Exception: bad("Linear answered with something that is not JSON (HTTP %s)" % code.strip()[:3])
 if not isinstance(d, dict): bad("Linear answered with an unexpected document")
@@ -328,9 +348,8 @@ errs = d.get("errors") if isinstance(d.get("errors"), list) else []
 e = errs[0] if errs and isinstance(errs[0], dict) else {}
 ecode = str((e.get("extensions") or {}).get("code", "") if isinstance(e.get("extensions"), dict) else "")
 emsg = str(e.get("message", ""))
-if code.strip()[:3] in ("401", "403") or ecode.upper() in ("AUTHENTICATION_ERROR", "FORBIDDEN", "UNAUTHENTICATED") \
-        or "authenticat" in emsg.lower():
-    sys.stdout.write("Linear rejected the token (authentication error, HTTP %s); not re-minted\n" % c(code.strip()[:3])); sys.exit(3)
+if ecode.upper() in ("AUTHENTICATION_ERROR", "UNAUTHENTICATED"): dead()
+if ecode.upper() == "FORBIDDEN": forbidden()
 if d.get("errors"):
     bad("Linear GraphQL error: %s" % (emsg if e else d.get("errors")))
 if not code.strip().startswith("2"): bad("Linear answered HTTP %s" % code.strip()[:3])
@@ -388,8 +407,7 @@ if [[ $rc -eq 3 ]]; then
     # Dead on arrival: this token never worked, so it is dropped without a
     # revoke; one replacement after the settle time, the read repeated.
     DOA_CODE="none"; [[ "$OUT" =~ HTTP\ ([0-9]{3}) ]] && DOA_CODE="${BASH_REMATCH[1]}"
-    TOKEN=""
-    [[ $SETTLE -eq 0 ]] || "${RUN[@]}" /bin/sleep "$SETTLE" 2>/dev/null || true
+    revoke quiet   # one quiet attempt; it also touches the stamp mint waits on
     mint
     echo "fleet-linear: the first token was rejected on arrival (HTTP $DOA_CODE); minted one replacement" >&2
     rc=0; first_request || rc=$?
