@@ -296,10 +296,42 @@ try:
 except hq_rex.RexError:
     pass
 assert seen == [""], seen
+# 4. no line is wider than the pane, so nothing wraps and scrolls attention rows away
+import hq_view, time
+snap = {"read_at": int(time.time()), "took_seconds": 0.1, "ledger_ok": True, "ledger_error": "", "tasks": [
+    {"task": "fleet/long-worker-task-name-%d" % i, "client": "fleet", "issue": "LYS-1", "phase": "dispatched", "worker": "blocked",
+     "review": "-", "rank": 0, "attention": "worker is blocked", "age_seconds": 5, "backend": "rex", "class": "internal",
+     "harness": "claude", "model": "m", "marker": "none", "lock": "none", "retries": 0, "delivery": "not-required", "worker_detail": ""}
+    for i in range(12)]}
+for w in (40, 52, 64, 80, 100, 160):
+    lines, keymap = hq_view.render(snap, w)
+    assert max(len(x) for x in lines) <= w, (w, max(len(x) for x in lines))
+    assert len(keymap) == 12
+# 5. a `rex new` whose answer is lost must not leave an unlabelled lysten-hq session
+killed = []
+class R2(object):
+    server = ""
+    def __init__(self, server=None, binary=None): self.n = 0
+    def whoami(self): return {}
+    def sessions(self):
+        self.n += 1
+        return [] if self.n < 3 else [{"session_id": "session:new", "label": "lysten-hq"}, {"session_id": "session:other", "label": "x"}]
+    def blocks(self, sid): return []
+    def json(self, args, what): raise hq_rex.RexError("create the HQ session: rex exit 124: timed out")
+    def run(self, args, client=None): killed.append(args); return 0, "", ""
+hq_rex.Rex = R2
+hq_rex.OpenLock.__enter__ = lambda self: self
+hq_rex.OpenLock.__exit__ = lambda self, *a: None
+try:
+    hq_rex.open_hq("/kit")
+    raise SystemExit("open did not fail")
+except hq_rex.RexError as e:
+    assert "Nothing is left behind" in str(e), str(e)
+assert killed == [["kill", "session:new"]], killed
 print("pass3-ok")
 EOF
 )"
-check "display limit is not a lookup limit; an unreadable inbox is not 'no marker'; an unsuffixed handle means the default server" "$(if [[ "$OUT" == pass3-ok ]]; then echo 0; else echo 1; fi)" "$OUT"
+check "display limit is not a lookup limit; unreadable inbox is not 'no marker'; unsuffixed handle = default server; no line wider than the pane; a lost \`rex new\` answer leaves no session" "$(if [[ "$OUT" == pass3-ok ]]; then echo 0; else echo 1; fi)" "$OUT"
 OUT="$("$HQ" goto --json '?line-4' 2>/dev/null)"; RC=$?
 check "goto --json an unreadable-line id: ok false, exit 2" "$(if [[ $RC -eq 2 && "$OUT" == '{"hq": "goto", "ok": false'* ]]; then echo 0; else echo 1; fi)" "$OUT"
 OUT="$(HQ_REX_BIN="$KIT/bin/hq.sh" HQ_REX_SERVER=unix://"$T"/none.sock "$HQ" home 2>&1)"; RC=$?

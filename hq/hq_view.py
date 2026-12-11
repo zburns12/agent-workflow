@@ -149,6 +149,8 @@ def render(snap, width=100, color=False, previous=None, stale_since=None, messag
         worst = max(c[2] for c in cols)
         cols = [c for c in cols if c[2] != worst]
     names = [c[0] for c in cols]
+    if total(cols) > width:        # only the fixed columns are left: TASK gives way, so no line wraps
+        tw = max(8, tw - (total(cols) - width))
     note_w = NOTE_MIN + (width - total(cols)) if "NOTE" in names else 0
 
     def line(cells, colors=None):

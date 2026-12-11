@@ -408,7 +408,24 @@ def _open_hq(kit, adopt=False):
             lines.append("HQ adopts this session: %s (orchestrator pane %s, untouched)" % (sid, anchor))
             mine["_anchor"] = {"block_id": anchor}
         else:
-            d = rex.json(["new", HQ_SESSION_LABEL, "-c", orch_dir, "--window", "HQ", "--json"], "create the HQ session")
+            before = set(s["session_id"] for s in rex.sessions())
+            try:
+                d = rex.json(["new", HQ_SESSION_LABEL, "-c", orch_dir, "--window", "HQ", "--json"], "create the HQ session")
+            except RexError as e:
+                # The server may have created the session although the answer was lost (a
+                # timeout). Unlabelled, no later open could find it. Under the open lock, a
+                # session named lysten-hq that did not exist a moment ago is this call's own.
+                left = []
+                try:
+                    for s in rex.sessions():
+                        if s["session_id"] not in before and s["label"] == HQ_SESSION_LABEL:
+                            if rex.run(["kill", s["session_id"]])[0] != 0:
+                                left.append(s["session_id"])
+                except RexError:
+                    left.append("unknown: the server could not be asked")
+                raise RexError("%s%s" % (e, " — a half-made HQ session may be left (%s): close it by hand before running "
+                                            "open again, or there will be two." % ", ".join(left) if left else
+                                         ". Nothing is left behind."), e.code)
             sid = d.get("session_id", "")
             wins = d.get("initial_windows") or [{}]
             first = (wins[0].get("block_ids") or [""])[0]
