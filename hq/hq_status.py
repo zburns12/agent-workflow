@@ -238,7 +238,7 @@ def read_ledger_show(root, task):
     f["model"] = clean(got.get("model"), 64) if re.fullmatch(r"[A-Za-z0-9._/:@+-]{1,200}", got.get("model", "")) else "?"
     for k in ("created", "updated"):
         f[k] = got.get(k) if parse_time(got.get(k)) is not None else "?"
-    pr = got.get("pr", "-")
+    pr = got.get("pr", "?")         # the ledger always writes pr=; a record without the line is unread, not "no PR"
     # "-" is the ledger's "no PR". Anything else that is not a PR reference is `?`:
     # unreadable, which is not the same as absent (and must not show as no-pr).
     f["pr"] = pr if (pr == "-" or PR_RE.fullmatch(pr)) else "?"

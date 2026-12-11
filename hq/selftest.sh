@@ -350,6 +350,8 @@ for bad in ('{"blocks": [{"block_id": "block:%s", "label": "hq-monitor"}]}', '{"
         pass
 # 4c. a PR reference as long as the ledger allows is a PR; an unreadable one is `?`, not "no PR"
 long_pr = "https://gitlab.example.com/" + "g/" * 170 + "-/merge_requests/1"
+hq_status._run = lambda argv, timeout, want_stderr=False, env=None: (0, "class=internal\n", "")
+assert hq_status.read_ledger_show("/kit", "fleet/x")[0]["pr"] == "?", "a record with no pr line read as no PR"
 for pr, want, err in ((long_pr, long_pr, None), ("-", "-", None), ("javascript:x", "?", "pr reference unreadable")):
     hq_status._run = lambda argv, timeout, want_stderr=False, env=None, pr=pr: (0, "class=internal\npr=%s\n" % pr, "")
     f, e = hq_status.read_ledger_show("/kit", "fleet/x")
