@@ -224,7 +224,12 @@ with `bin/fleet-intake.sh show <LYS-n>` (LYS-791).
    a human's move (merge is not delivery). Close-out
    removes anything only when the host (`gh`) reports the task's pull
    request MERGED with the branch's content; the ledger, a marker or a
-   summary never counts as approval. It moves the ledger to `merged`, and
+   summary never counts as approval. On `lystening/*` the fetch behind that
+   content check runs as the fleet App only (`bin/fleet-gh-token.sh
+   --git-credential`, explicit URL, throwaway repository; never your ssh key
+   or another helper) and a failed fetch refuses; outside `lystening` (the
+   kit repo) it fetches `origin` with the checkout's own config and says so.
+   It moves the ledger to `merged`, and
    to `closed` only when no client delivery is pending. Unmerged work is
    thrown away only with `--discard`, on Zach's word; it lists the commits
    first. A repo-config refusal is reported to Zach, not worked around.
@@ -248,7 +253,7 @@ Credentials (keychain items on this Mac; no values anywhere in the kit):
 | Keychain item | Holds | Permissions / scope | Read by |
 |---|---|---|---|
 | `fleet-linear-engineering` | the engineering app's OAuth client secret (client ID in `bin/fleet-linear.conf`) | client-credentials tokens with `read,issues:create,comments:create` (fixed: another set replaces the app's credentials workspace-wide); 30-day token, one per command, revoked on exit | `bin/fleet-linear.sh` only (Pi's `linear-engineering` row stays disabled) |
-| `fleet-github-app-key` | the `lysten-fleet` App's private key (IDs in `bin/fleet-gh-token.conf`) | one-hour installation tokens: Contents read/write, Pull requests read/write, Metadata read; installed on the `lystening/*` repositories, not on the kit repo; no ruleset bypass | `bin/fleet-gh-token.sh` (directly, and as `--git-credential` for `bin/fleet-push.sh`) |
+| `fleet-github-app-key` | the `lysten-fleet` App's private key (IDs in `bin/fleet-gh-token.conf`) | one-hour installation tokens: Contents read/write, Pull requests read/write, Metadata read; installed on the `lystening/*` repositories, not on the kit repo; no ruleset bypass | `bin/fleet-gh-token.sh` (directly, and as `--git-credential` for `bin/fleet-push.sh` and `bin/closeout.sh`'s fetch) |
 | `fleet-linear-intake-read` | a read-only Linear personal API key (acts as Zach, team LYS) | read | `bin/fleet-intake.sh` only (the gated intake, LYS-791): header on curl's stdin, never an argument, file or output |
 
 Provenance rule (LYS-796 §3): an approval counts only when it comes from a
@@ -292,7 +297,9 @@ Remaining gaps, plainly (each with what closes it):
 - The orchestrator session can still use Zach's `gh` login and ssh key, so
   pushing as the App is a convention for the orchestrator, not an enforced
   boundary; close-out's limit line says so, and the merging account alone
-  does not prove a human merged. Closes when the orchestrator runs without
+  does not prove a human merged. (Close-out's fetch on `lystening/*` uses
+  only the App since LYS-816; its `gh` queries still use Zach's login.)
+  Closes when the orchestrator runs without
   Zach's `gh` credentials and ssh key (a separate user or sandbox).
 - The kit repo (`zburns12/agent-workflow`) is outside the org: it has neither
   the App nor the org ruleset; its pushes stay the main-checkout push with

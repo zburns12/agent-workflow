@@ -24,8 +24,53 @@
 #      ancestor of (or equal to) the merge commit M (a merge commit), or the
 #      pull request's recorded head commit equals T (squash or rebase), and
 #      in both cases M is on the default branch (origin/<default> after a
-#      fetch of that one branch). A local commit the pull request did not
-#      contain refuses.
+#      fetch of that one branch, below). A local commit the pull request did
+#      not contain refuses.
+#      The fetch (LYS-816) depends on the repository's owner (the owner/name
+#      above, compared literally):
+#      - owner `lystening`: fetched AS THE FLEET GITHUB APP, never with a
+#        personal credential. One ref, the default branch the host named,
+#        from the explicit URL https://github.com/lystening/<repo>.git (never
+#        the remote name origin: an ssh origin, a pushurl or an insteadOf rule
+#        decides nothing), with `-c credential.helper= -c credential.helper=
+#        <this kit>/bin/fleet-gh-token.sh --git-credential`,
+#        credential.username=x-access-token, credential.useHttpPath=true, and
+#        the guard set of bin/fleet-push.sh on every git command: `env -i`,
+#        HOME and XDG_CONFIG_HOME /var/empty (checked empty and unwritable),
+#        GIT_CONFIG_GLOBAL=/dev/null, GIT_CONFIG_NOSYSTEM=1,
+#        GIT_TERMINAL_PROMPT=0, no lazy fetch, core.sshCommand=/usr/bin/false,
+#        core.askPass=, core.hooksPath=/dev/null, no fsmonitor, protocol.allow=
+#        never with only https allowed, http.proxy=, http.extraHeader=,
+#        http.sslVerify=true, no submodule recursion, no tags, no auto gc.
+#        The main checkout's config is untrusted (a worker shares it), so the
+#        fetch runs in a throwaway bare repository (`git init --bare
+#        --template=` in a 0700 `mktemp -d` inside close-out's temp dir) whose
+#        objects/info/alternates borrows the main checkout's object store. The
+#        objects the fetch added reach the main checkout through
+#        `pack-objects --local | index-pack --stdin`, and only
+#        refs/remotes/origin/<default> moves (`update-ref`): no URL is ever
+#        resolved in the main checkout, so no entry in its config (insteadOf,
+#        credential helper, include, proxy, extra header, ssh command) can
+#        choose the destination or the credential. The host is only read. The
+#        throwaway directory is removed on every exit (success, refusal,
+#        error, signal). The token goes only from the helper to git over the
+#        credential pipe: never printed, logged, exported or written. One
+#        line: `fetch: lystening/<repo> <default> fetched as the App
+#        (fleet-gh-token.sh), <commit>`. ANY failure REFUSES (exit 4, nothing
+#        removed, the ledger does not move) with one line naming the
+#        repository and the reason class: helper missing or not executable,
+#        token helper failed, network or authentication failure, ref not
+#        found, or local setup failure. No retry with `git fetch origin`, no
+#        check against a stale local origin/<default>, no other credential.
+#      - any other owner (the kit repo included; the App is not installed
+#        there): as before, `git fetch origin` with the checkout's own git
+#        config, after one line saying so; when it fails, a `note:` line and
+#        the checks run against the local origin/<default>.
+#      Test seam: the one line `APP_GIT=/usr/bin/git`, which
+#      bin/fleet-selftest.sh rewrites in a COPY of this script to its fake git
+#      (that copy's kit holds a stub helper, so no real token exists there).
+#      Nothing in the environment or the arguments moves the git binary, the
+#      URL or the helper path.
 #   3. Prints who merged and when, as the host reports it, and one fixed line
 #      on the limit (below). A merging account listed in
 #      bin/fleet-agent-identities.txt (compared literally, case-insensitive),
@@ -75,7 +120,7 @@
 # --discard: for work Zach explicitly throws away. Refused for a ledger task
 # whose delivery is approved or delivered. Prints every commit on the branch
 # that is on neither the default branch nor any remote-tracking branch, THEN
-# records `abandoned` (reason: discarded) and removes. No host check.
+# records `abandoned` (reason: discarded) and removes. No host check, no fetch.
 #
 # Never merges, never pushes, never deletes a remote branch, never moves a
 # Linear issue. Exit codes: 0 done; 2 usage / unusable input; 4 REFUSED (one
@@ -90,6 +135,24 @@ FT="$KIT_ROOT/bin/fleet-task.sh"
 IDENTITIES="$KIT_ROOT/bin/fleet-agent-identities.txt"
 LIMIT_LINE="limit: the orchestrator session can still reach Zach's own gh login (LYS-796: the App is a convention, not a boundary), so the merging account alone does not prove a human merged."
 USAGE="usage: closeout.sh <repo_root> <client-slug> <task-slug> [--discard] [--accept-repo-config] [--owner <id>]"
+# The App fetch (owner lystening; see the header). APP_GIT is ONE literal line:
+# bin/fleet-selftest.sh rewrites it in a COPY of this script to its fake git
+# (the seam; nothing in the environment or the arguments moves it). HELPER is
+# this kit's own token helper, never a path from the environment.
+APP_GIT=/usr/bin/git
+EMPTY_HOME=/var/empty
+HELPER="$KIT_ROOT/bin/fleet-gh-token.sh"
+# APP_GITC — every git command of the App fetch: an `env -i` environment (no
+# GIT_*, proxy, askpass or ssh variable reaches git), HOME and XDG_CONFIG_HOME
+# the empty $EMPTY_HOME (no ~/.netrc, no ~/.gitconfig), no global or system
+# config, no prompt, no lazy fetch, and command-line overrides no repository
+# config can beat: no ssh, askpass, hooks, fsmonitor, pager, submodule
+# recursion or credential helper; https the only protocol.
+APP_GITC=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=$EMPTY_HOME" "XDG_CONFIG_HOME=$EMPTY_HOME" GIT_TERMINAL_PROMPT=0
+    GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0 GIT_PAGER=cat
+    "$APP_GIT" -c core.sshCommand=/usr/bin/false -c core.askPass= -c core.hooksPath=/dev/null -c core.fsmonitor=false
+    -c core.pager=cat -c protocol.allow=never -c protocol.https.allow=always -c credential.helper=
+    -c fetch.recurseSubmodules=false -c submodule.recurse=false -c gc.auto=0 -c maintenance.auto=false)
 
 usage() { echo "error: $*" >&2; echo "$USAGE" >&2; exit 2; }
 refuse() { echo "REFUSED: $* Nothing was removed." >&2; exit 4; }
@@ -231,7 +294,23 @@ ARCHIVE_DIR="$HOME/code/agent-workflow/archive/${CLIENT}/${SLUG}"
 
 TMPD="$(mktemp -d "${TMPDIR:-/tmp}/closeout.XXXXXX")" || usage "cannot create a temp dir"
 [[ -n "$TMPD" && -d "$TMPD" ]] || usage "cannot create a temp dir"
-trap 'rm -f "${TMPD:?}/show.err" "${TMPD:?}/repo.json" "${TMPD:?}/prs.json" "${TMPD:?}/gq.out" "${TMPD:?}/gq.err" "${TMPD:?}/gq.in"; rmdir "${TMPD:?}" 2>/dev/null || true' EXIT
+APP_TMP=""
+# app_tmp_rm — remove the App fetch's throwaway directory, only while APP_TMP
+# still names a directory of that form (mktemp's) inside TMPD.
+app_tmp_rm() {
+    if [[ -n "$APP_TMP" && "$APP_TMP" == "$TMPD"/app-fetch.* && -d "$APP_TMP" && ! -L "$APP_TMP" ]]; then
+        rm -rf -- "${APP_TMP:?}" 2>/dev/null || true
+    fi
+    APP_TMP=""
+}
+# cleanup_tmp — the App fetch's throwaway directory (only when it still names a
+# directory of that form inside TMPD), then TMPD's own files and TMPD.
+cleanup_tmp() {
+    app_tmp_rm
+    rm -f "${TMPD:?}/show.err" "${TMPD:?}/repo.json" "${TMPD:?}/prs.json" "${TMPD:?}/gq.out" "${TMPD:?}/gq.err" "${TMPD:?}/gq.in"
+    rmdir "${TMPD:?}" 2>/dev/null || true
+}
+trap cleanup_tmp EXIT
 
 # ── ledger record (read only here; written only through fleet-task.sh) ──
 REC_PHASE="" REC_DELIVERY="" REC_CREATED="" REC_PR="" REC_BRANCH="" REC_OWNER="" REC_HANDLE="" REC_WORKTREE="" REC_EVIDENCE=()
@@ -561,6 +640,92 @@ if [[ $DISCARD -eq 1 ]]; then
     exit 0
 fi
 
+# app_refuse CLASS — the one refusal line of a failed App fetch (exit 4).
+app_refuse() {
+    refuse "$TASK: the App fetch of ${GH_REPO:-lystening/?} $H_DEFAULT failed ($1); close-out uses no other credential and does not check against a stale origin/$H_DEFAULT."
+}
+# app_fetch — owner lystening only (see the header). Fetches the one default
+# branch the host named from https://github.com/lystening/<repo>.git AS THE
+# APP, into a throwaway bare repository whose objects/info/alternates borrows
+# the main checkout's object store; then hands the new objects to the main
+# checkout (pack-objects --local | index-pack) and moves only
+# refs/remotes/origin/<default> (update-ref). No URL is resolved in the main
+# checkout, so nothing in its config can choose the destination or the
+# credential. Any failure refuses; there is no fallback.
+app_fetch() {
+    local name url obj fetch_git errf new cnt pk rc=0 line why
+    name="${GH_REPO#*/}"
+    [[ "$name" =~ ^[A-Za-z0-9._-]{1,100}$ && "$name" != . && "$name" != .. ]] || app_refuse "local setup failure: no usable repository name"
+    url="https://github.com/lystening/$name.git"
+    # git runs the helper through a shell: its path must need no quoting.
+    [[ "$HELPER" =~ ^/[A-Za-z0-9/._-]+$ ]] \
+        || app_refuse "helper missing or not executable: the kit path $(clean "$HELPER") has characters a git credential helper path cannot carry"
+    [[ -f "$HELPER" && -x "$HELPER" ]] || app_refuse "helper missing or not executable: $HELPER"
+    [[ -x "$APP_GIT" ]] || app_refuse "local setup failure: $APP_GIT not found"
+    [[ -d "$EMPTY_HOME" && ! -L "$EMPTY_HOME" && ! -w "$EMPTY_HOME" ]] \
+        || app_refuse "local setup failure: $EMPTY_HOME is not an existing, unwritable directory; git needs it as an empty HOME"
+    for line in .netrc _netrc .gitconfig .config; do
+        [[ ! -e "$EMPTY_HOME/$line" && ! -L "$EMPTY_HOME/$line" ]] || app_refuse "local setup failure: $EMPTY_HOME holds $line; git needs it as an empty HOME"
+    done
+    "${APP_GITC[@]}" check-ref-format "refs/heads/$H_DEFAULT" >/dev/null 2>&1 \
+        || app_refuse "ref not found: '$(clean "$H_DEFAULT")' is not a usable branch name"
+    # The main checkout's object store (data only, checked before use).
+    obj="$("${APP_GITC[@]}" -C "$REPO_ROOT" rev-parse --path-format=absolute --git-path objects </dev/null 2>/dev/null)" || obj=""
+    if [[ "$obj" == /* && "$obj" != *[[:cntrl:]]* ]]; then obj="$(cd "$obj" 2>/dev/null && pwd -P)" || obj=""; else obj=""; fi
+    [[ "$obj" == /* && "$obj" != *[[:cntrl:]]* && -d "$obj" ]] || app_refuse "local setup failure: cannot find the main checkout's object store"
+
+    # The throwaway repository: removed by cleanup_tmp on every exit; a signal
+    # becomes an exit so the EXIT trap runs.
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    APP_TMP="$(mktemp -d "$TMPD/app-fetch.XXXXXXXX")" || { APP_TMP=""; app_refuse "local setup failure: cannot create a temporary directory"; }
+    chmod 700 "$APP_TMP" || app_refuse "local setup failure: cannot make the temporary directory private"
+    fetch_git="$APP_TMP/fetch.git" errf="$APP_TMP/fetch.err"
+    "${APP_GITC[@]}" init --quiet --bare --template= "$fetch_git" </dev/null >/dev/null 2>&1 \
+        || app_refuse "local setup failure: cannot create the temporary fetch repository"
+    { mkdir -p -- "$fetch_git/objects/info" && printf '%s\n' "$obj" > "$fetch_git/objects/info/alternates"; } \
+        || app_refuse "local setup failure: cannot point the temporary fetch repository at the object store"
+
+    # The fetch: one URL, one refspec, only this kit's helper, no tags.
+    "${APP_GITC[@]}" -C "$fetch_git" \
+        -c "credential.helper=$HELPER --git-credential" \
+        -c credential.username=x-access-token -c credential.useHttpPath=true \
+        -c http.proxy= -c http.sslVerify=true -c http.extraHeader= \
+        fetch --quiet --no-tags --no-recurse-submodules --no-write-fetch-head --no-auto-maintenance \
+        "$url" "+refs/heads/$H_DEFAULT:refs/remotes/origin/$H_DEFAULT" </dev/null >/dev/null 2>"$errf" || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        # git's own message is classified, never printed (it is untrusted text).
+        if grep -q "couldn't find remote ref" "$errf" 2>/dev/null; then why="ref not found: no branch $H_DEFAULT on lystening/$name"
+        elif grep -qE '^fleet-gh-token: |could not read (Username|Password)' "$errf" 2>/dev/null; then why="token helper failed: fleet-gh-token.sh gave git no credential"
+        else why="network or authentication failure: git fetch exited $rc"; fi
+        app_refuse "$why"
+    fi
+    new="$("${APP_GITC[@]}" -C "$fetch_git" rev-parse --verify --quiet "refs/remotes/origin/$H_DEFAULT^{commit}" </dev/null 2>/dev/null)" || new=""
+    [[ "$new" =~ ^[0-9a-f]{40}$ ]] || app_refuse "ref not found: the fetch brought no commit for $H_DEFAULT"
+
+    # Hand over only what the fetch added (the throwaway's own objects; none
+    # when the main checkout already had them), then move the one ref.
+    cnt="$("${APP_GITC[@]}" -C "$fetch_git" count-objects -v </dev/null 2>/dev/null)" || app_refuse "local setup failure: cannot count the fetched objects"
+    pk=0
+    while IFS= read -r line; do
+        case "$line" in
+            "count: "*|"in-pack: "*) [[ "${line#*: }" =~ ^[0-9]+$ ]] || app_refuse "local setup failure: cannot count the fetched objects"
+                                     pk=$((pk + ${line#*: })) ;;
+        esac
+    done <<<"$cnt"
+    if [[ $pk -gt 0 ]]; then
+        printf '%s\n' "$new" | "${APP_GITC[@]}" -C "$fetch_git" pack-objects --revs --local --stdout -q 2>/dev/null \
+            | "${APP_GITC[@]}" -C "$REPO_ROOT" index-pack --stdin >/dev/null 2>&1 \
+            || app_refuse "local setup failure: the fetched objects could not be added to the main checkout"
+    fi
+    "${APP_GITC[@]}" -C "$REPO_ROOT" cat-file -e "$new^{commit}" </dev/null >/dev/null 2>&1 \
+        || app_refuse "local setup failure: the fetched commit $new is not readable in the main checkout"
+    "${APP_GITC[@]}" -C "$REPO_ROOT" update-ref -m "closeout: fetched $GH_REPO $H_DEFAULT as the App" \
+        "refs/remotes/origin/$H_DEFAULT" "$new" </dev/null >/dev/null 2>&1 \
+        || app_refuse "local setup failure: cannot update refs/remotes/origin/$H_DEFAULT in the main checkout"
+    app_tmp_rm
+    echo "fetch: $GH_REPO $H_DEFAULT fetched as the App (fleet-gh-token.sh), $new"
+}
+
 # ── host evidence (normal close-out) ──
 GH="${FLEET_GH_BIN:-gh}"
 GH_REPO="${FLEET_GH_REPO:-}"
@@ -621,8 +786,13 @@ if [[ "$H_BY" == *"[bot]" || "$H_BY" == app/* ]]; then
 fi
 
 # Content: M on the default branch (fetched), and T contained in M or equal to the recorded head.
-if ! git -C "$REPO_ROOT" fetch --quiet --no-tags origin "+refs/heads/$H_DEFAULT:refs/remotes/origin/$H_DEFAULT" </dev/null 2>/dev/null; then
-    echo "note: git fetch origin $H_DEFAULT failed; checking against the local origin/$H_DEFAULT"
+if [[ "${GH_REPO%%/*}" == lystening ]]; then
+    app_fetch
+else
+    echo "fetch: $GH_REPO is outside lystening: fetching origin $H_DEFAULT with the checkout's own git config"
+    if ! git -C "$REPO_ROOT" fetch --quiet --no-tags origin "+refs/heads/$H_DEFAULT:refs/remotes/origin/$H_DEFAULT" </dev/null 2>/dev/null; then
+        echo "note: git fetch origin $H_DEFAULT failed; checking against the local origin/$H_DEFAULT"
+    fi
 fi
 git -C "$REPO_ROOT" cat-file -e "$H_MERGE^{commit}" 2>/dev/null \
     || refuse "$TASK: merge commit $H_MERGE is not in the local repository (git fetch origin, then retry)."

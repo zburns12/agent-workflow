@@ -540,7 +540,18 @@ it. (Zach may also nudge you manually — same procedure.)
    into the default branch and the merged content matches the local branch
    (the tip is contained in the merge commit, or — squash — the pull request's
    recorded head equals the tip; the merge commit must be on
-   `origin/<default>`). A refusal names what it found: open, draft,
+   `origin/<default>`). To check that it fetches the one default branch
+   first. On a `lystening/*` repository it fetches as the fleet App only
+   (`bin/fleet-gh-token.sh --git-credential`, the explicit
+   `https://github.com/lystening/<repo>.git` URL, in a throwaway repository,
+   never `origin` and never a personal credential) and prints `fetch:
+   lystening/<repo> <default> fetched as the App (fleet-gh-token.sh),
+   <commit>`; if that fetch fails it REFUSES with one line naming the reason
+   class (helper missing or not executable, token helper failed, network or
+   authentication failure, ref not found) — fix the cause and re-run; never
+   fetch by hand with your own credentials to get past it. Outside
+   `lystening` (the kit repo) it runs `git fetch origin` with the checkout's
+   own config, as before, and says so in one line. A refusal names what it found: open, draft,
    closed-unmerged, none, or unknown when `gh` fails. It prints who merged and
    when, refuses an account listed in `bin/fleet-agent-identities.txt`, and
    prints the limit: the orchestrator session can still reach Zach's own `gh`
