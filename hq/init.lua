@@ -135,7 +135,7 @@ rex.action({
     if not went then error("Lysten HQ: " .. err, 0) end
     if not went.ok then error("Lysten HQ: " .. tostring(went.error), 0) end
     local ok, qerr = select_session(went.session_id, went.window_id)
-    return { picker = "native", task = went.task, session_id = went.session_id, block_id = went.block_id,
+    return { picker = "native", task = went.label, session_id = went.session_id, block_id = went.block_id,
              window_id = went.window_id, shown = ok, error = qerr }
   end,
 })

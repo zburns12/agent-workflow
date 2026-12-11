@@ -218,16 +218,18 @@ def parse_rex_handle(handle):
 
 
 def describe(went):
-    return "%s -> %s %s: %s" % (went["task"], went["session_id"], went["block_id"], went["how"])
+    return "%s -> %s %s: %s" % (went["label"], went["session_id"], went["block_id"], went["how"])
 
 
-def goto_worker(handle, task, app=True):
+def goto_worker(handle, task, app=True, label=None):
     """Focus the EXACT existing session and block of a worker. Never creates anything.
 
     Returns what was focused: task, session_id, block_id, window_id, how. With
     app=False only the server-side focus is set and the caller (the native Rex
     action, which already runs inside the app) does the session switch itself.
+    `label` is what messages call the task (a restricted task's slug is masked).
     """
+    name, task = task, (label or task)
     backend = handle.split(":", 1)[0] if handle and handle != "-" else "-"
     if backend == "-":
         raise RexError("%s has no handle in the ledger, so there is no session to go to. Nothing was started." % task)
@@ -247,7 +249,7 @@ def goto_worker(handle, task, app=True):
         raise RexError("%s: its session exists but the worker's block (%s) is gone. Nothing was started." % (task, bid))
     rex.focus_block(sid, bid)
     how = rex.show(sid, hit[0]["window_id"] or None) if app else "pane focused; the app step is the caller's"
-    return {"task": task, "session_id": sid, "block_id": bid, "window_id": hit[0]["window_id"], "how": how}
+    return {"task": name, "label": task, "session_id": sid, "block_id": bid, "window_id": hit[0]["window_id"], "how": how}
 
 
 def find_hq(rex):
@@ -314,18 +316,17 @@ def _split(rex, sid, anchor, direction, ratio, label, cwd, command):
 
 
 class OpenLock(object):
-    """One `open` at a time per user and Rex server, so two at the same instant cannot
-    each create a monitor pane. An flock on an empty file in the temp directory: held
+    """One `open` at a time per user (whatever the server: two spellings of one socket
+    address must not get two locks), so two at the same instant cannot each create a
+    monitor pane. An flock on an empty file in the temp directory: held
     only while `open` runs, released by the kernel if the process dies, and it carries
     no data — the layout is still found by pane labels alone. Waits up to WAIT seconds."""
 
     WAIT = 30.0
 
-    def __init__(self, server):
-        import hashlib
+    def __init__(self):
         import tempfile
-        tag = hashlib.sha256((server or "local").encode("utf-8")).hexdigest()[:12]
-        self.path = os.path.join(tempfile.gettempdir(), "lysten-hq-open.%d.%s.lock" % (os.getuid(), tag))
+        self.path = os.path.join(tempfile.gettempdir(), "lysten-hq-open.%d.lock" % os.getuid())
         self.fd = None
 
     def __enter__(self):
@@ -359,7 +360,7 @@ class OpenLock(object):
 
 
 def open_hq(kit, adopt=False):
-    with OpenLock(default_server()):
+    with OpenLock():
         return _open_hq(kit, adopt)
 
 

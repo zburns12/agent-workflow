@@ -82,7 +82,7 @@ def note_for(row, previous):
         parts.append(row["attention"])
     if row.get("read_error") and row.get("attention") != "ledger record unreadable":
         parts.append("ledger record unreadable")
-    if row.get("worker_detail") and row["worker"] == "unknown" and row["worker_detail"] not in parts[-1:]:
+    if row.get("worker_detail") and row["worker"] == "unknown" and not row.get("error"):
         parts.append(row["worker_detail"])
     prev = (previous or {}).get(row["task"])
     if row["worker"] == "unknown" and prev:
@@ -236,10 +236,26 @@ def term_size():
             return 100, 40
 
 
+def resolve(task, label):
+    """The task's CURRENT ledger line, read now — never a handle remembered from an
+    earlier read (the worker may have been replaced, or the task closed, since)."""
+    rows, _, err, ok = hq_status.read_ledger_list(hq_status.kit_root())
+    hit = [r for r in rows if r["task"] == task and r["named"]]
+    if not hit:
+        raise hq_rex.RexError("%s is not an open task in the ledger%s. Nothing was started."
+                              % (label, " (%s)" % err if err and not ok else ""))
+    if hit[0]["handle_bad"]:
+        raise hq_rex.RexError("%s: the ledger's handle is not well-formed, so there is no session to go to. "
+                              "Nothing was started." % label)
+    return hit[0]
+
+
 def go(row):
     """Focus one worker; returns the message to show. Never raises."""
     try:
-        return hq_rex.describe(hq_rex.goto_worker(row["handle"], row["task"]))
+        label = hq_status.clean(task_label(row), 80)
+        fresh = resolve(row["task"], label)
+        return hq_rex.describe(hq_rex.goto_worker(fresh["handle"], fresh["task"], label=label))
     except hq_rex.RexError as e:
         return "ERROR: %s" % e
 

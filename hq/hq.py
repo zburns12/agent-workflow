@@ -76,18 +76,20 @@ def cmd_goto(args):
         return usage()
     if not hq_status.TASK_RE.fullmatch(rest[0]):
         return fail(2, "that is not a task name (client/slug), or its ledger line is unreadable. Nothing was started.") if as_json else usage()
-    rows, _, err, ok = hq_status.read_ledger_list(hq_status.kit_root())
-    hit = [r for r in rows if r["task"] == rest[0]]
-    if not hit:
-        return fail(1, "%s is not an open task in the ledger%s. Nothing was started."
-                    % (rest[0], " (%s)" % err if err and not ok else ""))
-    if hit[0]["handle_bad"]:
-        return fail(1, "%s: the ledger's handle is not well-formed, so there is no session to go to. Nothing was started." % rest[0])
+    # From a shell the name was typed, so messages may repeat it. The JSON form serves the
+    # native picker, whose list masks restricted slugs: its messages use the same label.
+    label = rest[0]
+    if as_json:
+        fields, _ = hq_status.read_ledger_show(hq_status.kit_root(), rest[0])
+        label = hq_status.clean(hq_view.task_label({"task": rest[0], "client": rest[0].split("/")[0],
+                                                     "class": fields.get("class", "?")}), 80)
     try:
-        went = hq_rex.goto_worker(hit[0]["handle"], hit[0]["task"], app=app)
+        row = hq_view.resolve(rest[0], label)
+        went = hq_rex.goto_worker(row["handle"], row["task"], app=app, label=label)
     except hq_rex.RexError as e:
         return fail(e.code, str(e))
     if as_json:
+        del went["task"]
         emit("goto", dict(went, ok=True))
     else:
         print(hq_rex.describe(went))

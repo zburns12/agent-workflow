@@ -193,6 +193,9 @@ def read_ledger_list(root):
         return [], {}, "ledger list timed out after %ds" % LEDGER_TIMEOUT, False
     if rc != 0:
         first = (err.strip().splitlines() or ["no message"])[0]
+        if os.environ.get("HQ_SHOW_RESTRICTED") != "1":
+            # The kit names the damaged record (its path holds client/slug); the task may be restricted.
+            first = re.sub(r"\S*/\S*", "(path hidden)", first)
         return [], {}, "ledger list failed (exit %d): %s" % (rc, clean(first, 160)), False
     rows, bad, seen = [], 0, set()
     for line in out.splitlines():

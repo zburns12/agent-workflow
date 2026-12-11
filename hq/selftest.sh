@@ -111,7 +111,7 @@ STUB="$T/stubkit"; mkdir -p "$STUB/bin"
 cat > "$STUB/bin/fleet-task.sh" <<'EOF'
 #!/usr/bin/env bash
 case "${STUB_MODE:-ok}:$1" in
-    fail:list) echo "error: task ledger: record damaged $(printf '\033[31mX\007')" >&2; exit 2 ;;
+    fail:list) echo "error: task ledger: /l/abs/secret-slug.task: record damaged $(printf '\033[31mX\007')" >&2; exit 2 ;;
     *:list)
         printf '# task\tissue\tphase\tdelivery\towner\thandle\n'
         printf 'fleet/slow\tLYS-1\tdispatched\tnot-required\to\tmock:slow\n'
@@ -167,7 +167,7 @@ OUT="$(HQ_KIT_ROOT="$STUB" HQ_REX_BIN=/bin/true "$HQ" goto --json --no-app fleet
 check "goto --json a task with a bad handle: one JSON line, ok false, exit 1" "$([[ $RC -eq 1 && "$OUT" == '{"hq": "goto", "ok": false'* ]] && has "$OUT" "Nothing was started"; echo $?)" "$OUT"
 check "only \`state\` is ever asked of fleet-ctl.sh" "$(! grep -qv '^state ' "$STUB_LOG"; echo $?)" "$(cat "$STUB_LOG")"
 STUB_MODE=fail HQ_KIT_ROOT="$STUB" "$HQ" status --json > "$T/snap.json" 2>/dev/null; RC=$?
-exp "failed ledger read: ledger_ok false, sanitized reason" 's["ledger_ok"], s["tasks"], "exit 2" in s["ledger_error"], "\x1b" in s["ledger_error"]' "(False, [], True, False)"
+exp "failed ledger read: ledger_ok false, sanitized reason, the damaged record's path (it names a task) hidden" 's["ledger_ok"], s["tasks"], "exit 2" in s["ledger_error"], "record damaged" in s["ledger_error"], "\x1b" in s["ledger_error"], "secret-slug" in s["ledger_error"]' "(False, [], True, True, False, False)"
 check "failed ledger read: status exits 1" "$([[ $RC -eq 1 ]]; echo $?)"
 TXT="$(STUB_MODE=fail HQ_KIT_ROOT="$STUB" "$HQ" monitor --once 2>&1)"; RC=$?
 check "monitor --once says LEDGER READ FAILED and exits 1" "$(has "$TXT" "LEDGER READ FAILED" && [[ $RC -eq 1 ]]; echo $?)" "$TXT"
@@ -244,6 +244,26 @@ check "goto an unknown task: exit 1" "$([[ $RC -eq 1 ]] && has "$OUT" "not an op
 OUT="$("$HQ" goto 'fleet/../x' 2>&1)"; check "goto a malformed name: usage, exit 2" "$([[ $? -eq 2 ]]; echo $?)" "$OUT"
 OUT="$(HQ_REX_BIN=/bin/true "$HQ" goto --json --no-app fleet/b-working 2>/dev/null)"; RC=$?
 check "goto --json on a mock-backend task: ok false in JSON, exit 3" "$([[ $RC -eq 3 && "$OUT" == '{"hq": "goto", "ok": false'* ]]; echo $?)" "$OUT"
+OUT="$(HQ_REX_BIN=/bin/true "$HQ" goto --json --no-app abs/h-secret 2>&1)"
+check "goto --json on a restricted task: the message uses the masked label, never the slug" "$(has "$OUT" "abs/(restricted)" && ! has "$OUT" h-secret; echo $?)" "$OUT"
+OUT="$(python3 -B - "$KIT" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1] + "/hq")
+import hq_view, hq_status, hq_rex
+row = {"task": "fleet/b-working", "client": "fleet", "class": "internal", "handle": "rex:stale"}
+real = hq_status.read_ledger_list
+hq_status.read_ledger_list = lambda root: ([], {}, "", True)
+gone = hq_view.go(row)
+hq_status.read_ledger_list = real
+called = []
+hq_rex.goto_worker = lambda handle, task, app=True, label=None: called.append(handle) or {"label": label, "session_id": "s", "block_id": "b", "how": "x"}
+hq_view.go(row)
+assert gone.startswith("ERROR") and "not an open task" in gone, gone
+assert called == ["mock:w.b"], called
+print("fresh-ok")
+EOF
+)"
+check "the monitor's key re-reads the ledger: a closed task is refused, a changed handle is the one used" "$([[ "$OUT" == fresh-ok ]]; echo $?)" "$OUT"
 OUT="$("$HQ" goto --json '?line-4' 2>/dev/null)"; RC=$?
 check "goto --json an unreadable-line id: ok false, exit 2" "$([[ $RC -eq 2 && "$OUT" == '{"hq": "goto", "ok": false'* ]]; echo $?)" "$OUT"
 OUT="$(HQ_REX_BIN="$KIT/bin/hq.sh" HQ_REX_SERVER=unix://"$T"/none.sock "$HQ" home 2>&1)"; RC=$?

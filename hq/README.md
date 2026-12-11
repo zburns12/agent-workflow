@@ -94,7 +94,10 @@ printable ASCII; worker text (screens, summaries, marker bodies, stderr) is
 never read. A `restricted` task shows `client/(restricted)` and its issue id,
 not its slug; a task whose class could not be read shows `client/(class
 unread)` for the same reason (`HQ_SHOW_RESTRICTED=1` shows both). This is a
-display rule: `status --json` and the picker's item ids carry the task name. The client column is the
+display rule: `status --json` and the picker's item ids carry the task name.
+Messages follow it too: going to a masked row reports `abs/(restricted) ->
+session…`, and a failed ledger read hides the path of the damaged record
+(`bin/hq.sh goto <task>` from a shell repeats the name you typed). The client column is the
 ledger's client slug — already the short alias used in `routing/classes.tsv`.
 
 ## Install
@@ -228,7 +231,7 @@ workaround was added.
   an error rather than choose.
 - **Two `open` at the same instant** are serialized: `open` holds an `flock`
   on an empty file in the temp directory
-  (`lysten-hq-open.<uid>.<server>.lock`) while it runs, so the second one
+  (`lysten-hq-open.<uid>.lock`, one per user whatever the server) while it runs, so the second one
   waits, then finds the panes by label and creates nothing (tested with four
   at once). The file holds no data and a crashed `open` leaves no stale lock.
   What it cannot cover: a pane created by hand, or by an `open` from another
@@ -261,7 +264,7 @@ kit scripts, and a private `rex server run` (own socket and state directory,
 `bin/hq.sh`.
 
 **Passed on macOS** (Darwin 27, bash 3.2.57, Python 3.15, Rex
-1.0.2-preview.2, server API revision 37) — 94 checks, 0 failed, 0 skipped.
+1.0.2-preview.2, server API revision 37) — 96 checks, 0 failed, 0 skipped.
 The NUC prototype's 71 checks passed unchanged on this Mac before anything
 was edited; on Linux (Debian 13, API revision 14) only those 71 have been run.
 
@@ -288,7 +291,19 @@ was edited; on Linux (Debian 13, API revision 14) only those 71 have been run.
   pane focused); pick with no app (`rex.ui.pick` asked, `no_client`, terminal
   fallback with the monitor pane focused); pick on a task with no Rex session
   (fails with the reason); `pick --json` and `goto --json` shapes;
-- `fleet-ctl.sh state` on a real `rex:` handle through `drivers/rex.sh`.
+- `fleet-ctl.sh state` on a real `rex:` handle through `drivers/rex.sh`;
+- a key in the monitor re-reads the ledger before it goes anywhere: a task
+  closed since the last refresh is refused, a changed handle is the one used.
+
+**Independent audit** (2026-12-11): `bin/codex-audit.sh` (gpt-6-astra) over
+the whole branch against `origin/main`, class `internal`. Verdict `fail`,
+three findings, all confirmed and fixed with a test each: restricted slugs in
+navigation messages and in the ledger-error text; the open lock keyed by the
+server address's spelling; the monitor navigating by the handle of its last
+refresh. It was not re-run after the fixes. Its decision line went to a
+scratch `FLEET_ROUTING_LOG`, not the shared decision log, so nothing was
+appended to a file Phase C's acceptance may be reading — say so if that line
+should be in the real log.
 
 In those tests there is no Rex app (a private server has none), so they prove
 *what HQ asks for*, not what the app does. The real server, the real ledger,
