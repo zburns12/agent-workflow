@@ -166,7 +166,9 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   <branch> [--draft-pr --title <text> --body-file <file>]`; main checkout
   only, `agent/<client>-<slug>` branches only, never the default branch,
   one explicit URL and refspec, never forced, every other credential helper
-  cleared, no change to the repo's config; any other owner — the kit repo
+  cleared, hooks off, credential / http / url / push / include and similar
+  keys in the repo's own config refused (a worker's worktree shares that
+  config), exactly one ref updated, no change to the repo's config; any other owner — the kit repo
   included — is refused with the pointer to the manual push),
   `fleet-linear.sh` (Linear writes AS THE ENGINEERING AGENT, LYS-796:
   `whoami`, `comment <LYS-n> --harness <claude|pi> --body-file <file>`,
@@ -175,7 +177,11 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   client-credentials token per invocation, revoked on exit, never cached;
   client ID and the fixed scopes in `fleet-linear.conf`, secret from keychain
   item `fleet-linear-engineering`; writes logged without body or credential
-  to `~/.local/state/fleet-linear/writes.log`)
+  to `~/.local/state/fleet-linear/writes.log`; every revoke touches
+  `last-revoke` there and the next mint waits until it is
+  `FLEET_LINEAR_REVOKE_SETTLE` seconds old (default 3, 0-30), so back-to-back
+  commands are spaced automatically — Linear can hand out a dead token right
+  after a revoke; a token rejected on its first request is replaced once)
 - `bin/fleet-task.sh` — the shared task ledger (LYS-789): one private
   `key=value` record per dispatched task under
   `${FLEET_TASK_DIR:-~/.local/state/fleet-tasks}`, claimed by

@@ -280,7 +280,14 @@ scripts so they cannot drift.
      --title "<title>" --body-file <file>` (main checkout and `agent/`
      branches only, one explicit URL and refspec, never forced, only the
      App's credential helper; it prints the draft pull request's URL, or the
-     open one it found). For the kit repo (`zburns12/agent-workflow`, where
+     open one it found). It refuses a repository whose own config sets
+     credential, http, url, push, include, hook-path, askpass, ssh-command
+     and similar keys (a worker's worktree shares that config: remove the
+     key, or push by hand after looking), runs no hooks, and refuses an
+     answer that updates any ref but the branch. The org ruleset refuses the
+     App's pushes to the default branch, and a pull request the App opens
+     needs one person's approval (measured on `lystening/fleet-sandbox`, the
+     test repository for live checks). For the kit repo (`zburns12/agent-workflow`, where
      the App is not installed and which `fleet-push.sh` refuses) push with
      exactly:
      `git -C "$REPO" push origin "refs/heads/$BRANCH:refs/heads/$BRANCH"`
@@ -399,7 +406,11 @@ scripts so they cannot drift.
    connector, which is Zach's account): dispatched, tier/model, control
    plane, handle, thread ID or workspace name, branch, worktree path (the
    one the script printed — never computed). Move the issue to In Progress
-   with `bin/fleet-linear.sh state <LYS-n> "In Progress"`. From here, every
+   with `bin/fleet-linear.sh state <LYS-n> "In Progress"`. Back-to-back
+   `fleet-linear.sh` commands are spaced automatically (each mint waits until
+   the last revoke is `FLEET_LINEAR_REVOKE_SETTLE` seconds old, default 3:
+   Linear can hand out a dead token right after a revoke), so a comment then
+   a state change takes a few seconds; do not work around the wait. From here, every
    orchestration fact goes through `bin/fleet-task.sh` (same commands from
    Claude Code and Pi): `phase <task> verifying|follow-up|in-review|merged|
    closed|abandoned`, `delivery <task> pending|approved|delivered`,

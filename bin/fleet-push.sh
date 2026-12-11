@@ -22,16 +22,34 @@ set +xv
 #     (https://github.com/lystening/<repo>[.git], git@github.com:lystening/<repo>[.git]
 #     or ssh://git@github.com/lystening/<repo>[.git]); any other owner — the
 #     kit repo's included — is refused with the manual-push pointer;
-#   - origin sets no pushurl, and no url.*.insteadOf / pushInsteadOf is in
-#     the configuration the push reads.
+#   - the repository's own config (`.git/config`, and `config.worktree` when
+#     extensions.worktreeConfig is on) sets none of: credential.*, http.*,
+#     https.*, url.*, core.askpass, core.sshcommand, core.hookspath,
+#     core.gitproxy, core.fsmonitor, push.*, remote.origin.pushurl,
+#     remote.origin.proxy, remote.origin.push, remote.origin.mirror,
+#     remote.pushdefault, include.*, includeif.*, transfer.credentialsinurl,
+#     protocol.*, ssh.* (case-insensitive). A worker's linked worktree shares
+#     that config and the hooks, so they are untrusted input: the refusal
+#     names the first such key (subsection masked), never its value.
 #
 # The push: `git push --porcelain https://github.com/lystening/<repo>.git
 # refs/heads/<branch>:refs/heads/<branch>` (explicit one-shot URL and refspec,
 # never forced), with `-c credential.helper= -c credential.helper=<this kit>/
 # bin/fleet-gh-token.sh --git-credential` for that one command (every other
-# helper cleared), GIT_TERMINAL_PROMPT=0, global and system git config not
-# read (GIT_CONFIG_GLOBAL=/dev/null, GIT_CONFIG_NOSYSTEM=1), an `env -i`
-# environment, no ssh. The repository's config is never changed.
+# helper cleared) and, as a second layer behind the refusal above, overrides
+# for everything that could change who authenticates, where the token goes or
+# what is pushed: --no-verify (no hooks) and core.hooksPath=/dev/null,
+# --no-follow-tags and push.followTags=false, --no-recurse-submodules,
+# --no-signed, core.askPass= (empty), core.sshCommand=/usr/bin/false,
+# credential.username=x-access-token, credential.useHttpPath=true (the
+# helper then checks the lystening/ path), http.proxy= , http.sslVerify=true,
+# http.extraHeader= (empty resets the list), protocol.allow=never with only
+# https allowed. GIT_TERMINAL_PROMPT=0, global and system git config not read
+# (GIT_CONFIG_GLOBAL=/dev/null, GIT_CONFIG_NOSYSTEM=1), an `env -i`
+# environment (no GIT_ASKPASS, GIT_SSH*, GIT_CONFIG_*, proxy, GIT_SSL_* or
+# GIT_TRACE* variable reaches git), no ssh. The porcelain answer must report
+# exactly the one ref; anything else is refused. The repository's config is
+# never changed.
 #
 # --draft-pr: a draft pull request against the default branch through the
 # REST API with curl; the token is a header on curl's stdin, title and body
@@ -46,7 +64,7 @@ set +xv
 # export of the same name would keep its export attribute).
 unset -v TOKEN RESP REPO_ROOT BRANCH DRAFT TITLE BODY_FILE OWNER REPO ORIGIN_URL URLS PUSH_URL DEFAULT LOCAL_DEFAULT \
     GIT_DIR_ABS COMMON_DIR TOP HELPER SELF KIT_ROOT API TOOL_USR GIT CURL PYTHON3 RUN GITRUN OUT PORC FLAG SHA \
-    n rc line a PR_URL MAPPED REQ 2>/dev/null \
+    n rc line a PR_URL MAPPED REQ DENY_KEYS DENY KEYS key low pat shown EXTRA 2>/dev/null \
     || { echo "fleet-push: a variable this script uses is read-only in the calling environment; refusing" >&2; exit 1; }
 
 set -euo pipefail
@@ -125,12 +143,38 @@ URLS="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" config --get-all remote.origin.url
 n=0; while IFS= read -r line; do n=$((n + 1)); done <<<"$URLS"
 [[ $n -eq 1 ]] || refuse "origin has $n URLs; expected one"
 ORIGIN_URL="$URLS"
-if "${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" config --get-all remote.origin.pushurl >/dev/null 2>&1; then
-    refuse "origin sets a pushurl; remove it (or push by hand) — fleet-push.sh never pushes through one"
+# The repository's own config: refuse any key that can change who
+# authenticates, where the token goes, or what is pushed. ONE line, so
+# bin/fleet-selftest.sh can empty it to test the override layer below.
+DENY_KEYS="credential.* http.* https.* url.* core.askpass core.sshcommand core.hookspath core.gitproxy core.fsmonitor push.* remote.origin.pushurl remote.origin.proxy remote.origin.push remote.origin.mirror remote.pushdefault include.* includeif.* transfer.credentialsinurl protocol.* ssh.*"
+read -r -a DENY <<<"$DENY_KEYS"
+KEYS="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" config --local --name-only --list 2>/dev/null)" \
+    || refuse "cannot read the repository's config"
+if [[ "$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" config --local --type=bool --get extensions.worktreeconfig 2>/dev/null)" == true ]]; then
+    KEYS+=$'\n'"$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" config --worktree --name-only --list 2>/dev/null)" \
+        || refuse "cannot read the repository's worktree config"
 fi
-if "${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" config --get-regexp '^url\..*\.(pushinsteadof|insteadof)$' >/dev/null 2>&1; then
-    refuse "the repository's config rewrites URLs (url.*.insteadOf / pushInsteadOf); fleet-push.sh refuses to push through a rewrite"
-fi
+while IFS= read -r key; do
+    [[ -n "$key" ]] || continue
+    low="$(printf '%s' "$key" | LC_ALL=C "${RUN[@]}" tr '[:upper:]' '[:lower:]')"
+    for pat in ${DENY[@]+"${DENY[@]}"}; do
+        # shellcheck disable=SC2053  # the pattern is a glob on purpose
+        [[ "$low" == $pat ]] || continue
+        # Name the key, never a value; a subsection (it can hold a URL with
+        # userinfo) is masked unless it is `origin`.
+        shown="$low"
+        if [[ "$low" == *.*.* ]]; then
+            shown="${low%%.*}.<subsection>.${low##*.}"
+            [[ "$low" == remote.origin.* ]] && shown="$low"
+        fi
+        shown="$(clean "$shown")"
+        case "$low" in
+            remote.origin.pushurl) refuse "origin sets a pushurl (remote.origin.pushurl); remove it (or push by hand) — fleet-push.sh never pushes through one" ;;
+            url.*.insteadof|url.*.pushinsteadof) refuse "the repository's config rewrites URLs ($shown); fleet-push.sh refuses to push through a rewrite" ;;
+            *) refuse "the repository's config sets $shown, which can change who authenticates, where the token goes or what is pushed; remove it (or push by hand)" ;;
+        esac
+    done
+done <<<"$KEYS"
 MAPPED=""
 if [[ "$ORIGIN_URL" =~ ^https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$ ]] \
     || [[ "$ORIGIN_URL" =~ ^git@github\.com:([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)$ ]] \
@@ -200,13 +244,23 @@ echo "repo: lystening/$REPO (default branch $DEFAULT), branch $BRANCH at $SHA"
 
 # ── the push: one URL, one refspec, never forced, only this helper ──
 rc=0
-PORC="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" -c credential.helper= -c "credential.helper=$HELPER --git-credential" \
-    push --porcelain "$PUSH_URL" "refs/heads/$BRANCH:refs/heads/$BRANCH" 2>&1)" || rc=$?
-FLAG="" OUT=""
+PORC="$("${GITRUN[@]}" "$GIT" -C "$REPO_ROOT" \
+    -c credential.helper= -c "credential.helper=$HELPER --git-credential" \
+    -c credential.username=x-access-token -c credential.useHttpPath=true \
+    -c core.hooksPath=/dev/null -c core.askPass= -c core.sshCommand=/usr/bin/false -c core.fsmonitor=false \
+    -c push.followTags=false -c http.proxy= -c http.sslVerify=true -c http.extraHeader= \
+    -c protocol.allow=never -c protocol.https.allow=always \
+    push --porcelain --no-verify --no-follow-tags --no-recurse-submodules --no-signed \
+    "$PUSH_URL" "refs/heads/$BRANCH:refs/heads/$BRANCH" 2>&1)" || rc=$?
+FLAG="" OUT="" EXTRA=""
 while IFS= read -r line; do
     if [[ "$line" == ?$'\t'"refs/heads/$BRANCH:refs/heads/$BRANCH"$'\t'* ]]; then FLAG="${line:0:1}"
+    elif [[ "$line" == ?$'\t'*$'\t'* ]]; then EXTRA="${EXTRA:-$line}"
     elif [[ -n "$line" && "$line" != To\ * && "$line" != Done ]]; then OUT="$line"; fi
 done <<<"$PORC"
+if [[ -n "$EXTRA" ]]; then
+    TOKEN=""; refuse "unexpected ref update in the push answer ($(clean "${EXTRA#??}")); only refs/heads/$BRANCH was requested, nothing was forced"
+fi
 if [[ $rc -ne 0 || -z "$FLAG" || "$FLAG" == "!" ]]; then
     TOKEN=""; refuse "git push to lystening/$REPO failed (exit $rc${FLAG:+, status $FLAG})${OUT:+: $(clean "$OUT")}; nothing was forced"
 fi

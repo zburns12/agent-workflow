@@ -26,7 +26,18 @@ set +xv
 # write), and revokes it on every exit path after the mint (success, refusal,
 # API error). A failed mint (rate-limited, rejected client or scope, not
 # JSON, no token) or an authentication error after the mint is one line and
-# a non-zero exit: never retried, never re-minted. Nothing is cached, written or exported: there is nothing long-lived
+# a non-zero exit: never retried. One exception (live finding, FOLLOWUP-1):
+# Linear can hand out a token that is dead on arrival when it is minted just
+# after another token was revoked. If the FIRST request of an invocation (a
+# read) gets an authentication error, that token never worked: it is dropped
+# without a revoke, and ONE replacement is minted after the settle time and
+# the first request repeated. Never after a write was attempted, never twice.
+# Spacing: every revoke touches ${FLEET_LINEAR_LOG's directory}/last-revoke
+# (empty, 0600; its mtime is the only content), and a mint waits until that
+# stamp is ${FLEET_LINEAR_REVOKE_SETTLE:-3} seconds old (0 to 30), so
+# back-to-back commands are spaced automatically. Signals (INT, TERM, HUP)
+# are held from the mint request until the token is assigned, so a signal in
+# that window still ends in the revoke. Nothing is cached, written or exported: there is nothing long-lived
 # to renew. A failed revoke is one line on stderr and does not change the
 # exit status (the token then expires on its own after 30 days).
 #
@@ -54,6 +65,7 @@ set +xv
 # inherited export of the same name keeps its export attribute).
 unset -v SECRET TOKEN RESP REQ CMD ISSUE HARNESS BODY_FILE TARGET CONF CONF_TEXT CLIENT_ID SCOPES SELF KIT_ROOT \
     ITEM SCOPES_FIXED TOOL_USR SECURITY CURL PYTHON3 RUN LOG LOGDIR WRITE RESULT OUT ISSUE_UUID STATE_ID rc v code t \
+    SETTLE STAMP SIG_GOT FIRST_GQL FIRST_ANS DOA_CODE \
     2>/dev/null \
     || { echo "fleet-linear: a variable this script uses is read-only in the calling environment; refusing" >&2; exit 1; }
 
@@ -72,7 +84,7 @@ KIT_ROOT="$(cd "${SELF%/*}/.." && pwd -P)"
 CONF="${FLEET_LINEAR_CONFIG:-$KIT_ROOT/bin/fleet-linear.conf}"
 LOG="${FLEET_LINEAR_LOG:-${HOME:-/nonexistent}/.local/state/fleet-linear/writes.log}"
 RUN=(/usr/bin/env -i "PATH=/usr/bin:/bin" "HOME=${HOME:-/}")
-TOKEN="" WRITE="" RESULT=""
+TOKEN="" WRITE="" RESULT="" SIG_GOT=""
 
 refuse() { echo "fleet-linear: $*" >&2; exit 1; }
 usage() {
@@ -145,20 +157,32 @@ SCOPES="$(conf_field scopes)"
 [[ "$SCOPES" == "$SCOPES_FIXED" ]] \
     || refuse "field scopes in $CONF must be exactly $SCOPES_FIXED (a different set replaces the app's credentials workspace-wide)"
 
+SETTLE="${FLEET_LINEAR_REVOKE_SETTLE:-3}"
+if ! [[ "$SETTLE" =~ ^[0-9]{1,2}$ ]] || (( 10#$SETTLE > 30 )); then
+    refuse "FLEET_LINEAR_REVOKE_SETTLE must be a whole number of seconds from 0 to 30"
+fi
+SETTLE=$(( 10#$SETTLE ))
+STAMP="${LOG%/*}/last-revoke"
+
 for t in "$SECURITY" "$CURL" "$PYTHON3"; do
     [[ -x "$t" ]] || refuse "required tool $t not found"
 done
 
 # ── the write log: what was attempted, never the body or a credential ──
 [[ "$CMD" == whoami ]] || WRITE=1
+# shellcheck disable=SC2329  # called from the EXIT trap path
+# state_dir — the log's directory, created 0700 (log and revoke stamp live there).
+state_dir() {
+    local dir="${LOG%/*}"
+    [[ -n "$dir" && "$dir" != "$LOG" ]] || return 1
+    ( umask 077; "${RUN[@]}" mkdir -p -- "$dir" ) 2>/dev/null || return 1
+    "${RUN[@]}" chmod 700 -- "$dir" 2>/dev/null || true
+}
 # shellcheck disable=SC2329  # called from the EXIT trap
 log_write() {
-    local dir="${LOG%/*}"
-    [[ -n "$dir" && "$dir" != "$LOG" ]] || { echo "fleet-linear: cannot write the log $LOG" >&2; return 0; }
-    if ! ( umask 077; "${RUN[@]}" mkdir -p -- "$dir" ) 2>/dev/null || [[ -L "$LOG" ]]; then
+    if ! state_dir || [[ -L "$LOG" ]]; then
         echo "fleet-linear: cannot write the log $LOG" >&2; return 0
     fi
-    "${RUN[@]}" chmod 700 -- "$dir" 2>/dev/null || true
     ( umask 077
       printf '%s\t%s\t%s\t%s\t%s\n' "$("${RUN[@]}" /bin/date -u +%Y-%m-%dT%H:%M:%SZ)" "$CMD" "$ISSUE" "${HARNESS:--}" "$1" >> "$LOG" ) 2>/dev/null \
         || { echo "fleet-linear: cannot write the log $LOG" >&2; return 0; }
@@ -174,6 +198,34 @@ revoke() {
         --data-urlencode token@- https://api.linear.app/oauth/revoke 2>/dev/null)" || code=""
     TOKEN=""   # cleared whatever the answer; one attempt, never retried
     [[ "$code" == 200 ]] || echo "fleet-linear: revoking the token failed (HTTP ${code:-none}); it expires on its own in 30 days" >&2
+    # The revoke stamp: empty, 0600, its mtime is the only content.
+    if state_dir && [[ ! -L "$STAMP" ]]; then
+        ( umask 077; "${RUN[@]}" touch -- "$STAMP" ) 2>/dev/null && "${RUN[@]}" chmod 600 -- "$STAMP" 2>/dev/null || true
+    fi
+    return 0
+}
+# settle_wait — before a mint: sleep until the revoke stamp is SETTLE seconds
+# old. A missing, unreadable, symlinked or future-dated stamp means no wait.
+settle_wait() {
+    local rem
+    [[ $SETTLE -gt 0 && -f "$STAMP" && ! -L "$STAMP" ]] || return 0
+    rem="$("${RUN[@]}" "$PYTHON3" -I -c '
+import os, sys, time
+try: age = time.time() - os.stat(sys.argv[1]).st_mtime
+except OSError: age = -1
+s = float(sys.argv[2])
+print("%.3f" % (s - age) if 0 <= age < s else "0")
+' "$STAMP" "$SETTLE" 2>/dev/null)" || rem=0
+    [[ "$rem" =~ ^[0-9]{1,2}(\.[0-9]{1,3})?$ && "$rem" != 0 ]] || return 0
+    "${RUN[@]}" /bin/sleep "$rem" 2>/dev/null || true
+}
+# Signals are held (recorded, acted on later) from the mint request until
+# TOKEN is assigned or the mint has failed; then the exiting traps return and
+# a held signal exits, so the EXIT trap revokes whatever was minted.
+hold_signals() { trap 'SIG_GOT=130' INT; trap 'SIG_GOT=143' TERM; trap 'SIG_GOT=129' HUP; }
+release_signals() {
+    trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+    [[ -z "$SIG_GOT" ]] || exit "$SIG_GOT"
 }
 # shellcheck disable=SC2329  # called from the EXIT trap
 on_exit() {
@@ -191,12 +243,17 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 # ── the secret: command substitution, then only curl's stdin ──
+# mint — one client-credentials token into TOKEN (or a refusal). The secret is
+# read from the keychain for each mint and cleared right after its one use.
+mint() {
+settle_wait
 SECRET="$("${RUN[@]}" "$SECURITY" find-generic-password -s "$ITEM" -w 2>/dev/null)" || SECRET=""
 [[ -n "$SECRET" ]] || refuse "keychain item $ITEM is missing or empty"
 [[ "$SECRET" =~ ^[A-Za-z0-9_.~-]{8,255}$ ]] || { SECRET=""; refuse "keychain item $ITEM does not hold a client secret of the expected form"; }
+hold_signals
 RESP="$(printf '%s' "$SECRET" | "${RUN[@]}" "$CURL" -q -sS --max-time 30 -w '\n%{http_code}' -X POST \
     --data-urlencode grant_type=client_credentials --data-urlencode "client_id=$CLIENT_ID" --data-urlencode "scope=$SCOPES" \
-    --data-urlencode client_secret@- https://api.linear.app/oauth/token 2>/dev/null)" || { SECRET=""; refuse "the Linear token request failed (network or curl error)"; }
+    --data-urlencode client_secret@- https://api.linear.app/oauth/token 2>/dev/null)" || { SECRET=""; release_signals; refuse "the Linear token request failed (network or curl error)"; }
 SECRET=""
 # The response is read by python; the token comes back alone on stdout, or a
 # reason (exit 1). A token is set into TOKEN only after its form is checked.
@@ -223,9 +280,11 @@ t = d.get("access_token") if isinstance(d, dict) else None
 if not code.startswith("2") or not isinstance(t, str) or not t: bad("no access token in the answer", err)
 if not re.fullmatch(r"[A-Za-z0-9_.~-]{20,2048}", t): bad("the token has unexpected characters")
 print(t)
-')" || { RESP=""; refuse "${v:-token request failed: no access token in the answer; not retried}"; }
+')" || { RESP=""; release_signals; refuse "${v:-token request failed: no access token in the answer; not retried}"; }
 RESP=""
 TOKEN="$v"; v=""
+release_signals
+}
 
 # gql KIND [ARGS...] — one GraphQL request (python builds it with variables),
 # the token as a header on curl's stdin; prints the body then the HTTP status.
@@ -271,7 +330,7 @@ ecode = str((e.get("extensions") or {}).get("code", "") if isinstance(e.get("ext
 emsg = str(e.get("message", ""))
 if code.strip()[:3] in ("401", "403") or ecode.upper() in ("AUTHENTICATION_ERROR", "FORBIDDEN", "UNAUTHENTICATED") \
         or "authenticat" in emsg.lower():
-    bad("Linear rejected the token (authentication error, HTTP %s); not re-minted" % code.strip()[:3])
+    sys.stdout.write("Linear rejected the token (authentication error, HTTP %s); not re-minted\n" % c(code.strip()[:3])); sys.exit(3)
 if d.get("errors"):
     bad("Linear GraphQL error: %s" % (emsg if e else d.get("errors")))
 if not code.strip().startswith("2"): bad("Linear answered HTTP %s" % code.strip()[:3])
@@ -309,21 +368,44 @@ elif kind == "state":
 ' "$@"
 }
 
+# first_request — the invocation's first request (always a read); sets OUT.
+# Returns 0, 3 (authentication error) or 1 (anything else, OUT = the reason).
+first_request() {
+    local rc=0
+    RESP="$(gql "${FIRST_GQL[@]}")" || { OUT="the Linear API call failed (network or curl error)"; return 1; }
+    OUT="$(printf '%s' "$RESP" | answer "${FIRST_ANS[@]}")" || rc=$?
+    return $rc
+}
+case "$CMD" in
+    whoami) FIRST_GQL=(whoami) FIRST_ANS=(whoami) ;;
+    comment) FIRST_GQL=(issue "$ISSUE") FIRST_ANS=(issue "$ISSUE") ;;
+    state) FIRST_GQL=(issue "$ISSUE") FIRST_ANS=(issue "$ISSUE" "$TARGET") ;;
+esac
+
+mint
+rc=0; first_request || rc=$?
+if [[ $rc -eq 3 ]]; then
+    # Dead on arrival: this token never worked, so it is dropped without a
+    # revoke; one replacement after the settle time, the read repeated.
+    DOA_CODE="none"; [[ "$OUT" =~ HTTP\ ([0-9]{3}) ]] && DOA_CODE="${BASH_REMATCH[1]}"
+    TOKEN=""
+    [[ $SETTLE -eq 0 ]] || "${RUN[@]}" /bin/sleep "$SETTLE" 2>/dev/null || true
+    mint
+    echo "fleet-linear: the first token was rejected on arrival (HTTP $DOA_CODE); minted one replacement" >&2
+    rc=0; first_request || rc=$?
+fi
+[[ $rc -eq 0 ]] || refuse "$OUT"
+
 case "$CMD" in
     whoami)
-        RESP="$(gql whoami)" || refuse "the Linear API call failed (network or curl error)"
-        OUT="$(printf '%s' "$RESP" | answer whoami)" || refuse "$OUT"
         echo "$OUT" ;;
     comment)
-        RESP="$(gql issue "$ISSUE")" || refuse "the Linear API call failed (network or curl error)"
-        ISSUE_UUID="$(printf '%s' "$RESP" | answer issue "$ISSUE")" || refuse "$ISSUE_UUID"
+        ISSUE_UUID="$OUT"
         RESP="$(gql comment "$ISSUE_UUID" "$HARNESS" "$BODY_FILE")" || refuse "the Linear API call failed (network or curl error)"
         OUT="$(printf '%s' "$RESP" | answer comment)" || refuse "$OUT"
         RESULT="ok"
         echo "comment: $ISSUE $OUT" ;;
     state)
-        RESP="$(gql issue "$ISSUE")" || refuse "the Linear API call failed (network or curl error)"
-        OUT="$(printf '%s' "$RESP" | answer issue "$ISSUE" "$TARGET")" || refuse "$OUT"
         ISSUE_UUID="${OUT%% *}" STATE_ID="${OUT#* }"
         RESP="$(gql state "$ISSUE_UUID" "$STATE_ID")" || refuse "the Linear API call failed (network or curl error)"
         OUT="$(printf '%s' "$RESP" | answer state "$ISSUE" "$TARGET")" || refuse "$OUT"

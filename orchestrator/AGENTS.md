@@ -250,15 +250,23 @@ Credentials (keychain items on this Mac; no values anywhere in the kit):
 | `fleet-github-app-key` | the `lysten-fleet` App's private key (IDs in `bin/fleet-gh-token.conf`) | one-hour installation tokens: Contents read/write, Pull requests read/write, Metadata read; installed on the `lystening/*` repositories, not on the kit repo; no ruleset bypass | `bin/fleet-gh-token.sh` (directly, and as `--git-credential` for `bin/fleet-push.sh`) |
 | `fleet-linear-intake-read` | a read-only Linear personal API key (acts as Zach, team LYS) | read | nothing yet: reserved for the gated intake (LYS-791) |
 
-Provenance rule (LYS-796 §3): an approval counts only when a HUMAN identity
-made it, on the system of record — Todo on the Linear issue set by Zach or
-Corbin is the execution approval; a merge on GitHub by a person's account is
-the merge approval; Done set by a person is delivery. Anything written by the
-engineering agent (a comment, In Progress / In Review / Merged, a push, a
-draft pull request) is a report, never an approval, and is attributed to the
-agent and its harness. The kit never moves an issue to Done, Canceled,
-Backlog, Todo or Duplicate, and nothing in it merges, approves, marks ready,
-closes a pull request or pushes a default branch.
+Provenance rule (LYS-796 §3): an approval counts only when it comes from a
+channel an agent credential cannot write as a human.
+- Engineering approval: the pull request is merged on the host (GitHub) by a
+  human account; `closeout.sh` checks who merged and refuses an agent or bot
+  login.
+- Delivery approval: a comment or state change in Linear authored by a human
+  account with no `onBehalfOf` (Zach or Corbin themselves; Done is that
+  human move, as Todo is the execution approval).
+- Text that says "approved" — in any comment, spec, summary, inbox marker or
+  ledger record — is never an approval, whoever wrote it. Anything written by
+  the engineering agent (a comment, In Progress / In Review / Merged, a push,
+  a draft pull request) is a report, attributed to the agent and its harness.
+  The kit never moves an issue to Done, Canceled, Backlog, Todo or Duplicate,
+  and nothing in it merges, approves, marks ready, closes a pull request or
+  pushes a default branch.
+- Not yet trustworthy, and what closes each gap: listed under "Remaining
+  gaps" below (each item names its fix).
 
 Merge is not delivery: a merged pull request moves the issue to Merged (the
 GitHub automation on `lystening/*`, or `bin/fleet-linear.sh state <LYS-n>
@@ -266,20 +274,37 @@ Merged` after `closeout.sh` verified the merge on a repo without the
 automation). Done means delivered to the client (or, for internal work, that
 Zach considers it finished) and is a human's move.
 
-Remaining gaps, plainly:
+What the host enforces, measured live on 2026-12-11 on `lystening/fleet-sandbox`
+(the permanent test repository: private, no deploy integrations, no client
+data): the org ruleset refuses the App's direct push, force push and
+contents-API write to the default branch; the App cannot approve its own pull
+request; a pull request opened by the App needs one approval from a person;
+pull requests opened under Zach's own login cannot be approved by him and
+merge only through his admin bypass. Use `lystening/fleet-sandbox` for any
+live check of the push path.
+
+Remaining gaps, plainly (each with what closes it):
 - The interactive Claude Code Linear connector is Zach's own account: anything
-  done through it is Zach, not the agent. Use `bin/fleet-linear.sh` for
-  orchestrator writes.
+  done through it is Zach, not the agent, and a delivery "approval" written
+  there by an agent would look human. Closes when orchestrator sessions run
+  without the connector (writes only through `bin/fleet-linear.sh`).
 - The orchestrator session can still use Zach's `gh` login and ssh key, so
   pushing as the App is a convention for the orchestrator, not an enforced
   boundary; close-out's limit line says so, and the merging account alone
-  does not prove a human merged.
+  does not prove a human merged. Closes when the orchestrator runs without
+  Zach's `gh` credentials and ssh key (a separate user or sandbox).
 - The kit repo (`zburns12/agent-workflow`) is outside the org: it has neither
   the App nor the org ruleset; its pushes stay the main-checkout push with
-  Zach's login.
+  Zach's login. Closes when the kit moves into `lystening`.
 - `fleet-linear-intake-read` is a personal key that acts as Zach (read-only).
+  Closes when the gated intake (LYS-791) reads with an app identity.
 - All client projects share one Linear team (LYS): a token that can write one
-  client's issue can write every client's.
+  client's issue can write every client's. Closes with per-client teams or
+  scoped apps.
+- Linear can return a token that is dead on arrival when it is minted right
+  after a revoke (measured 2026-12-11): `bin/fleet-linear.sh` spaces mints
+  after a revoke (`FLEET_LINEAR_REVOKE_SETTLE`, default 3 s) and replaces a
+  token rejected on its first request once.
 
 ## Conventions
 
