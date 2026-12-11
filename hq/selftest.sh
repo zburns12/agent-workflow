@@ -424,6 +424,15 @@ EOF
     check "open whose first label fails: exit 1, says to run open again, removes nothing" "$(if [[ $RC -eq 1 && "$(nsess)" == 2 ]] && has "$OUT" "Run bin/hq.sh open again"; then echo 0; else echo 1; fi)" "$OUT"
     OUT="$(HQ_REX_BIN="$NORENAME" "$HQ" open 2>&1)"; RC=$?
     check "open again while it still fails: no second half-made session" "$(if [[ $RC -eq 1 && "$(nsess)" == 2 ]]; then echo 0; else echo 1; fi)" "$OUT"
+    NOWIN="$T/nowin-rex"
+    cat > "$NOWIN" <<EOF
+#!/usr/bin/env bash
+[[ "\$*" == *" window ls "* ]] && { echo "window ls timed out (test)" >&2; exit 124; }
+exec "$REAL" "\$@"
+EOF
+    chmod +x "$NOWIN"
+    OUT="$(HQ_REX_BIN="$NOWIN" "$HQ" open 2>&1)"; RC=$?
+    check "open that cannot read the window labels stops: it does not take 'unreadable' for 'no HQ' and create another" "$(if [[ $RC -ne 0 && "$(nsess)" == 2 ]] && has "$OUT" "list windows"; then echo 0; else echo 1; fi)" "$OUT"
     OUT="$("$HQ" open 2>&1)"; RC=$?
     check "the next open completes the half-made session: still two sessions, the bystander named lysten-hq untouched" "$(if [[ $RC -eq 0 && "$(nsess)" == 2 ]] && has "$OUT" "completing a half-made HQ session" && [[ "$(rx block ls -s "$BYSTANDER" --json | jq1 'len(d["blocks"])')" == 1 ]]; then echo 0; else echo 1; fi)" "$OUT"
     rx kill "$BYSTANDER" >/dev/null 2>&1

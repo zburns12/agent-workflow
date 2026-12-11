@@ -156,14 +156,13 @@ class Rex(object):
         return res
 
     def window_labels(self, session_id):
-        """window_id -> label for a session ({} when it cannot be read)."""
-        rc, out, _ = self.run(["window", "ls", "-s", session_id, "--json"])
-        try:
-            d = json.loads(out) if rc == 0 else {}
-        except ValueError:
-            d = {}
+        """window_id -> label for a session. A read that fails RAISES: "could not look"
+        must never pass for "no HQ window here", or open would make a second session."""
+        d = self.json(["window", "ls", "-s", session_id, "--json"], "list windows of %s" % session_id)
+        if not isinstance(d.get("windows"), list):
+            raise RexError("list windows of %s: unexpected JSON from rex" % session_id)
         res = {}
-        for w in (d.get("windows") or []) if isinstance(d, dict) else []:
+        for w in d["windows"]:
             if isinstance(w, dict) and WINDOW_ID_RE.fullmatch(w.get("window_id", "")) and isinstance(w.get("label"), str):
                 res[w["window_id"]] = w["label"]
         return res
