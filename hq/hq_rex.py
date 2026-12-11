@@ -158,10 +158,13 @@ class Rex(object):
             bid = b.get("block_id", "") if isinstance(b, dict) else ""
             if not isinstance(bid, str) or not BLOCK_ID_RE.fullmatch(bid):
                 raise RexError("list blocks of %s: unexpected JSON from rex (an entry without a block id)" % session_id)
-            w = b.get("window_id", "")
+            w, placement = b.get("window_id", ""), b.get("placement")
+            has_window = isinstance(w, str) and WINDOW_ID_RE.fullmatch(w) is not None
+            # placement and window decide whether a pane counts as HQ's: they must be there
+            if not isinstance(placement, str) or (placement == "placed" and not has_window):
+                raise RexError("list blocks of %s: unexpected JSON from rex (an entry without placement or window)" % session_id)
             res.append({"block_id": bid, "label": b.get("label", "") if isinstance(b.get("label"), str) else "",
-                        "window_id": w if isinstance(w, str) and WINDOW_ID_RE.fullmatch(w) else "",
-                        "placed": b.get("placement") == "placed"})
+                        "window_id": w if has_window else "", "placed": placement == "placed"})
         return res
 
     def window_labels(self, session_id):

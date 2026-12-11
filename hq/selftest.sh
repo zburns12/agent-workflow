@@ -268,6 +268,7 @@ OUT="$(python3 -B - "$KIT" <<'EOF'
 import os, sys
 sys.path.insert(0, sys.argv[1] + "/hq")
 import hq_status, hq_rex
+RealRex = hq_rex.Rex
 # 1. the display limit is not a lookup limit
 line = lambda i: "fleet/t%03d\tLYS-%d\tdispatched\tnot-required\to\tmock:x" % (i, i)
 hq_status._run = lambda argv, timeout, want_stderr=False, env=None: (0, "\n".join(line(i) for i in range(1, 202)), "")
@@ -303,10 +304,20 @@ snap = {"read_at": int(time.time()), "took_seconds": 0.1, "ledger_ok": True, "le
      "review": "-", "rank": 0, "attention": "worker is blocked", "age_seconds": 5, "backend": "rex", "class": "internal",
      "harness": "claude", "model": "m", "marker": "none", "lock": "none", "retries": 0, "delivery": "not-required", "worker_detail": ""}
     for i in range(12)]}
-for w in (40, 52, 64, 80, 100, 160):
-    lines, keymap = hq_view.render(snap, w)
+for w in (1, 9, 20, 32, 40, 52, 64, 80, 100, 160):
+    lines, keymap = hq_view.render(snap, w, max_rows=3 if w < 20 else None, message="x" * 300)
     assert max(len(x) for x in lines) <= w, (w, max(len(x) for x in lines))
-    assert len(keymap) == 12
+    assert len(keymap) == (12 if w >= 20 else 3), (w, len(keymap))
+# 4b. a block list without placement, or a placed block without a window, is not an inventory
+class P(RealRex):
+    def __init__(self): self.bin, self.server = "/bin/true", ""
+    def run(self, args, client=None): return 0, self.out, ""
+for bad in ('{"blocks": [{"block_id": "block:%s", "label": "hq-monitor"}]}', '{"blocks": [{"block_id": "block:%s", "placement": "placed"}]}'):
+    r = P(); r.out = bad % ("b" * 8 + "-bbbb-4bbb-8bbb-" + "b" * 12)
+    try:
+        r.blocks("session:x"); raise SystemExit("accepted " + bad)
+    except hq_rex.RexError:
+        pass
 # 5. markers are judged over every row, also those past the display limit
 hq_status._run = lambda argv, timeout, want_stderr=False, env=None: (
     (0, "\n".join(["a/b--c\tLYS-1\tdispatched\tnot-required\to\tmock:x"] + [line(i) for i in range(1, 200)]

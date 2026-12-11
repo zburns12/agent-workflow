@@ -121,7 +121,7 @@ def worker_color(row):
 
 def render(snap, width=100, color=False, previous=None, stale_since=None, message="", keys=True, max_rows=None):
     """The whole frame as a list of lines. Returns (lines, keymap) — keymap: key -> row."""
-    width = max(40, width)
+    width = max(1, width)        # the pane's real width: every line below is cut to it, so nothing wraps
     lines, keymap = [], {}
     stamp = time.strftime("%H:%M:%S", time.localtime(snap["read_at"]))
     head = "LYSTEN HQ  fleet monitor   read %s (%.1fs)   read-only" % (stamp, snap.get("took_seconds", 0))
@@ -150,20 +150,24 @@ def render(snap, width=100, color=False, previous=None, stale_since=None, messag
         cols = [c for c in cols if c[2] != worst]
     names = [c[0] for c in cols]
     if total(cols) > width:        # only the fixed columns are left: TASK gives way, so no line wraps
-        tw = max(8, tw - (total(cols) - width))
+        tw = max(1, tw - (total(cols) - width))
     note_w = NOTE_MIN + (width - total(cols)) if "NOTE" in names else 0
 
     def line(cells, colors=None):
-        out = []
+        out, plain = [], []
         for n in names:
             w = {"TASK": tw, "NOTE": note_w}.get(n) or dict((c[0], c[1]) for c in COLUMNS)[n]
             text = hq_status.clean(cells.get(n, ""), w) if cells.get(n, "") != "" else ""
+            plain.append(text.ljust(w))
             out.append(paint(text.ljust(w), (colors or {}).get(n), color))
+        flat = "  ".join(plain).rstrip()
+        if len(flat) > width:          # a pane narrower than the fixed columns: plain text, cut
+            return flat[:width]
         return "  ".join(out).rstrip()
 
     if not rows:
         lines.append("")
-        lines.append("no open tasks in the ledger" if snap.get("ledger_ok", True) else "nothing to show")
+        lines.append(("no open tasks in the ledger" if snap.get("ledger_ok", True) else "nothing to show")[:width])
     else:
         lines.append(paint(line({n: n for n in names}), "dim", color))
     shown, ki = 0, 0
@@ -171,7 +175,7 @@ def render(snap, width=100, color=False, previous=None, stale_since=None, messag
         group = [r for r in rows if r["rank"] == rank]
         if not group:
             continue
-        lines.append(paint("%s (%d)" % (title, len(group)), "red" if rank == 0 else "bold", color))
+        lines.append(paint(("%s (%d)" % (title, len(group)))[:width], "red" if rank == 0 else "bold", color))
         for r in group:
             if max_rows is not None and shown >= max_rows:
                 continue
@@ -188,7 +192,7 @@ def render(snap, width=100, color=False, previous=None, stale_since=None, messag
                  "NOTE": "red" if r["rank"] == 0 else "dim", "K": "bold"}))
             shown += 1
     if max_rows is not None and len(rows) > shown:
-        lines.append(paint("… %d more row(s) do not fit this pane" % (len(rows) - shown), "yellow", color))
+        lines.append(paint(("… %d more row(s) do not fit this pane" % (len(rows) - shown))[:width], "yellow", color))
     if message:
         lines.append("")
         lines.append(message[:width])
@@ -230,6 +234,8 @@ def picker_title(snap):
 def term_size():
     try:
         sz = os.get_terminal_size(sys.stdout.fileno())
+        if sz.columns < 1 or sz.lines < 1:      # a pty that never got a size reports 0 x 0
+            raise ValueError("no size")
         return sz.columns, sz.lines
     except (OSError, ValueError):
         try:
