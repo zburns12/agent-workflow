@@ -11,8 +11,8 @@
 # caller's REX_SESSION / REX_BLOCK.
 #
 #   spawn   worktree via bin/dispatch.sh (origin's default branch, no upstream,
-#           refuses an existing branch — same rules as herdr, including the
-#           symlinked-.agent refusals), spec copied to <worktree>/.agent/SPEC.md,
+#           refuses an existing branch, including the symlinked-.agent
+#           refusals), spec copied to <worktree>/.agent/SPEC.md,
 #           then ONE Rex session per worker: `rex new <label> -c <worktree>
 #           --keep-open --json -- <launch argv>`. Rex EXECS the argv (it is not
 #           typed into a shell; argv arrives byte-exact, verified live with
@@ -21,7 +21,7 @@
 #           whole encoded request, which the short preamble stays far below.
 #           The agent is the tier's CLI (claudeAgent -> claude, codex -> codex)
 #           with --model pinned, permission mode ${FLEET_REX_PERMISSION_MODE:-auto}
-#           (meanings as in drivers/herdr.sh) and, for claude,
+#           (claude's own --permission-mode; for codex see below) and, for claude,
 #           --settings drivers/rex-claude-settings.json (the OSC 7501 status
 #           hooks, see drivers/rex-status.sh). `--agent pi` (LYS-771) runs
 #           bin/pi-worker.sh instead, with the route as plain arguments (no
@@ -827,8 +827,8 @@ sys.stdout.write(json.dumps({"session_id": sys.argv[1], "block_id": sys.argv[2],
     ;;
 kill)
     # Rex ids are never reused (Rex docs, "The CLI": "an ID that never changes
-    # and is never reused"), so the pane-id-reuse race documented in
-    # drivers/herdr.sh cannot happen here. Ownership comes from the launch
+    # and is never reused"), so a worker id can never come to name
+    # another worker's pane. Ownership comes from the launch
     # record (prove_worker); a refused handle exits 1 — not 4, which the
     # contract reserves for "invoked outside a sanctioned entry point".
     #
@@ -894,7 +894,7 @@ REPO="$SPAWN_REPO" BRANCH="$SPAWN_BRANCH" AGENT="$SPAWN_AGENT" MODEL="$SPAWN_MOD
 PERM_MODE="${FLEET_REX_PERMISSION_MODE:-auto}"
 
 # dispatch.sh derives the branch from client/slug; refuse rather than report a
-# branch it did not create (same rule as drivers/cmux.sh and drivers/herdr.sh).
+# branch it did not create (same rule as drivers/cmux.sh).
 if [[ "$BRANCH" != "agent/${CLIENT}-${SLUG}" ]]; then
     echo "error: rex driver only supports branch agent/${CLIENT}-${SLUG} (dispatch.sh derives it); got $BRANCH" >&2
     exit "$FLEET_EXIT_USAGE"
@@ -913,7 +913,7 @@ case "$AGENT" in
         ;;
     codex)
         KIND=codex
-        # Same meanings as drivers/herdr.sh: `auto` = sandboxed workspace
+        # codex has no permission modes: `auto` = sandboxed workspace
         # writes, asking before anything outside them. No codex was launched
         # in LYS-725 (spec rule); see SUMMARY.
         case "$PERM_MODE" in

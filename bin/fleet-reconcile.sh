@@ -2,7 +2,7 @@
 #
 # fleet-reconcile.sh — compare what the task ledger records with what exists
 # (LYS-793). READ-ONLY: it changes nothing in the ledger, the inbox, any
-# worktree or repository, any Rex or herdr session, and nothing on GitHub —
+# worktree or repository, any Rex session, and nothing on GitHub —
 # no ledger write, no phase move, no dispatch, prompt, kill, fetch or push, no
 # index refresh (git runs with GIT_OPTIONAL_LOCKS=0). The backend state query
 # it calls (bin/fleet-ctl.sh state, through the drivers) may create and remove
@@ -340,7 +340,7 @@ def main():
         print("reconcile: the task ledger could not be read: %s" % why)
         code = 2
         recs = []
-    print("reconcile: read-only — changes nothing in the ledger, the inbox, any worktree or repository, any Rex or herdr session, or on GitHub "
+    print("reconcile: read-only — changes nothing in the ledger, the inbox, any worktree or repository, any Rex session, or on GitHub "
           "(the backend state query may create and remove its own temp file under $TMPDIR) — %d open ledger record(s). "
           "Linear is NOT read: check= names the issue to look at." % len(recs))
     missing = []

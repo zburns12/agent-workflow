@@ -70,7 +70,7 @@
 #
 # ── Handles ──────────────────────────────────────────────────────────────────
 # Opaque string `<backend>:<backend-id>` — `t3code:<threadId>`,
-# `cmux:<client>/<slug>`, `herdr:<session>/<paneId>/<terminalId>`,
+# `cmux:<client>/<slug>`,
 # `rex:<sessionUuid>/<blockUuid>/<pid>[@unix://<socket>]`, `mock:<id>`. The prefix alone selects the driver, so a later call never
 # depends on FLEET_BACKEND being set the way it was at spawn. Callers store
 # and pass handles verbatim; only the owning driver interprets what follows
@@ -109,7 +109,7 @@
 # repo and a spec file and then expects a worktree path — the wrong door.
 # Do not add "cloud" here unless a real local driver can honour spawn.
 
-FLEET_BACKENDS="t3code cmux herdr rex mock"
+FLEET_BACKENDS="t3code cmux rex mock"
 
 FLEET_EXIT_FAILED=1
 FLEET_EXIT_USAGE=2
@@ -133,7 +133,6 @@ fleet_backend_harnesses() {
     case "${1:-}" in
         t3code) echo "claude codex" ;;
         cmux)   echo "claude codex" ;;
-        herdr)  echo "claude codex" ;;
         rex)    echo "claude codex pi" ;;
         mock)   echo "claude codex" ;;
         *)      return 1 ;;
@@ -223,52 +222,6 @@ isolate_git() {
 # while curl still connects to 3773.
 fleet_valid_port() {
     [[ "${1:-}" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$1 <= 65535 ))
-}
-
-# herdr_map_state PRESENT STATUS EXPLICIT COMPLETED — the herdr state mapping
-# (table and evidence: drivers/herdr.sh). Pure: no herdr call, no environment;
-# bin/fleet-selftest.sh feeds it every herdr 0.9.5 status plus unknown/empty.
-#   PRESENT    true when the session server answers, the pane exists and still
-#              hosts the spawned terminal, and herdr still sees an agent in it
-#   STATUS     herdr AgentStatus: idle | working | blocked | done | unknown
-#   EXPLICIT   true only when herdr holds full-lifecycle hook authority for the
-#              pane (agent get .screen_detection_skipped) — i.e. the status
-#              came from the agent's own lifecycle reports, not screen
-#              heuristics
-#   COMPLETED  true when herdr records that the current idle state ended work
-#              (agent get .completion_seq present)
-# Prints one contract word.
-herdr_map_state() {
-    local present="${1:-}" status="${2:-}" explicit="${3:-}" completed="${4:-}"
-    if [[ "$present" != "true" ]]; then
-        echo dead; return 0
-    fi
-    case "$status" in
-        blocked) echo blocked; return 0 ;;
-    esac
-    if [[ "$explicit" == "true" ]]; then
-        case "$status" in
-            done) echo done; return 0 ;;
-            idle) if [[ "$completed" == "true" ]]; then echo done; return 0; fi ;;
-        esac
-    fi
-    echo working   # heuristic idle/done, working, unknown, empty, anything else
-}
-
-# herdr_agent_name CLIENT SLUG — the herdr agent name for a task: lowercased
-# `{client}-{slug}` mapped to herdr's [a-z][a-z0-9_-]{0,31}. A name that would
-# exceed 32 characters keeps a 23-character prefix plus `-` and the first 8
-# hex of sha256("{client}/{slug}"), so two long slugs sharing a prefix still
-# get distinct names. Pure (shasum only).
-herdr_agent_name() {
-    local name hash
-    name="$(printf '%s-%s' "$1" "$2" | tr 'A-Z' 'a-z' | tr -c 'a-z0-9_-' '-')"
-    [[ "$name" =~ ^[a-z] ]] || name="w-$name"
-    if (( ${#name} > 32 )); then
-        hash="$(printf '%s/%s' "$1" "$2" | shasum -a 256 | cut -c1-8)"
-        name="${name:0:23}-${hash}"
-    fi
-    echo "$name"
 }
 
 # ── Rex (LYS-725) — shared, testable pieces of drivers/rex.sh ────────────────

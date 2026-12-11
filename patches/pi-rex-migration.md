@@ -3,6 +3,7 @@
 **Status:** Phase A, the committed part, written 2026-11-29 on branch `agent/fleet-pi-orchestrator`. The live part (§7) is checked by the orchestrator on Zach's Mac after merge-readiness.
 **Scope:** Adds Pi as a **second, alternative** orchestrator. It runs in a Rex terminal and uses the same context, skills and scripts as the Claude Code orchestrator. Pi orchestrates only. Workers stay `claude` / `codex`, launched by `bin/launch-worker.sh` through the Rex driver.
 **Non-goals:** copied from the issue in §10. They are binding.
+**2026-12-11:** the herdr backend was removed from the kit (LYS-808); herdr mentions below are history.
 
 ---
 

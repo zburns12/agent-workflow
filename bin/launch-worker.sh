@@ -9,7 +9,7 @@
 # backend-specific call; each control plane is one file in drivers/.
 #
 # Backend selection, in order:
-#   1. explicit FLEET_BACKEND=t3code|cmux|herdr|rex|mock
+#   1. explicit FLEET_BACKEND=t3code|cmux|rex|mock
 #   2. legacy FLEET_CONTROL_PLANE=t3|cmux (t3 -> t3code, cmux -> cmux)
 #   3. the app the orchestrator is running in — Rex terminal env (REX_SESSION
 #      or REX_BLOCK) -> rex; cmux env (CMUX_WORKSPACE_ID / CMUX_SURFACE_ID) ->
@@ -31,16 +31,11 @@
 # cmux or T3 launched from a Rex terminal's own process tree, which a GUI app
 # opened from the Dock never is. Rex overwrites REX_BLOCK per terminal, so a
 # value in the server's own environment never reaches a pane. LYS-725.
-# herdr is never auto-detected: it is selected by FLEET_BACKEND=herdr only.
 # Unknown backend or missing driver file -> exit 2.
 #   t3code — T3 thread with T3-owned worktree isolation and a hard model pin
 #            per tier (drivers/t3code.sh).
 #   cmux   — worktree cut, then hands back to the dispatch skill for
 #            workspace + pane launch (drivers/cmux.sh).
-#   herdr  — the full launch: worktree cut, then the tier's agent CLI started
-#            with its pinned model in a pane of the dedicated herdr session
-#            ${FLEET_HERDR_SESSION:-fleet} (drivers/herdr.sh; pin in
-#            drivers/herdr.env). Attach with `herdr session attach fleet`.
 #   rex    — the full launch: worktree cut, then the tier's agent CLI started
 #            with its pinned model in its own Rex session on this machine's
 #            local Rex server, labelled {client}/{slug}; claude workers report
@@ -102,8 +97,7 @@
 # provides them. Later operations on the worker go through bin/fleet-ctl.sh
 # with the handle.
 # --plan prints the resolved plane / backend / route / repo / tier / model
-# (and, for herdr, the session and permission mode it would use; for rex, the
-# resolved rex CLI, server and permission mode; last, for a route the backend
+# (and, for rex, the resolved rex CLI, server and permission mode; last, for a route the backend
 # cannot launch yet, `launchable: no (...)`) and exits 0 without touching
 # anything (for rex it contacts no server; the stale-kit check below only
 # reads).
@@ -311,7 +305,7 @@ elif [[ -n "${FLEET_CONTROL_PLANE:-}" ]]; then
     case "$FLEET_CONTROL_PLANE" in
         t3)   FLEET_BACKEND=t3code ;;
         cmux) FLEET_BACKEND=cmux ;;
-        *)    echo "error: FLEET_CONTROL_PLANE must be 'cmux' or 't3' (got '$FLEET_CONTROL_PLANE'); prefer FLEET_BACKEND=t3code|cmux|herdr|rex|mock" >&2; exit 2 ;;
+        *)    echo "error: FLEET_CONTROL_PLANE must be 'cmux' or 't3' (got '$FLEET_CONTROL_PLANE'); prefer FLEET_BACKEND=t3code|cmux|rex|mock" >&2; exit 2 ;;
     esac
     BACKEND_SOURCE="explicit FLEET_CONTROL_PLANE (legacy)"
 elif [[ -n "${REX_SESSION:-}" ]]; then
@@ -331,7 +325,7 @@ fi
 # output; never changes it, stdout or the exit code.
 default_backend_note() {
     [[ "$BACKEND_DEFAULTED" == 1 ]] || return 0
-    echo "note: backend $FLEET_BACKEND was chosen by DEFAULT, not selected — no FLEET_BACKEND, FLEET_CONTROL_PLANE, Rex, cmux or T3 Code environment was detected. FLEET_BACKEND=<backend> (t3code|cmux|herdr|rex) selects one explicitly. That may explain this failure; any launch with an explicit backend comes only after whatever this failed launch left behind (as printed above) is dealt with." >&2
+    echo "note: backend $FLEET_BACKEND was chosen by DEFAULT, not selected — no FLEET_BACKEND, FLEET_CONTROL_PLANE, Rex, cmux or T3 Code environment was detected. FLEET_BACKEND=<backend> (t3code|cmux|rex) selects one explicitly. That may explain this failure; any launch with an explicit backend comes only after whatever this failed launch left behind (as printed above) is dealt with." >&2
 }
 fleet_is_backend "$FLEET_BACKEND" \
     || { echo "error: FLEET_BACKEND must be one of: $FLEET_BACKENDS (got '$FLEET_BACKEND')" >&2; exit 2; }
@@ -525,10 +519,6 @@ if [[ "$PLAN_ONLY" == 1 ]]; then
     echo "tier: $TIER -> ${INSTANCE}/${MODEL}"
     echo "branch: agent/${CLIENT}-${SLUG}"
     echo "spec: $SPEC"
-    if [[ "$FLEET_BACKEND" == "herdr" ]]; then
-        echo "herdr-session: ${FLEET_HERDR_SESSION:-fleet}"
-        echo "herdr-permission-mode: ${FLEET_HERDR_PERMISSION_MODE:-auto}"
-    fi
     if [[ "$FLEET_BACKEND" == "rex" ]]; then
         # Resolution only — no server is contacted.
         echo "rex-bin: $(rex_resolve_bin || echo "NOT FOUND${FLEET_REX_BIN:+ (FLEET_REX_BIN=$FLEET_REX_BIN)}")"

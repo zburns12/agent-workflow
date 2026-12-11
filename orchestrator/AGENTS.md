@@ -85,7 +85,7 @@ many T0–T2 subtasks — re-score each subtask individually.
 A new or restarted orchestrator session runs `~/code/agent-workflow/bin/fleet-reconcile.sh`
 (read-only: ledger vs worker state, worktrees, branches, inbox markers and
 pull requests, one suggested next action per task; it changes nothing in the
-ledger, the inbox, any worktree or repository, any Rex or herdr session, or
+ledger, the inbox, any worktree or repository, any Rex session, or
 on GitHub — only the backend state query may create and remove its own temp
 file under `$TMPDIR`) before any other fleet
 action; handing a task between Claude Code and Pi is `bin/fleet-task.sh
@@ -106,10 +106,10 @@ arrives with the gated intake script, LYS-791).
    directly. Your record of a dispatch is the handle, thread ID and
    worktree path the script prints — worktree paths are read from launch
    output, never computed. Later state/output/prompt/kill go through
-   `bin/fleet-ctl.sh <op> <handle>` — supported for t3code, herdr and rex
+   `bin/fleet-ctl.sh <op> <handle>` — supported for t3code and rex
    handles (`state` answers working | blocked | done | dead; `done` is a
    claim to verify), unsupported (exit 3) for cmux, which you read with
-   `cmux read-screen`. A `T3 VERSION DRIFT`, `HERDR VERSION DRIFT`,
+   `cmux read-screen`. A `T3 VERSION DRIFT`,
    `REX API DRIFT` or `REX SERVER HAS NO program_status` warning at launch
    means run `bin/t3-bump.sh check` and tell Zach; it does not block the
    launch. For `REX API DRIFT` also run `bin/t3-bump.sh rex-verify` (live
@@ -122,18 +122,6 @@ arrives with the gated intake script, LYS-791).
    (`git -C ~/code/agent-workflow pull --ff-only`) before dispatching more —
    in LYS-726 an unpulled kit silently launched a Rex dispatch through the
    old launcher, which fell through to t3code. It never blocks a launch.
-   herdr backend (LYS-699/700 audition): only with an explicit
-   `FLEET_BACKEND=herdr` — it is never auto-detected. It does the full
-   launch (worktree + agent in a pane of herdr session `fleet`, override
-   with `FLEET_HERDR_SESSION`); watch or answer a worker with
-   `herdr session attach fleet` — attach only AFTER a launch has started
-   the server: a `fleet` server started by your own attach carries your
-   environment, and the next launch refuses it (`LAUNCH REFUSED … did not
-   start`; fix: `herdr session stop fleet`, relaunch). Its `state` never reports `done` for
-   claude/codex at herdr 0.9.5 (screen heuristics only) — completion comes
-   from the inbox marker and the filesystem, as always. A `BLOCKED at
-   startup` launch line is usually claude's folder-trust dialog on the
-   first worktree of a repo: attach and answer it.
    Rex backend (LYS-725): `FLEET_BACKEND=rex`, and selected AUTOMATICALLY
    when you run inside a Rex terminal (`REX_BLOCK` or `REX_SESSION` set;
    `REX_SERVER` alone is not a signal; LYS-737) — ahead of cmux. A launch
