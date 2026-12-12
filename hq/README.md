@@ -322,7 +322,7 @@ was edited; on Linux (Debian 13, API revision 14) only those 71 have been run.
 
 **Independent audit** (2026-12-11): `bin/codex-audit.sh` (gpt-6-astra, class
 `internal`) over the whole branch against `origin/main`, re-run after every
-round of fixes — 19 passes. Every finding was reproduced, fixed and
+round of fixes — 22 passes. Every finding was reproduced, fixed and
 given a test before the next pass; none is open. The verdicts:
 
 | Passes | Verdict | What was found |
@@ -336,7 +336,7 @@ given a test before the next pass; none is open. The verdicts:
 | 19 | **pass** / low | no findings, on commit `9000cfe` |
 | 20 | fail / medium | at integration, after the rebase, `home --open` and the shared Rex CLI rule: `open --adopt` refused a real Rex pane, which has `REX_BLOCK` and no `REX_SESSION` (the live adoption had hit the same thing minutes earlier) |
 | 21 | concerns / low | the self-test looked for the Rex CLI by its own older list and would skip its Rex part where the kit's rule finds one |
-AUDIT_FINAL_ROW
+| 22 | **pass** / low | no findings, on commit `18554b5` (the code as it stands; only this README changed after it), after full gates on the same commit |
 
 The passes review the code by reading and in-memory probes; they do not run
 `hq/selftest.sh` or the Rex app (those are the checks above and the live
