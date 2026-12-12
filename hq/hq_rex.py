@@ -31,7 +31,21 @@ BLOCK_ID_RE = re.compile(r"block:%s" % UUID)
 WINDOW_ID_RE = re.compile(r"window:%s" % UUID)
 CLIENT_RE = re.compile(r"[A-Za-z0-9:._-]{1,80}")
 
-APP_BINS = tuple("/Applications/%s.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" % n for n in ("Rex", "Rex Beta"))
+
+
+def rex_app_bin_candidates():
+    """The same list, in the same order, as drivers/_contract.sh rex_app_bin_candidates."""
+    one = os.environ.get("FLEET_REX_APP_BIN", "")
+    if one:
+        return [one]
+    out = []
+    home = os.environ.get("HOME", "")
+    if home:
+        out.append(home + "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")
+    out.append("/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex")
+    out.append("/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex")
+    return out
+
 
 # Block labels are how HQ finds its own panes again — no state file.
 L_ORCH, L_MONITOR, L_SHELL = "hq-orchestrator", "hq-monitor", "hq-shell"
@@ -56,7 +70,8 @@ def clean(text, limit=200):
 
 
 def resolve_bin():
-    """HQ_REX_BIN, else FLEET_REX_BIN, else rex on PATH, else the Mac app bundle."""
+    """HQ_REX_BIN, else FLEET_REX_BIN, else rex on PATH, else the CLI a Rex app installed
+    (the kit's rule, drivers/_contract.sh rex_resolve_bin, plus HQ_REX_BIN in front)."""
     for var in ("HQ_REX_BIN", "FLEET_REX_BIN"):
         v = os.environ.get(var)
         if v:
@@ -66,7 +81,7 @@ def resolve_bin():
     b = shutil.which("rex")
     if b:
         return b
-    for b in APP_BINS:
+    for b in rex_app_bin_candidates():
         if os.path.isfile(b) and os.access(b, os.X_OK):
             return b
     raise RexError("no rex CLI found (set HQ_REX_BIN or FLEET_REX_BIN)", 2)

@@ -1061,6 +1061,32 @@ rc=0; env -u FLEET_REX_BIN FLEET_REX_APP_BIN="$WORK/rexres/none" bash -c 'PATH=/
 grep -q '^REX_APP_BIN_DEFAULT="/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"$' "$KIT_ROOT/drivers/_contract.sh" \
     || fail "app-bundle default path changed"
 ok "rex_resolve_bin: FLEET_REX_BIN (no fallback when wrong) > rex on PATH > app bundle > none"
+# LYS-805: with FLEET_REX_APP_BIN unset the CLI a Rex app installed is found, in
+# order: the per-user server install (under HOME), Rex.app, Rex Beta.app.
+RXH="$WORK/rexres/home"; RXV="$RXH/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS"
+mkdir -p "$RXV"
+rcand() { env -u FLEET_REX_BIN -u FLEET_REX_APP_BIN HOME="$1" bash -c 'PATH=/usr/bin:/bin; source "$1"; rex_app_bin_candidates' _ "$KIT_ROOT/drivers/_contract.sh"; }
+[[ "$(rcand "$RXH")" == "$RXV/rex
+/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex
+/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" ]] || fail "rex_app_bin_candidates order: $(rcand "$RXH")"
+[[ "$(env -u FLEET_REX_BIN FLEET_REX_APP_BIN=/x/only bash -c 'source "$1"; rex_app_bin_candidates' _ "$KIT_ROOT/drivers/_contract.sh")" == "/x/only" ]] \
+    || fail "FLEET_REX_APP_BIN must be the only candidate"
+printf '#!/bin/sh\n' > "$RXV/rex"; chmod +x "$RXV/rex"
+[[ "$(env -u FLEET_REX_BIN -u FLEET_REX_APP_BIN HOME="$RXH" bash -c 'PATH=/usr/bin:/bin; source "$1"; rex_resolve_bin' _ "$KIT_ROOT/drivers/_contract.sh")" == "$RXV/rex" ]] \
+    || fail "the per-user server install is not found when rex is not on PATH"
+for f in bin/fleet-task.sh bin/fleet-reconcile.sh hq/hq_rex.py; do
+    PYC="$(env -u FLEET_REX_APP_BIN HOME="$RXH" python3 -I - "$KIT_ROOT/$f" <<'PYEOF'
+import os, re, sys
+src = open(sys.argv[1]).read()
+m = re.search(r'^def rex_app_bin_candidates\(\):\n(?:(?:    .*)?\n)+', src, re.M)
+ns = {"os": os, "REX_APP_BIN_DEFAULT": "/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"}
+exec(m.group(0), ns)
+print("\n".join(ns["rex_app_bin_candidates"]()))
+PYEOF
+)" || fail "$f: rex_app_bin_candidates not readable"
+    [[ "$PYC" == "$(rcand "$RXH")" ]] || fail "$f: rex_app_bin_candidates differs from drivers/_contract.sh: $PYC"
+done
+ok "rex_app_bin_candidates: per-user server install > Rex.app > Rex Beta.app; FLEET_REX_APP_BIN is the only one when set; the three Python copies match the shell list"
 rvc() { ( source "$KIT_ROOT/drivers/_contract.sh"; rex_vcmp "$@" ); }
 [[ "$(rvc 0.1.0-preview.9 0.1.0-preview.18)" == -1 && "$(rvc 0.1.0-preview.18 0.1.0-preview.18)" == 0 \
    && "$(rvc 0.1.0 0.1.0-preview.18)" == 1 && "$(rvc 0.2.0-preview.1 0.1.0-preview.18)" == 1 ]] || fail "rex_vcmp ordering"

@@ -287,8 +287,23 @@ def rex_bin():
     w = shutil.which("rex")
     if w:
         return w
-    b = os.environ.get("FLEET_REX_APP_BIN", "") or "/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
-    return b if os.path.isfile(b) and os.access(b, os.X_OK) else None
+    for b in rex_app_bin_candidates():
+        if os.path.isfile(b) and os.access(b, os.X_OK):
+            return b
+    return None
+
+def rex_app_bin_candidates():
+    """The same list, in the same order, as drivers/_contract.sh rex_app_bin_candidates."""
+    one = os.environ.get("FLEET_REX_APP_BIN", "")
+    if one:
+        return [one]
+    out = []
+    home = os.environ.get("HOME", "")
+    if home:
+        out.append(home + "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")
+    out.append("/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex")
+    out.append("/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex")
+    return out
 
 def rex_records():
     d = os.environ.get("FLEET_REX_STATE_DIR", "") or os.path.join(HOME, ".local", "state", "fleet-rex")

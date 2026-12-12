@@ -270,12 +270,13 @@ _DRIVER_ENV = []
 def driver_env():
     """The environment of HQ's own `fleet-ctl.sh state` calls.
 
-    drivers/rex.sh finds the Rex CLI as FLEET_REX_BIN, else `rex` on PATH, else
-    one app bundle path. Where none of those holds (this Mac: no `rex` on PATH,
-    the app is Rex.app) every rex worker would read `unknown`. So when
-    FLEET_REX_BIN is not set, HQ passes the CLI it resolved itself — to its own
-    read-only state queries only. Nothing is exported, no file is written and
-    the driver is not changed; an explicit FLEET_REX_BIN always wins.
+    drivers/rex.sh finds the Rex CLI by the kit's rule (FLEET_REX_BIN, else
+    `rex` on PATH, else the CLI a Rex app installed), which HQ follows too. HQ
+    has one setting of its own in front of that rule, HQ_REX_BIN. So that the
+    WORKER column is read with the same CLI as everything else HQ does, HQ
+    passes the CLI it resolved to its own read-only state queries when
+    FLEET_REX_BIN is not set. Nothing is exported and no file is written; an
+    explicit FLEET_REX_BIN always wins.
     """
     if not _DRIVER_ENV:
         env = None

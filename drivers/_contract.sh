@@ -229,10 +229,29 @@ fleet_valid_port() {
 # terminal. FLEET_REX_APP_BIN overrides the path (bin/fleet-selftest.sh).
 REX_APP_BIN_DEFAULT="/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
 
+# rex_app_bin_candidates — the CLIs a Rex app installs, one per line, in the
+# order they are tried when `rex` is not on PATH (LYS-805: a shell that Rex did
+# not start, such as a Rex action's or launchd's, has no `rex` on PATH):
+#   1. the server the app installed and runs for this user (the same file a
+#      Rex terminal has on PATH, so the CLI matches the running server),
+#   2. the CLI inside Rex.app, 3. the CLI inside Rex Beta.app.
+# FLEET_REX_APP_BIN, when set, is the ONLY candidate (tests; an odd install).
+# bin/fleet-task.sh, bin/fleet-reconcile.sh and hq/hq_rex.py carry the same
+# list; the self-test compares them.
+rex_app_bin_candidates() {
+    if [[ -n "${FLEET_REX_APP_BIN:-}" ]]; then
+        printf '%s\n' "$FLEET_REX_APP_BIN"; return 0
+    fi
+    if [[ -n "${HOME:-}" ]]; then
+        printf '%s\n' "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+    fi
+    printf '%s\n' "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" "$REX_APP_BIN_DEFAULT"
+}
+
 # rex_resolve_bin — print the rex CLI to use, the ONE resolution rule:
 # FLEET_REX_BIN if set (it must be executable; there is no fallback from a
-# set-but-wrong value), else `rex` on PATH, else the app-bundle path.
-# Returns 1 (prints nothing) when none is usable.
+# set-but-wrong value), else `rex` on PATH, else the first executable of
+# rex_app_bin_candidates. Returns 1 (prints nothing) when none is usable.
 rex_resolve_bin() {
     local b
     if [[ -n "${FLEET_REX_BIN:-}" ]]; then
@@ -242,9 +261,12 @@ rex_resolve_bin() {
     if b="$(command -v rex 2>/dev/null)" && [[ -n "$b" ]]; then
         echo "$b"; return 0
     fi
-    b="${FLEET_REX_APP_BIN:-$REX_APP_BIN_DEFAULT}"
-    [[ -f "$b" && -x "$b" ]] || return 1
-    echo "$b"
+    while IFS= read -r b; do
+        if [[ -f "$b" && -x "$b" ]]; then
+            echo "$b"; return 0
+        fi
+    done < <(rex_app_bin_candidates)
+    return 1
 }
 
 # rex_server_address — validate FLEET_REX_SERVER and print the address every
