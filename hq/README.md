@@ -149,7 +149,8 @@ that used ctrl+shift+h / j in a pane no longer gets them.
 cannot show a list: `rex.ui.pick` missing (older server), or it answers
 `unsupported`, `no_client`, `busy` or `failed`. Cancel and timeout do nothing.
 A failure (HQ not open, task gone, session gone) fails the action with one
-sentence; nothing is ever started.
+sentence; nothing is ever started. With no open task the list shows a
+single "No open tasks" row; choosing it does nothing.
 
 ## Configuration
 
@@ -288,7 +289,7 @@ kit scripts, and a private `rex server run` (own socket and state directory,
 on a machine where the kit finds no Rex CLI.
 
 **Passed on macOS** (Darwin 27, bash 3.2.57, Python 3.15, Rex
-0.1.0-preview.25, API revision 24) — 112 checks, 0 failed, 0 skipped, with
+0.1.0-preview.25, API revision 24) — 113 checks, 0 failed, 0 skipped, with
 `rex` on PATH and without it.
 The NUC prototype's 71 checks passed unchanged on this Mac before anything
 was edited; on Linux (Debian 13, API revision 14) only those 71 have been run.

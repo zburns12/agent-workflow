@@ -134,7 +134,18 @@ rex.action({
         if it.focusable == false then nowhere[it.id] = true end
         labels[it.id] = it.title
       end
-      if #items == 0 then error("Lysten HQ: no open tasks in the ledger", 0) end
+      if #items == 0 then
+        -- An empty fleet is a normal state, not a failure: the list says so and
+        -- there is nothing to go to. Whatever is answered, nothing happens.
+        local sub = "The fleet ledger has no open task. Return or Esc closes this."
+        if type(data.note) == "string" and data.note ~= "" then sub = sub .. " [" .. data.note .. "]" end
+        local _, why = rex.ui.pick({
+          title = "Lysten HQ: no open tasks",
+          placeholder = "Nothing to go to",
+          items = { { id = "none", title = "No open tasks", subtitle = sub } },
+        })
+        return { picker = "native", tasks = 0, answer = why }
+      end
       -- A row with no Rex session is listed (nothing is hidden) but is not a
       -- place to go: choosing one asks again, saying so, instead of failing.
       local title = data.title or "Lysten HQ: go to a worker"
