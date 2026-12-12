@@ -473,8 +473,17 @@ def _open_hq(kit, adopt=False):
         mine = {}
         if adopt:
             sid, anchor = os.environ.get("REX_SESSION", ""), os.environ.get("REX_BLOCK", "")
-            if not SESSION_ID_RE.fullmatch(sid) or not BLOCK_ID_RE.fullmatch(anchor):
-                raise RexError("--adopt must run inside the orchestrator's Rex pane (REX_SESSION / REX_BLOCK are not set)", 2)
+            if not BLOCK_ID_RE.fullmatch(anchor) or (sid and not SESSION_ID_RE.fullmatch(sid)):
+                raise RexError("--adopt must run inside the orchestrator's Rex pane (REX_BLOCK is not set)", 2)
+            if not sid:
+                # A Rex pane always has REX_BLOCK; the installed build (0.1.0-preview.25) sets
+                # no REX_SESSION. The session is then the one whose block list holds this pane
+                # (strict listings: a failed one raises, it never reads as "not there").
+                holders = [s["session_id"] for s in rex.sessions()
+                           if any(b["block_id"] == anchor for b in (rex.blocks(s["session_id"]) or []))]
+                if len(holders) != 1:
+                    raise RexError("--adopt: this pane (%s) is not on the Rex server HQ talks to" % anchor)
+                sid = holders[0]
             blocks = rex.blocks(sid)
             if blocks is None or not any(b["block_id"] == anchor for b in blocks):
                 raise RexError("--adopt: this pane (%s) is not on the Rex server HQ talks to" % anchor)

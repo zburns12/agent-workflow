@@ -456,6 +456,10 @@ EOF
     check "adopt: an adopted session that is NAMED lysten-hq still gets no orchestrator pane of HQ's" "$(if [[ "$(rx ls --json | jq1 'd["sessions"][0]["label"]')" == lysten-hq && "$(rx block ls -s "$OSID" --json | jq1 'len(d["blocks"])')" == 3 ]]; then echo 0; else echo 1; fi)" "$(labels "$OSID")"
     rx session rename "$OSID" my-orchestrator >/dev/null 2>&1
     check "adopt: session label untouched" "$(if [[ "$(rx ls --json | jq1 'd["sessions"][0]["label"]')" == my-orchestrator ]]; then echo 0; else echo 1; fi)"
+    # A real Rex pane has REX_BLOCK and (on the installed build) no REX_SESSION: adopt finds
+    # the session that holds the pane.
+    OUT="$(env -u REX_SESSION REX_BLOCK="$OBID" "$HQ" open --adopt 2>&1)"; RC=$?
+    check "adopt with REX_BLOCK only: finds the pane's session, creates nothing" "$(if [[ $RC -eq 0 ]] && has "$OUT" "$OSID" && [[ "$(nsess)" == 1 && "$(rx block ls -s "$OSID" --json | jq1 'len(d["blocks"])')" == 3 ]]; then echo 0; else echo 1; fi)" "$OUT"
     export HQ_REX_CLIENT=fake-app
     OUT="$("$HQ" home 2>&1)"; RC=$?; check "home: asks the app for exactly the HQ session" "$(if [[ $RC -eq 0 ]] && grep -q -- "-C fake-app do session.select session_id=$OSID window_id=window:" "$SELECT_LOG"; then echo 0; else echo 1; fi)" "$OUT $(cat "$SELECT_LOG")"
     LUA="$(rx "do" "$KIT/hq/init.lua" --action lysten_hq_home --json 2>&1)"
