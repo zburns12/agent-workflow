@@ -127,8 +127,8 @@
 #   "proven" by shape alone: without a record nothing is ever closed.
 #
 # Environment:
-#   FLEET_REX_BIN              rex CLI (default: `rex` on PATH, else the Rex
-#                              Beta.app bundle path; rex_resolve_bin)
+#   FLEET_REX_BIN              rex CLI (default: `rex` on PATH, else the CLI
+#                              the Rex app installed; rex_resolve_bin)
 #   FLEET_REX_SERVER           unix:// address of a non-default server (tests,
 #                              development). Unset = the local Rex server. A
 #                              host label or a network address is refused:
@@ -240,7 +240,7 @@ if ! REX_BIN="$(rex_resolve_bin)"; then
     if [[ -n "${FLEET_REX_BIN:-}" ]]; then
         echo "error: FLEET_REX_BIN='$FLEET_REX_BIN' is not an executable rex CLI" >&2
     else
-        echo "error: rex CLI not found: not on PATH and not at '${FLEET_REX_APP_BIN:-$REX_APP_BIN_DEFAULT}'. Install Rex Beta.app (last verified with rex ${REX_VERIFIED_VERSION}; see computers.md), or set FLEET_REX_BIN." >&2
+        echo "error: rex CLI not found: not on PATH and not at any of: $(rex_app_bin_candidates | tr '\n' ';'). Install the Rex app (last verified with rex ${REX_VERIFIED_VERSION}; see computers.md), or set FLEET_REX_BIN." >&2
     fi
     exit 1
 fi

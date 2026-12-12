@@ -736,6 +736,19 @@ def event(L, client, slug, act, who, command, old, new, detail):
 # ── rex liveness (read-only) ────────────────────────────────────────────────
 REX_APP_BIN_DEFAULT = "/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
 
+def rex_app_bin_candidates():
+    """The same list, in the same order, as drivers/_contract.sh rex_app_bin_candidates."""
+    one = os.environ.get("FLEET_REX_APP_BIN", "")
+    if one:
+        return [one]
+    out = []
+    home = os.environ.get("HOME", "")
+    if home:
+        out.append(home + "/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")
+    out.append("/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex")
+    out.append(REX_APP_BIN_DEFAULT)
+    return out
+
 def rex_bin():
     b = os.environ.get("FLEET_REX_BIN", "")
     if b:
@@ -743,8 +756,10 @@ def rex_bin():
     w = shutil.which("rex")
     if w:
         return w
-    b = os.environ.get("FLEET_REX_APP_BIN", "") or REX_APP_BIN_DEFAULT
-    return b if os.path.isfile(b) and os.access(b, os.X_OK) else None
+    for b in rex_app_bin_candidates():
+        if os.path.isfile(b) and os.access(b, os.X_OK):
+            return b
+    return None
 
 def owner_liveness(owner):
     """('live'|'gone'|'unknown', why)."""
