@@ -29,3 +29,7 @@ archive/bb/import-onboarding-checklist/scratch/seed_items.sql
 # Orchestrator runtime state (worker completion markers, staged specs).
 orchestrator/inbox/
 orchestrator/specs/
+
+# Python bytecode (a self-test import once got one committed under hq/, LYS-805)
+__pycache__/
+*.pyc

@@ -391,7 +391,7 @@ REAL="${HQ_TEST_REX_BIN:-}"
 if [[ -z "$REAL" ]]; then
     # the kit's own rule (rex on PATH, else the CLI a Rex app installed), so the Rex part
     # runs wherever HQ itself would find a CLI
-    REAL="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import hq_rex; print(hq_rex.resolve_bin())' "$KIT/hq" 2>/dev/null || true)"
+    REAL="$(python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import hq_rex; print(hq_rex.resolve_bin())' "$KIT/hq" 2>/dev/null || true)"
 fi
 SOCK="$T/rex/s.sock"; ADDR="unix://$SOCK"
 if [[ -n "$REAL" && -x "$REAL" ]]; then
