@@ -429,6 +429,14 @@ EOF
     # own state queries (hq_status.driver_env), as on a Mac with no `rex` on PATH.
 
     OUT="$("$HQ" home 2>&1)"; RC=$?; check "home with no HQ open: error, exit 1" "$(if [[ $RC -eq 1 ]] && has "$OUT" "not open"; then echo 0; else echo 1; fi)" "$OUT"
+    check "home with no HQ open created nothing" "$(if [[ "$(rx ls --json | jq1 'len(d["sessions"])')" == 0 ]]; then echo 0; else echo 1; fi)"
+    # home --open (what the Return to HQ action runs): opens HQ when it is not open, once.
+    OUT="$("$HQ" home --open --no-app --json 2>&1)"; RC=$?
+    NSID="$(printf '%s' "$OUT" | jq1 'd["session_id"]' 2>/dev/null)"
+    check "home --open with no HQ open: opens it (one session, three panes) and returns it" "$(if [[ $RC -eq 0 && "$(printf '%s' "$OUT" | jq1 'd["ok"], d["opened"]')" == "(True, True)" && "$(rx ls --json | jq1 'len(d["sessions"])')" == 1 && "$(rx block ls -s "$NSID" --json | jq1 'len(d["blocks"])')" == 3 ]]; then echo 0; else echo 1; fi)" "$OUT"
+    OUT="$("$HQ" home --open --no-app --json 2>&1)"; RC=$?
+    check "home --open with HQ open: the same session, nothing created" "$(if [[ $RC -eq 0 && "$(printf '%s' "$OUT" | jq1 'd["session_id"], d["opened"]')" == "('$NSID', False)" && "$(rx ls --json | jq1 'len(d["sessions"])')" == 1 && "$(rx block ls -s "$NSID" --json | jq1 'len(d["blocks"])')" == 3 ]]; then echo 0; else echo 1; fi)" "$OUT"
+    rx kill "$NSID" >/dev/null 2>&1
 
     # --adopt: an existing "orchestrator" session is extended, never duplicated.
     ORCH="$(rx new my-orchestrator -c "$T" --json -- sh -c 'echo ORCH-RUNNING; exec sleep 600')"

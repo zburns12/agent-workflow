@@ -27,7 +27,7 @@ import hq_rex      # noqa: E402
 import hq_status   # noqa: E402
 import hq_view     # noqa: E402
 
-USAGE = "usage: hq.sh open [--adopt] | monitor [--once] | pick [--json] | goto [--json] [--no-app] <client/slug> | home [--monitor] [--json] [--no-app] | status [--json] | doctor"
+USAGE = "usage: hq.sh open [--adopt] | monitor [--once] | pick [--json] | goto [--json] [--no-app] <client/slug> | home [--open] [--monitor] [--json] [--no-app] | status [--json] | doctor"
 
 
 def cmd_status(args):
@@ -101,7 +101,8 @@ def cmd_goto(args):
 
 def cmd_home(args):
     try:
-        went = hq_rex.go_home(app="--no-app" not in args, monitor="--monitor" in args)
+        went = hq_rex.go_home(app="--no-app" not in args, monitor="--monitor" in args,
+                              open_kit=hq_status.kit_root() if "--open" in args else None)
     except hq_rex.RexError as e:
         if "--json" not in args:
             raise
@@ -110,7 +111,7 @@ def cmd_home(args):
     if "--json" in args:
         emit("home", dict(went, ok=True))
     else:
-        print("HQ %s: %s" % (went["session_id"], went["how"]))
+        print("HQ %s%s: %s" % (went["session_id"], " (opened: it was not open)" if went["opened"] else "", went["how"]))
     return 0
 
 
@@ -164,7 +165,7 @@ def main(argv):
             return cmd_pick_json()
         if cmd == "goto":
             return cmd_goto(args)
-        if cmd == "home" and not set(args) - {"--json", "--no-app", "--monitor"}:
+        if cmd == "home" and not set(args) - {"--json", "--no-app", "--monitor", "--open"}:
             return cmd_home(args)
         if cmd == "open" and args in ([], ["--adopt"]):
             for line in hq_rex.open_hq(hq_status.kit_root(), adopt=bool(args)):

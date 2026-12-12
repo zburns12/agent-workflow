@@ -9,7 +9,7 @@
 #   hq.sh monitor [--once]  live fleet monitor
 #   hq.sh pick              choose a worker, focus its existing session
 #   hq.sh goto <task>       the same, by client/slug
-#   hq.sh home              return to the HQ session
+#   hq.sh home [--open]     return to the HQ session (--open: open it first if it is not)
 #   hq.sh status [--json]   one read-only snapshot
 #   hq.sh doctor            read-only dependency check
 

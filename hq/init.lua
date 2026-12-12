@@ -13,9 +13,11 @@
 --                    (rex.ui.pick), attention-first; choosing a row focuses
 --                    that worker's existing session and pane
 --
--- Both only navigate. The list and every check come from bin/hq.sh (the same
--- read-only adapter the monitor uses); nothing here dispatches, prompts,
--- kills or writes. When the palette cannot show a list (an older app, no app,
+-- Both only navigate, with one exception: lysten_hq_home opens HQ when it is
+-- not open (bin/hq.sh home --open: the layout of bin/hq.sh open, a plain shell
+-- and the monitor — no orchestrator is started). The list and every check come
+-- from bin/hq.sh (the same read-only adapter the monitor uses); nothing here
+-- dispatches, prompts, kills or writes. When the palette cannot show a list (an older app, no app,
 -- `rex do` from a shell) lysten_hq_pick falls back to the terminal picker:
 -- it shows HQ with focus on the monitor pane, where one key picks a worker.
 --
@@ -77,20 +79,23 @@ end
 
 -- Find HQ (by its pane labels, through bin/hq.sh — an action can only call
 -- into its own session, so the search is the CLI's) and show it. monitor =
--- true also focuses the monitor pane: that is the terminal picker.
-local function go_home(monitor)
+-- true also focuses the monitor pane: that is the terminal picker. open =
+-- true opens HQ first when it is not open (creating can wait on the open
+-- lock, hence the longer limit).
+local function go_home(monitor, open)
   local args = { "home", "--json", "--no-app" }
   if monitor then args[#args + 1] = "--monitor" end
-  local at, err = hq(args, 12)
+  if open then args[#args + 1] = "--open" end
+  local at, err = hq(args, open and 45 or 12)
   if not at then error("Lysten HQ: " .. err, 0) end
   if not at.ok then error("Lysten HQ: " .. tostring(at.error), 0) end
   local ok, qerr = select_session(at.session_id, at.window_id)
   return { session_id = at.session_id, window_id = at.window_id, monitor_id = at.monitor_id,
-           shown = ok, error = qerr }
+           opened = at.opened, shown = ok, error = qerr }
 end
 
 local function terminal_pick(reason)
-  local res = go_home(true)
+  local res = go_home(true, false)
   res.picker = "terminal"
   res.fallback = reason
   return res
@@ -101,8 +106,9 @@ rex.action({
   title = "Lysten HQ: Return to HQ",
   category = "Lysten HQ",
   keywords = "fleet home orchestrator",
+  description = "Show the HQ session; open it first if it is not open.",
   run = function()
-    return go_home(false)
+    return go_home(false, true)
   end,
 })
 

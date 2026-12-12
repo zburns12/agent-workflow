@@ -36,6 +36,7 @@ bin/hq.sh open           # anywhere else: a new session `lysten-hq`; the left
                          # pane is a plain shell in orchestrator/ — start the
                          # orchestrator there yourself
 bin/hq.sh home           # show the HQ session in the Rex app
+bin/hq.sh home --open    # the same, opening HQ first if it is not open
 bin/hq.sh pick           # one read, press a row's key, jump to that worker
 bin/hq.sh goto fleet/x   # the same, by task name
 bin/hq.sh status         # one snapshot as a table;  --json for the data
@@ -141,7 +142,7 @@ that used ctrl+shift+h / j in a pane no longer gets them.
 
 | Action | Palette title | What it does |
 | --- | --- | --- |
-| `lysten_hq_home` | Lysten HQ: Return to HQ | shows the HQ session |
+| `lysten_hq_home` | Lysten HQ: Return to HQ | shows the HQ session; when HQ is not open it opens it first (`home --open`, the layout of `bin/hq.sh open`) |
 | `lysten_hq_pick` | Lysten HQ: Pick a Worker… | native list (`rex.ui.pick`), attention-first; the choice is checked by `bin/hq.sh goto` (still in the ledger, exact session and pane still exist), its pane is focused, then the app shows that session |
 | `lysten_hq_pick terminal=true` | — (bind or `rex do`) | the terminal picker: HQ with focus on the monitor pane |
 | `lysten_hq_pick task=client/slug` | — | go straight to that task, no list |
@@ -287,7 +288,7 @@ kit scripts, and a private `rex server run` (own socket and state directory,
 `bin/hq.sh`.
 
 **Passed on macOS** (Darwin 27, bash 3.2.57, Python 3.15, Rex
-1.0.2-preview.2, server API revision 37) — 108 checks, 0 failed, 0 skipped.
+1.0.2-preview.2, server API revision 37) — 111 checks, 0 failed, 0 skipped.
 The NUC prototype's 71 checks passed unchanged on this Mac before anything
 was edited; on Linux (Debian 13, API revision 14) only those 71 have been run.
 
@@ -352,8 +353,9 @@ ledger; the real ledger, the orchestrator and its workers were not touched):
 - `bin/hq.sh open` twice on the real server: one `lysten-hq` session, three
   panes, the monitor drawing the scratch fleet; rex workers read `working`
   with `FLEET_REX_BIN` unset (HQ's own setting, below);
-- `lysten_hq_home` with HQ closed fails with "not open"; with HQ open it
-  returns the HQ session; `lysten_hq_pick task=…` returns the exact session,
+- `lysten_hq_home` with HQ open returns the HQ session (with HQ closed it
+  opens it first — added after these live checks, covered by the selftest
+  on a private server); `lysten_hq_pick task=…` returns the exact session,
   window and block and focuses the pane;
 - **Remote Control is off in the app**, so every session switch asked from a
   shell is refused, with Rex's own sentence: `bin/hq.sh goto` / `home`, and

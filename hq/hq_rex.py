@@ -317,12 +317,19 @@ def the_hq(rex):
     return found[0]
 
 
-def go_home(app=True, monitor=False):
-    """Show the HQ session. Returns session_id, window_id, monitor_id, how.
+def go_home(app=True, monitor=False, open_kit=None):
+    """Show the HQ session. Returns session_id, window_id, monitor_id, how, opened.
 
     monitor=True also puts the session's focus on the monitor pane (the terminal
-    picker). app=False leaves the app step to the caller (the native Rex action)."""
+    picker). app=False leaves the app step to the caller (the native Rex action).
+    open_kit (the kit root; `home --open`) opens HQ first when no session holds an
+    HQ pane: the same open_hq as `hq.sh open`, under the same lock, so two presses
+    of the key still make one session. An HQ that exists is never touched by it."""
     rex = Rex()
+    opened = False
+    if open_kit and not find_hq(rex):
+        open_hq(open_kit)
+        opened = True
     sid, mine = the_hq(rex)
     mon = mine.get(L_MONITOR)
     win = (mon or {}).get("window_id") or next((b["window_id"] for b in mine.values() if b["window_id"]), None)
@@ -332,7 +339,8 @@ def go_home(app=True, monitor=False):
                            "Run bin/hq.sh open to put it back. Nothing was changed." % sid)
         rex.focus_block(sid, mon["block_id"])
     how = rex.show(sid, win) if app else "the app step is the caller's"
-    return {"session_id": sid, "window_id": win or "", "monitor_id": mon["block_id"] if mon else "", "how": how}
+    return {"session_id": sid, "window_id": win or "", "monitor_id": mon["block_id"] if mon else "", "how": how,
+            "opened": opened}
 
 
 PASS_ENV = ("FLEET_TASK_DIR", "FLEET_INBOX", "FLEET_REX_BIN", "FLEET_REX_SERVER", "FLEET_REX_STATE_DIR",
