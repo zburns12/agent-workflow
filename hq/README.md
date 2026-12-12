@@ -1,10 +1,10 @@
 # Lysten HQ — Rex command center (R1)
 
-LYS-804 (parent), LYS-805 (this release). **Status: prototype. Built on the
-Debian NUC, continued on the Mac (2026-12-11) while Phase C was still in
-progress. Self-tested on both; not accepted. LYS-805 stays blocked on Phase C
-(LYS-795): the live checks, the rebase and the Rex config line below are
-still open.**
+LYS-804 (parent), LYS-805 (this release). **Status: integrated on
+2026-12-11 after Phase C was accepted: rebased on `main` (with LYS-816),
+gates and the independent audit run on the result, live acceptance run
+against the real Rex app (see "Live acceptance" below). What is left after
+the merge is the config path, listed under "After the merge".**
 
 HQ is a presentation and navigation layer over the existing fleet:
 
@@ -109,12 +109,10 @@ library only) and the Rex CLI the fleet driver already uses.
 ### Rex config (applied 2026-12-11, with Zach's approval)
 
 This Mac had no Rex config (`rex config check`: `exists: no`), so nothing was
-overwritten. `~/.config/rex/init.lua` is now:
+overwritten. `~/.config/rex/init.lua` in its final form:
 
 ```lua
--- scratch ledger for the visual trial; delete this line to read the real ledger
-LYSTEN_HQ_ENV = { FLEET_TASK_DIR = "…", FLEET_INBOX = "…", FLEET_MOCK_DIR = "…" }
-dofile(os.getenv("HOME") .. "/code/agent-workflow-hq/hq/init.lua")
+dofile(os.getenv("HOME") .. "/code/agent-workflow/hq/init.lua")
 rex.bind("ctrl+shift+h", "lysten_hq_home")
 rex.bind("ctrl+shift+j", "lysten_hq_pick")
 ```
@@ -125,13 +123,13 @@ with no problem; neither key is a Rex for Mac default or was bound in the
 config layer. They are now taken before the terminal sees them, so a program
 that used ctrl+shift+h / j in a pane no longer gets them.
 
-- **Path.** It points at this worktree until LYS-805 merges; change it to the
-  main checkout then. `LYSTEN_HQ_KIT=/abs/path` in the Rex server's
-  environment overrides where the actions look for `bin/hq.sh`.
-- **`LYSTEN_HQ_ENV`** is optional: a table of environment variables for the
-  actions' `bin/hq.sh`. It is set here only so the palette list shows the
-  scratch test ledger instead of the real one while Phase C runs. Final form:
-  the last three lines only.
+- **Path.** The kit's main checkout. (During development it pointed at the
+  `agent-workflow-hq` worktree.) `LYSTEN_HQ_KIT=/abs/path` in the Rex
+  server's environment overrides where the actions look for `bin/hq.sh`.
+- **`LYSTEN_HQ_ENV`** is optional and for tests only: a global table of
+  environment variables for the actions' `bin/hq.sh`, set before the
+  `dofile` line (the visual trial used it to show a scratch ledger). The
+  operational config does not set it, so HQ reads the real fleet ledger.
 - **Rollback.** `rm ~/.config/rex/init.lua && rex config reload` (there was
   no file before; `rmdir ~/.config/rex` too if you like). To keep the file
   and drop HQ, delete its lines and reload. A failed reload keeps the
@@ -159,7 +157,7 @@ sentence; nothing is ever started.
 | --- | --- | --- |
 | `HQ_INTERVAL` | 15 | seconds between monitor refreshes, 5–600 |
 | `HQ_STATE_TIMEOUT` | 5 | deadline of one worker state query, 1–60 s |
-| `HQ_REX_BIN` | `FLEET_REX_BIN`, else `rex` on PATH, else the `Rex.app` / `Rex Beta.app` bundle | the Rex CLI HQ runs |
+| `HQ_REX_BIN` | the kit's rule: `FLEET_REX_BIN`, else `rex` on PATH, else the CLI a Rex app installed (the per-user server install, `Rex.app`, `Rex Beta.app`) | the Rex CLI HQ runs |
 | `HQ_REX_SERVER` | `FLEET_REX_SERVER`, else the local server | a `unix://` socket only |
 | `HQ_REX_CLIENT` | the only connected app | which Rex app to switch; `none` skips the app step |
 | `HQ_SHOW_RESTRICTED` | unset | `1` shows restricted task slugs |
@@ -195,10 +193,12 @@ and never opens or removes one.
 
 ### Rex mechanisms used
 
-Verified on the NUC (Linux, server API revision 14) and on this Mac (Rex
-1.0.2-preview.2 CLI and server, API revision 37; the connected app reports
-1.0.1-preview.2). "Private server" = `hq/selftest.sh`; "app" = needs the real
-Rex app and was **not** run.
+Verified on the NUC (Linux, server API revision 14) and on this Mac. The Mac's
+running server and the `rex` a Rex terminal has on PATH are 0.1.0-preview.25,
+API revision 24 (the per-user server install); the CLI inside `Rex.app` is
+1.0.2-preview.2, API revision 37; the connected app reports 1.0.1-preview.2.
+"Private server" = `hq/selftest.sh`; "app" = needs the real Rex app (see
+"Live acceptance" for what was run there).
 
 | Need | Mechanism | Verified |
 | --- | --- | --- |
@@ -283,12 +283,13 @@ the `dofile` line from your Rex config and reload. Deleting `hq/` and
 
 `hq/selftest.sh` — synthetic only: a throwaway ledger, the mock driver, stub
 kit scripts, and a private `rex server run` (own socket and state directory,
-`--restore=false`) that it starts and stops. It is not wired into `gates.sh`
-(left untouched while Phase C is in flight); `gates.sh` does syntax-check
-`bin/hq.sh`.
+`--restore=false`) that it starts and stops. `gates.sh` runs it (and compiles
+`hq/*.py`) after the fleet self-test; its Rex part is skipped, and says so,
+on a machine where the kit finds no Rex CLI.
 
 **Passed on macOS** (Darwin 27, bash 3.2.57, Python 3.15, Rex
-1.0.2-preview.2, server API revision 37) — 111 checks, 0 failed, 0 skipped.
+0.1.0-preview.25, API revision 24) — 112 checks, 0 failed, 0 skipped, with
+`rex` on PATH and without it.
 The NUC prototype's 71 checks passed unchanged on this Mac before anything
 was edited; on Linux (Debian 13, API revision 14) only those 71 have been run.
 
@@ -332,92 +333,23 @@ given a test before the next pass; none is open. The verdicts:
 | 16 | **pass** / low | no findings, on commit `db09eb9` |
 | 17 | concerns / low | after the visual trial's picker change (a row with no Rex session asks again): the reopened list dropped the adapter's warning |
 | 18 | concerns / low | the monitor's key drain could cut an escape sequence in two at a redraw |
-| 19 | **pass** / low | no findings, on commit `9000cfe` (the code as it stands; only this README changed after it) |
+| 19 | **pass** / low | no findings, on commit `9000cfe` |
+| 20 | fail / medium | at integration, after the rebase, `home --open` and the shared Rex CLI rule: `open --adopt` refused a real Rex pane, which has `REX_BLOCK` and no `REX_SESSION` (the live adoption had hit the same thing minutes earlier) |
+| 21 | concerns / low | the self-test looked for the Rex CLI by its own older list and would skip its Rex part where the kit's rule finds one |
+AUDIT_FINAL_ROW
 
-The final pass is clean. It reviewed the code by reading and in-memory
-probes; it did not run `hq/selftest.sh` or the Rex app (those are the 107
-checks above and the app list below).
+The passes review the code by reading and in-memory probes; they do not run
+`hq/selftest.sh` or the Rex app (those are the checks above and the live
+acceptance below).
 
-Audit trail: every pass's decision line is in
-`~/.local/state/lysten-hq/audit/decisions.log`, with `passN/verdict.json` and
-`codex.log` beside it and the context given to the reviewer in
-`context-latest.md`. They were deliberately not appended to the shared
-`~/.local/state/fleet-routing/decisions.log` while Phase C runs (integration
-step 3a).
+Audit trail: passes 1–19 wrote their decision lines to
+`~/.local/state/lysten-hq/audit/decisions.log` (with `passN/verdict.json` and
+`codex.log` beside it), kept out of the shared log while Phase C's acceptance
+was reading it. Passes 20 onwards wrote to the shared
+`~/.local/state/fleet-routing/decisions.log` in the normal way; the earlier
+lines stay where they are, and the pull request names both places.
 
-**Run against the real Rex app** (2026-12-11; isolated sessions only — an HQ
-session `lysten-hq` and two `hq-test-*` sessions running `sleep`, a scratch
-ledger; the real ledger, the orchestrator and its workers were not touched):
-
-- config loaded: both actions listed by `rex actions`, both keys in `rex keymap`;
-- `bin/hq.sh open` twice on the real server: one `lysten-hq` session, three
-  panes, the monitor drawing the scratch fleet; rex workers read `working`
-  with `FLEET_REX_BIN` unset (HQ's own setting, below);
-- `lysten_hq_home` with HQ open returns the HQ session (with HQ closed it
-  opens it first — added after these live checks, covered by the selftest
-  on a private server); `lysten_hq_pick task=…` returns the exact session,
-  window and block and focuses the pane;
-- **Remote Control is off in the app**, so every session switch asked from a
-  shell is refused, with Rex's own sentence: `bin/hq.sh goto` / `home`, and
-  the actions when run with `rex -C … do`. HQ reports it and changes nothing;
-- `rex do lysten_hq_pick` (no `task`) did not return within 12 s and Rex said
-  it "may be waiting for someone to answer a prompt in a Rex app" — i.e. the
-  app (1.0.1-preview.2) took the `rex.ui.pick` prompt instead of answering
-  `unsupported`. Nobody was at the keyboard to see or answer it.
-
-**Still needs a person at the Rex app** (not verified):
-
-1. Open the palette, **Lysten HQ: Pick a Worker…** (or ctrl+shift+j): the list
-   on screen — titles, second line, state at the right, filter.
-2. Choose two workers from the list and **Return to HQ** (ctrl+shift+h): the
-   app shows the exact session and pane each time. Expected to work with
-   Remote Control off, because the app itself runs the action — unverified.
-3. If you want `bin/hq.sh goto` / `home` and the monitor's row keys to switch
-   the app too, turn on Remote Control (Settings, General). HQ never changes
-   that setting. With it off, the monitor's keys still focus the right pane
-   server-side and say the app did not switch.
-4. `open --adopt` from the real orchestrator pane, twice: one orchestrator, no
-   duplicate, pane sizes acceptable (ratios 45 / 38 are a first guess).
-5. Monitor against the real ledger with two scratch tasks in different states;
-   compare with `fleet-task.sh list` and `fleet-ctl.sh state`.
-6. A background `bin/launch-worker.sh` dispatch while looking at HQ: the app
-   must not switch sessions.
-7. Rendering in the Rex terminal: colors, alternate screen, narrow pane.
-
-Items 2–6 are LYS-805's live acceptance list; fixtures above are not a
-substitute for it.
-
-## Integration requirements (after Phase C)
-
-1. Rebase on `main` (this branch is on `06c3d28`; `main` has since taken
-   LYS-796 and more), then re-check every assumption below against the merged
-   `fleet-task.sh`, `fleet-ctl.sh`, `drivers/rex.sh` and `fleet-watch.sh`, and
-   run `hq/selftest.sh` again — its fixtures call the real `fleet-task.sh`
-   (`claim`, `launched`, `phase`, `evidence`), so a changed command line or a
-   new required flag shows there first.
-2. **The Rex CLI on this Mac.** `rex` is not on PATH and the app is
-   `/Applications/Rex.app`, not `Rex Beta.app`; `drivers/rex.sh` (which HQ's
-   WORKER column goes through) looks for neither. For now HQ scopes the fix
-   to itself: when `FLEET_REX_BIN` is unset, HQ's own `fleet-ctl.sh state`
-   calls get `FLEET_REX_BIN=<the CLI HQ resolved>` in their environment
-   (`hq_status.driver_env`). Nothing is exported, the driver is unchanged and
-   an explicit `FLEET_REX_BIN` wins. Decide after Phase C whether the driver
-   should learn the `Rex.app` path, then drop this.
-3. Rex config: change the `dofile` path to the main checkout, remove the
-   `LYSTEN_HQ_ENV` line, reload. Close the test sessions (`hq-test-one`,
-   `hq-test-two`, and `lysten-hq` if you want a fresh one).
-3a. **Audit trail.** Both Codex passes wrote their decision lines to
-   `~/.local/state/lysten-hq/audit/decisions.log` (with `pass1/`, `pass2/`
-   verdicts and logs beside it), not to the shared
-   `~/.local/state/fleet-routing/decisions.log`, so nothing was appended to a
-   file Phase C's acceptance may be reading. At integration, append those
-   `audit` lines to the shared log (they are in its 14-field format) or
-   re-run the audit normally, and note which.
-4. Adopt the real orchestrator (`bin/hq.sh open --adopt` in its pane) only
-   after LYS-795; until then use `bin/hq.sh open` (its own session) if at all.
-5. Wire `hq/selftest.sh` into `gates.sh` or leave it manual — undecided;
-   `gates.sh` is untouched (it syntax-checks `bin/hq.sh` only).
-6. Live acceptance list above, then the PR. Human merge.
+LIVE_SECTION
 
 ### Echo command center
 
@@ -431,11 +363,12 @@ Custom UI, Lua API) and were checked against the installed build. If the Echo
 configuration lives on another machine or account, point at it and the
 comparison can still be done — UI structure only.
 
-## Assumptions about Phase C to re-check after it merges
+## Assumptions about the kit, re-checked on 2026-12-11
 
-Written against `main` at `06c3d28`; not re-validated against the merged
-Phase C code (deliberately — that is step 1 above). Each is something HQ
-parses or relies on:
+Written against `main` at `06c3d28`, re-checked after the rebase on `372ac6a`
+(Phase C and LYS-816 merged) by reading the merged scripts and by the
+self-test, whose fixtures call the real `fleet-task.sh`. All eight hold. Each
+is something HQ parses or relies on:
 
 1. `fleet-task.sh list` prints a `#` header and tab-separated
    `task issue phase delivery owner handle`; it needs no `FLEET_ACTOR_KIND`
@@ -443,8 +376,8 @@ parses or relies on:
 2. `fleet-task.sh show` prints `key=value` lines including `class tier harness
    provider model created updated pr retry`; times are `YYYY-MM-DDTHH:MM:SSZ`.
 3. Phases are the seven in `hq_status.PHASES`, deliveries the four in
-   `DELIVERIES`; a new value shows that row as `unknown` under NEEDS
-   ATTENTION until the lists are updated (and REVIEW cannot be derived for it).
+   `DELIVERIES` (identical tuples in `fleet-task.sh`); a new value shows that
+   row as `unknown` under NEEDS ATTENTION until the lists are updated.
 4. Lock notes arrive on stderr as `note: <task> lock: <text>` with `LEFTOVER` /
    `UNKNOWN` prefixes.
 5. `fleet-ctl.sh state` prints one of working / blocked / done / dead, exit 3
@@ -452,6 +385,5 @@ parses or relies on:
 6. Rex handles are `rex:<session-uuid>/<block-uuid>/<pid>[@unix://socket]`.
 7. The inbox default path and marker names match `fleet-watch.sh`.
 8. The ledger is local to the orchestrator's machine and lists only **open**
-   tasks. If Phase C adds cross-machine ownership or identities (LYS-796), the
-   OWNER data HQ carries (not displayed) and the "same machine" limit need a
-   second look.
+   tasks. LYS-796 added identities, not cross-machine ownership; the owner
+   field is still a Rex block id that HQ carries and does not display.
