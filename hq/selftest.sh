@@ -391,7 +391,7 @@ REAL="${HQ_TEST_REX_BIN:-}"
 if [[ -z "$REAL" ]]; then
     # the kit's own rule (rex on PATH, else the CLI a Rex app installed), so the Rex part
     # runs wherever HQ itself would find a CLI
-    REAL="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import hq_rex; print(hq_rex.resolve_bin())' "$KIT/hq" 2>/dev/null || true)"
+    REAL="$(python3 -B -c 'import sys; sys.path.insert(0, sys.argv[1]); import hq_rex; print(hq_rex.resolve_bin())' "$KIT/hq" 2>/dev/null || true)"
 fi
 SOCK="$T/rex/s.sock"; ADDR="unix://$SOCK"
 if [[ -n "$REAL" && -x "$REAL" ]]; then
@@ -610,6 +610,23 @@ return { asked = n, second = titles[2], task = res and res.task, block_id = res 
 LUAEOF
     LUA="$(rx "do" "$T/pickloop.lua" --json 2>&1)"
     check "palette loop: a row with no Rex session asks again (naming it, keeping the adapter's warning), then goes to the worker chosen next" "$(if [[ "$(printf '%s' "$LUA" | jq1 'd["asked"], d["second"], d["task"], d["block_id"]' 2>&1)" == "(2, 'fleet/b-working has no Rex session to go to. Pick another, or Esc [first 200 of 201 shown]', 'fleet/w-one', '$B1')" ]]; then echo 0; else echo 1; fi)" "$LUA"
+    cat > "$T/pickempty.lua" <<LUAEOF
+local acts, n, title, ids = {}, 0, nil, nil
+local real_exec = rex.exec
+rex.action = function(t) acts[t.name] = t end
+rex.exec = function(argv, o)
+  if argv[#argv - 1] == "pick" then
+    return { code = 0, stdout = '{"hq": "pick", "ok": true, "error": "", "note": "", "title": "x", "items": []}' }
+  end
+  return real_exec(argv, o)
+end
+rex.ui = { pick = function(o) n = n + 1; title = o.title; ids = #o.items; return "none" end }
+dofile("$KIT/hq/init.lua")
+local ok, res = pcall(acts.lysten_hq_pick.run, {}, {})
+return { ok = ok, asked = n, title = title, rows = ids, tasks = type(res) == "table" and res.tasks, task = type(res) == "table" and res.task }
+LUAEOF
+    LUA="$(rx "do" "$T/pickempty.lua" --json 2>&1)"
+    check "palette with an empty ledger: one notice row, no error, choosing it goes nowhere" "$(if [[ "$(printf '%s' "$LUA" | jq1 'd["ok"], d["asked"], d["title"], d["rows"], d["tasks"], d.get("task")' 2>&1)" == "(True, 1, 'Lysten HQ: no open tasks', 1, 0, None)" ]]; then echo 0; else echo 1; fi)" "$LUA"
     check "the native action asked the app nothing through the CLI and created no session" "$(if [[ "$(grep -c 'session.select' "$SELECT_LOG")" == "$NSEL" && "$(nsess)" == "$N0" ]]; then echo 0; else echo 1; fi)" "$(cat "$SELECT_LOG")"
     OUT="$("$HQ" home 2>&1)"; RC=$?; check "home: back to the HQ session" "$(if [[ $RC -eq 0 ]] && tail -1 "$SELECT_LOG" | grep -q -- "session_id=$HSID "; then echo 0; else echo 1; fi)" "$OUT"
     check "navigation created no session and changed no ledger byte" "$(if [[ "$(nsess)" == "$N0" && "$(tree_sum "$FLEET_TASK_DIR")" == "$LB" ]]; then echo 0; else echo 1; fi)"
