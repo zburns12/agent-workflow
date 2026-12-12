@@ -349,9 +349,43 @@ was reading it. Passes 20 onwards wrote to the shared
 `~/.local/state/fleet-routing/decisions.log` in the normal way; the earlier
 lines stay where they are, and the pull request names both places.
 
-LIVE_SECTION
+## Live acceptance (2026-12-11, the real Rex app and the real fleet ledger)
 
-### Echo command center
+Run by the orchestrator in its own Rex pane on this Mac (server
+0.1.0-preview.25, app 1.0.1-preview.2), with two throwaway worker tasks on
+`lystening/fleet-sandbox` (`fleet/hq-scratch-a`, `fleet/hq-scratch-b`; both
+discarded afterwards). Outputs are kept outside the repository in
+`archive/fleet/lys-805-acceptance/`. "Zach" = seen by Zach in the app;
+everything else was read from the server, the ledger and the backend.
+
+| LYS-805 case | Result | How |
+| --- | --- | --- |
+| Open / reopen twice, one orchestrator, no duplicate workers | pass, live | `open --adopt` twice and a plain `open` in the orchestrator's pane: one session, three panes, the orchestrator pane untouched and still focused. The first try failed (no `REX_SESSION` in a real pane) and was fixed, with a test |
+| Two scratch tasks in different states, display against ledger and backend | pass, live | scratch-a `done` with a finished marker shown under REVIEW as `claimed`; scratch-b `working` under WORKING; `fleet-task.sh list` and `fleet-ctl.sh state` said the same. scratch-b stopped by itself a little later (its long wait was refused by its own harness) and then read `done`, which the monitor also showed |
+| Blocked, review-ready, missing, stale | missing: pass, live. The rest: **fixtures only** | live: scratch-b's worker killed, row moved to NEEDS ATTENTION as `dead` / `no live worker`, and `goto` on it errored and started nothing. `blocked`, `ready` (in-review with a PR) and the stale display were not produced live; they are the self-test's fixtures |
+| Select two workers and return to HQ | pass, live (Zach) | ctrl+shift+j list, pick each worker in turn, ctrl+shift+h back: the app showed the right session each time; no session or worker was created (session count unchanged) |
+| Background launch focus | pass, live (Zach) | two `bin/launch-worker.sh` dispatches while Zach looked at HQ: the app stayed on HQ; server side the focused pane was unchanged |
+| Restart the monitor without touching the ledger or running tasks | pass, live | `q` in the monitor, `bin/hq.sh open`: only the monitor pane was recreated, the ledger files' digest was identical before and after, worker states unchanged |
+| No secret, model call, approval or control action | by design and review | the adapter runs three read-only kit commands; the audit passes above looked for the opposite and found none. Not something a live run can prove |
+| Native picker rendering, monitor rendering | pass, live (Zach) | list, second lines and filter looked right; colors and columns in the monitor pane looked right |
+
+Known and accepted: **Remote Control is off in the app**, so a switch asked
+from a shell (`bin/hq.sh goto` / `home`, the monitor's row keys) focuses the
+right pane on the server and says the app did not switch. Zach saw exactly
+that for a row key. The two native actions do switch the app, because the app
+runs them itself. Turning Remote Control on (Settings, General) makes the
+shell paths switch too; HQ never changes that setting.
+
+## After the merge
+
+1. `~/.config/rex/init.lua`: point the `dofile` line at the main checkout
+   (`/code/agent-workflow/hq/init.lua`), `rex config reload`.
+2. Restart the monitor pane from the main checkout (`q`, then
+   `~/code/agent-workflow/bin/hq.sh open --adopt` in the orchestrator pane),
+   so nothing runs from the development worktree, then remove the worktree.
+3. Check both actions and both keys once more against the main checkout.
+
+## Echo command center
 
 LYS-805 asks for the local Echo HQ Rex configuration to be inspected for
 reusable layout / action / picker patterns. **None was found on this Mac**:
