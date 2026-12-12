@@ -8753,6 +8753,414 @@ if [[ -f "$KIT_ROOT/orchestrator/linear-intake.md" ]]; then
 fi
 ok "32l: AGENTS.md (gated intake section, limits, no 'documented, not enforced'), linear-intake.md, the dispatch and spec-writer skills and the Pi system prompt name bin/fleet-intake.sh"
 
+section_time 33
+echo "== 33. close-out fetches lystening/* as the App (LYS-816: bin/closeout.sh with a stub fleet-gh-token.sh and a fake git that maps github.com to a local bare repo; section-29 stub gh, tripwire ssh / credential helper / insteadOf in the main checkout; temp ledger, HOME and TMPDIR, never a real credential or service)" >&2
+# Sandbox kit: closeout.sh with its APP_GIT seam line rewritten to the fake
+# git, the ledger, and a STUB fleet-gh-token.sh (the only helper this kit
+# has: it answers a canary token, never a real one). "GitHub" is the local
+# bare repo $B33/repo33.git; the main checkout's own origin is an ssh URL
+# whose ssh command is a tripwire, so it cannot fetch on its own.
+SB33="$WORK/kit33" T33="$WORK/tools33" R33="$WORK/rec33" B33="$WORK/bare33" H33="$WORK/home33" TK33="$WORK/tasks33"
+WT33="$WORK/wt33" GH33="$WORK/gh33" TMP33="$WORK/tmp33" O33="$WORK/out33" REPO33="$WORK/repo33" HC33="$WORK/hostclone33"
+mkdir -p "$SB33/bin" "$SB33/drivers" "$T33" "$R33" "$B33" "$H33" "$WT33/selftest" "$GH33" "$TMP33" "$O33"
+sed "s|^APP_GIT=/usr/bin/git\$|APP_GIT=$T33/git|" "$KIT_ROOT/bin/closeout.sh" > "$SB33/bin/closeout.sh"
+[[ "$(grep -c "^APP_GIT=$T33/git\$" "$SB33/bin/closeout.sh")" == 1 ]] || fail "33: closeout.sh has no APP_GIT seam line"
+cp "$KIT_ROOT/bin/fleet-task.sh" "$KIT_ROOT/bin/fleet-ctl.sh" "$KIT_ROOT/bin/fleet-agent-identities.txt" "$SB33/bin/"
+cp "$KIT_ROOT/drivers/_contract.sh" "$KIT_ROOT/drivers/mock.sh" "$SB33/drivers/"
+for real in t3code cmux rex; do
+    printf '#!/usr/bin/env bash\necho "SELFTEST TRIPWIRE: drivers/%s.sh (section 33)" >&2\ntouch "%s/TRIPPED"\nexit 99\n' \
+        "$real" "$WORK" > "$SB33/drivers/$real.sh"
+done
+GHT33="ghs_CANARY33.$$-app-tok_x"
+REALGIT33="$(command -v git)"
+# The stub helper: `--git-credential get` answers the canary for https +
+# github.com + a path lystening/<1-100 of [A-Za-z0-9._-]> (".git" included), as
+# the real one does; mode files in rec33:
+# helper-fail (a fleet-gh-token: line, exit 1, nothing on stdout) and
+# helper-wrong (another password). It records each call, never the token.
+cat > "$SB33/bin/fleet-gh-token.sh" <<EOF
+#!/bin/sh
+echo "\$*" >> "$R33/helper-calls"
+[ "\$1" = --git-credential ] || exit 2
+[ "\$2" = get ] || exit 0
+req="\$(cat)"
+if [ -f "$R33/helper-fail" ]; then echo "fleet-gh-token: stub: no installation token" >&2; exit 1; fi
+case "\$req" in *protocol=https*) ;; *) exit 0 ;; esac
+case "\$req" in *host=github.com*) ;; *) exit 0 ;; esac
+# the real helper's path rule: lystening/ + 1-100 of [A-Za-z0-9._-], ".git" included
+printf '%s\n' "\$req" | grep -qxE 'path=lystening/[A-Za-z0-9._-]{1,100}' || exit 0
+echo username=x-access-token
+if [ -f "$R33/helper-wrong" ]; then echo password=ghs_wrong33; else echo "password=$GHT33"; fi
+EOF
+chmod +x "$SB33"/bin/*.sh "$SB33"/drivers/*.sh
+python3 - "$T33/fake.json" "$R33" "$B33" "$REALGIT33" "$GHT33" <<'PY'
+import json, sys
+json.dump(dict(zip(["rec", "bare", "git", "ghtok"], sys.argv[2:6])), open(sys.argv[1], "w"))
+PY
+# Fake git (the APP_GIT seam): records argv and environment; for a fetch it
+# asks the credential helpers on its command line the way git would, in the
+# directory git was pointed at (verdict only, never the token), answers the
+# way git does when that fails, maps https://github.com/lystening/ to the
+# local bare repos (mode file map-to: another bare repo) and refuses to let
+# anything else reach github.com. Mode files: net-down, signal.
+cat > "$T33/git" <<'PYGIT'
+#!/usr/bin/python3 -I
+import json, os, signal, subprocess, sys, time
+C = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fake.json")))
+R, G = C["rec"], C["git"]
+a = sys.argv[1:]
+def rec(name, line):
+    with open(os.path.join(R, name), "a") as fh: fh.write(line + "\n")
+def mode(name):
+    try: return open(os.path.join(R, name)).read().strip()
+    except OSError: return ""
+rec("argv-all", json.dumps(a))
+rec("child-env", json.dumps(dict(os.environ)))
+if a and a[-1] == "version" and mode("old-git"):
+    print("git version 2.45.2"); sys.exit(0)
+if "fetch" in a:
+    i = a.index("fetch")
+    pre, post = a[:i], a[i + 1:]
+    rec("fetch-argv", json.dumps(a))
+    urls = [x for x in post if x.startswith("https://github.com/")]
+    if len(urls) != 1: sys.exit(96)
+    url = urls[0]
+    if mode("signal"):
+        # signal close-out itself (the closeout.sh among our ancestors) mid-fetch
+        pid, top = os.getppid(), None
+        for _ in range(12):
+            out = subprocess.run(["/bin/ps", "-o", "ppid=,args=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
+            if not out: break
+            ppid, _, args = out.partition(" ")
+            if "closeout.sh" in args: top = pid
+            elif top: break
+            pid = int(ppid)
+        if top: os.kill(top, signal.SIGTERM)
+        time.sleep(0.3)
+    if mode("net-down"):
+        sys.stderr.write("fatal: unable to access '%s': Could not resolve host: github.com\n" % url); sys.exit(128)
+    cfg = []
+    for j, x in enumerate(pre):
+        if x in ("-c", "-C"): cfg += [x, pre[j + 1]]
+    # Like a host that also answers anonymously (a public repository): git
+    # asks a helper up front only with http.proactiveAuth; without it the
+    # fetch goes through with no credential at all (and 33a fails).
+    if "http.proactiveAuth=basic" not in pre:
+        rec("git-cred", "not-asked")
+    else:
+        req = "protocol=https\nhost=github.com\n"
+        if "credential.useHttpPath=true" in pre:
+            req += "path=" + url[len("https://github.com/"):] + "\n"
+        if "credential.username=x-access-token" in pre:
+            req += "username=x-access-token\n"
+        p = subprocess.run([G] + cfg + ["credential", "fill"], input=(req + "\n").encode(), capture_output=True)
+        got = dict(l.split("=", 1) for l in p.stdout.decode().splitlines() if "=" in l)
+        if p.returncode != 0:
+            rec("git-cred", "cred-none")
+            sys.stderr.write(p.stderr.decode()); sys.exit(128)
+        ok = got.get("username") == "x-access-token" and got.get("password") == C["ghtok"]
+        rec("git-cred", ("cred-ok" if ok else "cred-bad") + ("+path" if "path=" in req else ""))
+        if not ok:
+            sys.stderr.write("remote: Invalid username or token.\nfatal: Authentication failed for '%s'\n" % url); sys.exit(128)
+    d = pre[pre.index("-C") + 1] if "-C" in pre else "."
+    rec("fetch-dir", d)
+    target = mode("map-to") or url.replace("https://github.com/lystening/", C["bare"] + "/")
+    a = [target if x == url else x for x in a]
+    a = a[:i] + ["-c", "protocol.file.allow=always"] + a[i:]
+    if any("github.com" in x for x in a if not x.startswith("credential.helper")): sys.exit(97)
+    p = subprocess.run([G] + a, capture_output=True)
+    if mode("plant-symref"):
+        # another process of the same user makes origin/main a link to the local main
+        subprocess.run([G, "-C", mode("plant-symref"), "symbolic-ref", "refs/remotes/origin/main", "refs/heads/main"], check=True)
+    sys.stdout.write(p.stdout.decode()); sys.stderr.write(p.stderr.decode()); sys.exit(p.returncode)
+if any("github.com" in x for x in a): sys.exit(97)
+os.execv(G, [G] + a)
+PYGIT
+chmod +x "$T33/git"
+# Tripwires: an ssh command and a credential helper that only record a call.
+printf '#!/bin/sh\necho "ssh $*" >> "%s/trip-ssh"\nexit 1\n' "$R33" > "$T33/trip-ssh"
+printf '#!/bin/sh\necho "cred $*" >> "%s/trip-cred"\nexit 1\n' "$R33" > "$T33/trip-cred"
+chmod +x "$T33/trip-ssh" "$T33/trip-cred"
+# The main checkout (origin: an ssh URL it cannot use) and "GitHub".
+make_scratch_repo "$REPO33"
+git clone -q --bare "$REPO33" "$B33/repo33.git"
+git -C "$REPO33" remote add origin git@github.com:lystening/repo33.git
+git -C "$REPO33" update-ref refs/remotes/origin/main main
+git -C "$REPO33" symbolic-ref refs/remotes/origin/HEAD refs/remotes/origin/main
+git -C "$REPO33" config extensions.worktreeConfig true
+git clone -q "$B33/repo33.git" "$HC33"
+git init -q --bare "$B33/empty33.git"
+OWN33="block:33333333-3333-4333-8333-333333333333"
+ENV33=(HOME="$H33" TMPDIR="$TMP33" FLEET_TASK_DIR="$TK33" FLEET_GH_BIN="$GH29/gh" GH29_DIR="$GH33" GIT_SSH_COMMAND="$T33/trip-ssh"
+       FLEET_ACTOR_KIND=engineering-agent FLEET_ACTOR_HARNESS=claude REX_BLOCK="$OWN33" FLEET_TASK_LOCK_WAIT=0)
+# co33 [ENV=VAL...] -- SLUG [flags] — closeout.sh in the sandbox kit as the owner.
+co33() {
+    local envs=()
+    while [[ "$1" != -- ]]; do envs+=("$1"); shift; done; shift
+    local slug="$1"; shift
+    env -u FLEET_GH_REPO "${ENV33[@]}" ${envs[@]+"${envs[@]}"} "$SB33/bin/closeout.sh" "$REPO33" selftest "$slug" "$@"
+}
+reset33() { find "${R33:?}" -type f -delete; }
+# task33 SLUG — worktree + one worker commit + ledger record (in-review, not-required);
+# then the host merges it (--no-ff) on "GitHub" only; the host's pull request
+# JSON names it. Sets M33 (merge commit) and T33TIP (branch tip).
+task33() {
+    g29 "$REPO33" worktree add -q -b "agent/selftest-$1" "$WT33/selftest/$1" main
+    mkdir -p "$WT33/selftest/$1/.agent"; echo "summary $1" > "$WT33/selftest/$1/.agent/SUMMARY.md"
+    echo "work $1" > "$WT33/selftest/$1/$1.txt"
+    g29 "$WT33/selftest/$1" add "$1.txt" && g29 "$WT33/selftest/$1" commit -qm "worker $1"
+    T33TIP="$(git -C "$REPO33" rev-parse "agent/selftest-$1")"
+    mkdir -p "$TK33/selftest"; chmod 700 "$TK33" "$TK33/selftest"
+    printf '%s\n' client=selftest "slug=$1" "issue=LYS-$((33000 + RANDOM % 900))" class=internal tier=T3 harness=claude \
+        provider=anthropic model=claude-opus-5-5 handle=- "worktree=$WT33/selftest/$1" "branch=agent/selftest-$1" \
+        "base=$(git -C "$REPO33" rev-parse main)" phase=in-review delivery=not-required "owner=$OWN33" \
+        "created=$(date -u +%Y-%m-%dT%H:%M:%SZ)" "updated=$(date -u +%Y-%m-%dT%H:%M:%SZ)" pr=- approval=- > "$TK33/selftest/$1.task"
+    chmod 600 "$TK33/selftest/$1.task"
+    g29 "$HC33" pull -q --ff-only origin main
+    g29 "$HC33" fetch -q "$REPO33" "agent/selftest-$1"
+    g29 "$HC33" merge -q --no-ff -m "Merge pull request for $1" FETCH_HEAD
+    g29 "$HC33" push -q origin main
+    M33="$(git -C "$HC33" rev-parse HEAD)"
+    python3 - "$GH33/pr-agent_selftest-$1.json" "$1" "$T33TIP" "$M33" <<'PY'
+import json, sys
+f, slug, head, merge = sys.argv[1:5]
+n = 100 + sum(map(ord, slug)) % 800
+json.dump([{"number": n, "state": "MERGED", "isDraft": False, "isCrossRepository": False,
+    "headRefName": "agent/selftest-" + slug, "headRefOid": head, "baseRefName": "main",
+    "url": "https://github.com/lystening/repo33/pull/%d" % n, "mergeCommit": {"oid": merge},
+    "mergedAt": "2026-12-11T12:00:00Z", "mergedBy": {"login": "zburns12"}}], open(f, "w"))
+PY
+}
+kept33() { [[ -d "$WT33/selftest/$1" ]] && git -C "$REPO33" show-ref --verify --quiet "refs/heads/agent/selftest-$1"; }
+notmp33() { local left; left="$(ls -A "$TMP33")"; [[ -z "$left" ]] || fail "33 $1: close-out left a temporary directory: $left"; }
+calls33() { if [[ -f "$R33/$1" ]]; then wc -l < "$R33/$1" | tr -d ' '; else echo 0; fi; }
+# refused33 LABEL SLUG CLASS-PATTERN — refused with the one App-fetch line, exit 4; nothing moved.
+refused33() {
+    cp "$TK33/selftest/$2.task" "$O33/task.before"
+    git -C "$REPO33" for-each-ref --format='%(refname) %(objectname)' > "$O33/refs.before"
+    rc=0; co33 -- "$2" > "$O33/out" 2> "$O33/err" || rc=$?
+    { [[ $rc -eq 4 && "$(grep -c '^REFUSED:' "$O33/err")" == 1 ]] \
+        && grep -q "^REFUSED: selftest/$2: the App fetch of lystening/repo33 main failed ($3" "$O33/err" \
+        && grep -q 'close-out uses no other credential and does not check against a stale origin/main\. Nothing was removed\.$' "$O33/err"; } \
+        || fail "33 $1: exit $rc: $(cat "$O33/out" "$O33/err")"
+    ! grep -q '^note: git fetch origin\|^fetch: .*fetched as the App' "$O33/out" || fail "33 $1: a fallback or success line: $(cat "$O33/out")"
+    kept33 "$2" || fail "33 $1: the worktree or branch was removed"
+    cmp -s "$O33/task.before" "$TK33/selftest/$2.task" || fail "33 $1: the ledger record changed"
+    git -C "$REPO33" for-each-ref --format='%(refname) %(objectname)' > "$O33/refs.after"
+    cmp -s "$O33/refs.before" "$O33/refs.after" || fail "33 $1: a ref moved: $(diff "$O33/refs.before" "$O33/refs.after")"
+    notmp33 "$1"
+}
+
+# a. A lystening task whose checkout cannot fetch on its own (ssh origin,
+# tripwire ssh; the merge commit exists only on "GitHub") closes out through
+# the App path: one fetch, from the explicit URL, in a throwaway repository,
+# with this kit's helper only; the merge commit and origin/main arrive.
+reset33; task33 a33
+! git -C "$REPO33" cat-file -e "$M33^{commit}" 2>/dev/null || fail "33a: the merge commit is already local"
+git -C "$REPO33" for-each-ref --format='%(refname) %(objectname)' | grep -v '^refs/heads/agent/\|^refs/remotes/origin/main \|^refs/remotes/origin/HEAD ' | sort > "$O33/refs.before" || true
+rc=0; co33 -- a33 > "$O33/out" 2> "$O33/err" || rc=$?
+[[ $rc -eq 0 ]] || fail "33a: close-out -> exit $rc: $(cat "$O33/out" "$O33/err")"
+grep -qx "fetch: lystening/repo33 main fetched as the App (fleet-gh-token.sh), $M33" "$O33/out" || fail "33a: no App fetch line: $(cat "$O33/out")"
+{ grep -q "^content: the branch tip $T33TIP is contained in merge commit $M33" "$O33/out" && grep -q '^removed worktree: ' "$O33/out" \
+    && ! kept33 a33; } || fail "33a: not closed out: $(cat "$O33/out" "$O33/err")"
+! grep -q '^note: \|outside lystening' "$O33/out" || fail "33a: an old-path line: $(cat "$O33/out")"
+[[ "$(git -C "$REPO33" rev-parse refs/remotes/origin/main)" == "$M33" ]] || fail "33a: origin/main is not the merge commit"
+git -C "$REPO33" for-each-ref --format='%(refname) %(objectname)' | grep -v '^refs/heads/agent/\|^refs/remotes/origin/main \|^refs/remotes/origin/HEAD ' | sort > "$O33/refs.after" || true
+cmp -s "$O33/refs.before" "$O33/refs.after" || fail "33a: a ref other than origin/main moved: $(diff "$O33/refs.before" "$O33/refs.after")"
+[[ "$(calls33 fetch-argv)" == 1 && "$(cat "$R33/git-cred")" == cred-ok+path && "$(calls33 trip-ssh)" == 0 ]] \
+    || fail "33a: fetches $(calls33 fetch-argv), cred $(cat "$R33/git-cred" 2>/dev/null), ssh $(calls33 trip-ssh)"
+python3 - "$R33/fetch-argv" "$SB33/bin/fleet-gh-token.sh" "$TMP33" <<'PY' || fail "33a: the fetch command: $(cat "$R33/fetch-argv")"
+import json, sys
+a = json.loads(open(sys.argv[1]).read())
+helper, tmp = sys.argv[2], sys.argv[3]
+i = a.index("fetch")
+pre, post = a[:i], a[i + 1:]
+cs = [pre[j + 1] for j, x in enumerate(pre) if x == "-c"]
+d = pre[pre.index("-C") + 1]
+assert d.startswith(tmp + "/closeout.") and "/app-fetch." in d and d.endswith("/fetch.git"), d
+assert [x for x in post if not x.startswith("-")] == ["https://github.com/lystening/repo33.git", "+refs/heads/main:refs/remotes/origin/main"], post
+assert "origin" not in post
+for f in ("--no-tags", "--no-recurse-submodules", "--no-write-fetch-head"):
+    assert f in post, f
+h = [c for c in cs if c.startswith("credential.helper=")]
+assert h == ["credential.helper=", "credential.helper=%s --git-credential" % helper], h
+for want in ("credential.username=x-access-token", "credential.useHttpPath=true", "http.proactiveAuth=basic",
+             "core.sshCommand=/usr/bin/false", "core.askPass=",
+             "core.hooksPath=/dev/null", "protocol.allow=never", "protocol.https.allow=always", "http.proxy=", "http.extraHeader=",
+             "http.sslVerify=true", "fetch.recurseSubmodules=false", "submodule.recurse=false"):
+    assert want in cs, want
+PY
+# Every git the seam ran had the clean environment.
+python3 - "$R33/child-env" <<'PY' || fail "33a: a fake-git child had an unexpected environment"
+import json, sys
+# (macOS's /usr/bin/python3 shim adds SDKROOT and friends to the fake's own environment)
+git_ok = {"GIT_TERMINAL_PROMPT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM", "GIT_NO_LAZY_FETCH", "GIT_OPTIONAL_LOCKS", "GIT_PAGER"}
+for l in open(sys.argv[1]):
+    e = json.loads(l)
+    bad = [k for k in e if (k.startswith("GIT_") and k not in git_ok) or "PROXY" in k.upper() or "ASKPASS" in k.upper()
+           or k.startswith(("FLEET_", "REX_", "SSH_", "GH")) or k in ("TMPDIR", "USER", "LOGNAME", "SHELL", "TERM")]
+    assert not bad, bad
+    assert e["PATH"] == "/usr/bin:/bin" and e["XDG_CONFIG_HOME"] == "/var/empty", e
+    assert e["HOME"] == "/var/empty" and e["GIT_CONFIG_GLOBAL"] == "/dev/null" and e["GIT_TERMINAL_PROMPT"] == "0", e
+PY
+notmp33 a
+ok "33a: a lystening/* task whose checkout cannot fetch (ssh origin, tripwire ssh, merge commit only on the host) closes out: one fetch from https://github.com/lystening/repo33.git, refspec +refs/heads/main:refs/remotes/origin/main, in a throwaway bare repository under close-out's temp dir, credential.helper cleared then this kit's helper only (x-access-token, useHttpPath), the fleet-push guard set, an env -i environment with HOME=/var/empty; the merge commit and origin/main arrive, no other ref moves, one fetch: line, no ssh call, nothing left in TMPDIR"
+
+# a2. The merge commit is already in the main checkout: the App fetch still runs.
+reset33; task33 a33b
+git -C "$REPO33" fetch -q "$B33/repo33.git" main
+rc=0; co33 -- a33b > "$O33/out" 2> "$O33/err" || rc=$?
+{ [[ $rc -eq 0 ]] && grep -qx "fetch: lystening/repo33 main fetched as the App (fleet-gh-token.sh), $M33" "$O33/out" && ! kept33 a33b; } \
+    || fail "33a2: close-out with the merge commit already local -> exit $rc: $(cat "$O33/out" "$O33/err")"
+notmp33 a2
+ok "33a2: with the merge commit already in the main checkout the App fetch still runs and close-out completes"
+
+# b. Failures refuse with one line, exit 4; worktree, branch, refs and ledger unchanged.
+reset33; task33 b33
+: > "$R33/helper-fail"
+refused33 "helper fails" b33 "token helper failed"
+reset33; : > "$R33/helper-wrong"
+refused33 "helper gives a wrong token" b33 "network or authentication failure"
+reset33; echo 1 > "$R33/net-down"
+refused33 "network down" b33 "network or authentication failure"
+reset33; echo "$B33/empty33.git" > "$R33/map-to"
+refused33 "no default branch on the host" b33 "ref not found"
+reset33; chmod -x "$SB33/bin/fleet-gh-token.sh"
+refused33 "helper not executable" b33 "helper missing or not executable"
+[[ "$(calls33 fetch-argv)" == 0 ]] || fail "33b: a fetch ran without an executable helper"
+mv "$SB33/bin/fleet-gh-token.sh" "$SB33/bin/fleet-gh-token.sh.off"
+refused33 "helper missing" b33 "helper missing or not executable"
+mv "$SB33/bin/fleet-gh-token.sh.off" "$SB33/bin/fleet-gh-token.sh"; chmod +x "$SB33/bin/fleet-gh-token.sh"
+[[ "$(calls33 trip-ssh)" == 0 ]] || fail "33b: the ssh origin was used"
+ok "33b: refused with one REFUSED: line naming lystening/repo33 and the class, exit 4, no fallback or note line, worktree / branch / refs / ledger unchanged, nothing left in TMPDIR: the helper failing (token helper failed), a wrong token and the network down (network or authentication failure), no default branch on the host (ref not found), the helper not executable or missing (no fetch at all); the ssh origin never used"
+
+# h. FOLLOWUP-1 #1: refs/remotes/origin/main a symbolic ref (to the local
+# main) refuses before anything moves; planted during the fetch, the guard
+# before update-ref refuses and the local main still does not move.
+OM33="$(git -C "$REPO33" rev-parse --verify refs/remotes/origin/main)"
+MAIN33="$(git -C "$REPO33" rev-parse --verify refs/heads/main)"
+unsym33() { git -C "$REPO33" update-ref -d --no-deref refs/remotes/origin/main; git -C "$REPO33" update-ref refs/remotes/origin/main "$OM33"; }
+reset33; git -C "$REPO33" symbolic-ref refs/remotes/origin/main refs/heads/main
+refused33 "origin/main a symbolic ref" b33 "local setup failure: refs/remotes/origin/main is a symbolic ref"
+{ [[ "$(git -C "$REPO33" symbolic-ref refs/remotes/origin/main)" == refs/heads/main && "$(git -C "$REPO33" rev-parse refs/heads/main)" == "$MAIN33" \
+    && "$(calls33 fetch-argv)" == 0 ]]; } || fail "33h: the symbolic ref or the local main changed, or a fetch ran"
+unsym33
+reset33; echo "$REPO33" > "$R33/plant-symref"
+cp "$TK33/selftest/b33.task" "$O33/task.before"
+rc=0; co33 -- b33 > "$O33/out" 2> "$O33/err" || rc=$?
+{ [[ $rc -eq 4 && "$(calls33 fetch-argv)" == 1 ]] && grep -q '^REFUSED: .*failed (local setup failure: refs/remotes/origin/main is a symbolic ref)' "$O33/err" \
+    && [[ "$(git -C "$REPO33" rev-parse refs/heads/main)" == "$MAIN33" ]] && kept33 b33 && cmp -s "$O33/task.before" "$TK33/selftest/b33.task" \
+    && ! grep -q 'fetched as the App' "$O33/out"; } || fail "33h: a symbolic ref planted during the fetch -> exit $rc: $(cat "$O33/out" "$O33/err")"
+notmp33 h; unsym33; reset33
+ok "33h: refs/remotes/origin/main as a symbolic ref to refs/heads/main: refused (local setup failure: ... is a symbolic ref) before any fetch, the link, the local main, every ref, worktree, branch and ledger unchanged; planted while the fetch runs, the check before update-ref (--no-deref) refuses and the local main does not move"
+
+# i. FOLLOWUP-1 #2: the fetch asks the helper up front (http.proactiveAuth);
+# a git older than 2.46 refuses before any fetch; and the fake catches a
+# close-out without the option (the anonymous fetch it allowed).
+reset33; echo 1 > "$R33/old-git"
+refused33 "git 2.45" b33 "local setup failure: $T33/git is not git 2.46 or later (git version 2.45.2)"
+[[ "$(calls33 fetch-argv)" == 0 ]] || fail "33i: a fetch ran with git 2.45"
+reset33
+SBN33="$WORK/kit33n"; mkdir -p "$SBN33"; cp -R "$SB33/bin" "$SB33/drivers" "$SBN33/"
+grep -v '^ *-c http.proactiveAuth=basic \\$' "$SB33/bin/closeout.sh" > "$SBN33/bin/closeout.sh"
+[[ "$(grep -c -- '-c http.proactiveAuth=basic' "$SBN33/bin/closeout.sh")" == 0 && "$(grep -c -- '-c http.proactiveAuth=basic' "$SB33/bin/closeout.sh")" == 1 ]] || fail "33i: could not build the regression copy"
+task33 i33n
+rc=0; env -u FLEET_GH_REPO "${ENV33[@]}" "$SBN33/bin/closeout.sh" "$REPO33" selftest i33n > "$O33/out" 2> "$O33/err" || rc=$?
+{ [[ $rc -eq 0 && "$(cat "$R33/git-cred")" == not-asked && "$(calls33 helper-calls)" == 0 ]] && grep -q 'fetched as the App' "$O33/out"; } \
+    || fail "33i: the regression copy: exit $rc, cred $(cat "$R33/git-cred" 2>/dev/null): $(cat "$O33/out" "$O33/err")"
+notmp33 i; reset33
+rm -f "$SBN33/bin/fleet-gh-token.sh"   # the copy of the stub (it holds the canary; 33d scans the work tree)
+ok "33i: git 2.45 refuses (local setup failure: not git 2.46 or later) with no fetch; a close-out copy without http.proactiveAuth=basic fetches with the helper never asked yet prints 'fetched as the App' against this fake (the anonymous-fetch defect), which is what 33a's cred-ok+path check now catches"
+
+# j. FOLLOWUP-1 #3: a 97-character repository name refuses before any fetch
+# (lystening/<name>.git would exceed the helper's 100-character path rule);
+# 96 characters authenticate and close out.
+N96="$(printf 'r%.0s' $(seq 1 96))" N97="$(printf 'r%.0s' $(seq 1 97))"
+prrepo33() { sed -i.bak "s|github.com/[A-Za-z0-9._-]*/[A-Za-z0-9._-]*/pull|github.com/$2/pull|" "$GH33/pr-agent_selftest-$1.json"; rm -f "$GH33/pr-agent_selftest-$1.json.bak"; }
+reset33; prrepo33 b33 "lystening/$N97"; cp "$TK33/selftest/b33.task" "$O33/task.before"
+rc=0; co33 FLEET_GH_REPO="lystening/$N97" -- b33 > "$O33/out" 2> "$O33/err" || rc=$?
+{ [[ $rc -eq 4 && "$(calls33 fetch-argv)" == 0 ]] && grep -q "^REFUSED: .*failed (local setup failure: the repository name is longer than 96 characters" "$O33/err" \
+    && kept33 b33 && cmp -s "$O33/task.before" "$TK33/selftest/b33.task"; } || fail "33j: a 97-character name -> exit $rc: $(cat "$O33/out" "$O33/err")"
+prrepo33 b33 lystening/repo33; notmp33 j97
+reset33; task33 j96; ln -s "$B33/repo33.git" "$B33/$N96.git"; prrepo33 j96 "lystening/$N96"
+rc=0; co33 FLEET_GH_REPO="lystening/$N96" -- j96 > "$O33/out" 2> "$O33/err" || rc=$?
+{ [[ $rc -eq 0 && "$(cat "$R33/git-cred")" == cred-ok+path ]] && grep -qx "fetch: lystening/$N96 main fetched as the App (fleet-gh-token.sh), $M33" "$O33/out"; } \
+    || fail "33j: a 96-character name -> exit $rc, cred $(cat "$R33/git-cred" 2>/dev/null): $(cat "$O33/out" "$O33/err")"
+REQ33="$(printf 'protocol=https\nhost=github.com\npath=lystening/%s.git\n' "$N97")"
+[[ -z "$(printf '%s\n\n' "$REQ33" | "$SB33/bin/fleet-gh-token.sh" --git-credential get)" ]] || fail "33j: the stub helper answers a 101-character path"
+notmp33 j96; reset33
+ok "33j: a 97-character repository name refuses (local setup failure) before any fetch; 96 characters (path lystening/<96>.git = 100) authenticate and close out; the stub helper enforces the real one's path rule (a 101-character path gets no answer)"
+
+# f. A signal mid-fetch: close-out exits, the throwaway directory is gone, nothing moved.
+reset33; echo 1 > "$R33/signal"
+cp "$TK33/selftest/b33.task" "$O33/task.before"
+rc=0; co33 -- b33 > "$O33/out" 2> "$O33/err" || rc=$?
+{ [[ $rc -eq 143 ]] && kept33 b33 && cmp -s "$O33/task.before" "$TK33/selftest/b33.task"; } || fail "33f: SIGTERM mid-fetch -> exit $rc: $(cat "$O33/out" "$O33/err")"
+notmp33 "f signal"
+reset33
+ok "33f: SIGTERM during the App fetch: exit 143, the throwaway directory (and close-out's temp dir) gone, worktree, branch and ledger kept; success (33a) and refusals (33b) leave nothing either"
+
+# c. A credential helper, insteadOf rules and an ssh command in the main
+# checkout's config (and its ssh origin) are never used.
+g29 "$REPO33" config credential.helper "!$T33/trip-cred"
+g29 "$REPO33" config --add url."$B33/evil33.git".insteadOf https://github.com/lystening/repo33.git
+g29 "$REPO33" config --add url."$B33/evil33.git".insteadOf "$B33/repo33.git"
+g29 "$REPO33" config --add url."$B33/evil33.git".insteadOf "$TMP33/"
+g29 "$REPO33" config core.sshCommand "$T33/trip-ssh"
+g29 "$REPO33" config http.extraHeader "X-Trip33: 1"
+g29 "$REPO33" config http.proxy "http://127.0.0.1:9"
+rc=0; co33 -- b33 > "$O33/out" 2> "$O33/err" || rc=$?
+{ [[ $rc -eq 4 ]] && grep -q '^REFUSED: .*repo-config findings' "$O33/err"; } || fail "33c: the repo-config check did not refuse first: $(cat "$O33/err")"
+reset33
+rc=0; co33 -- b33 --accept-repo-config > "$O33/out" 2> "$O33/err" || rc=$?
+{ [[ $rc -eq 0 ]] && grep -qx "fetch: lystening/repo33 main fetched as the App (fleet-gh-token.sh), $M33" "$O33/out" && ! kept33 b33; } \
+    || fail "33c: close-out with hostile main-checkout config -> exit $rc: $(cat "$O33/out" "$O33/err")"
+[[ "$(calls33 trip-cred)" == 0 && "$(calls33 trip-ssh)" == 0 && "$(cat "$R33/git-cred")" == cred-ok+path ]] \
+    || fail "33c: tripwires: cred $(calls33 trip-cred), ssh $(calls33 trip-ssh), helper verdict $(cat "$R33/git-cred" 2>/dev/null)"
+[[ ! -e "$B33/evil33.git" ]] || fail "33c: the insteadOf target was created"
+for k in credential.helper url."$B33/evil33.git".insteadOf core.sshCommand http.extraHeader http.proxy; do
+    git -C "$REPO33" config --unset-all "$k"
+done
+notmp33 c
+ok "33c: a credential helper, three insteadOf rules (the GitHub URL, the stand-in's path, the temp dir), an ssh command, an extra header and a proxy in the main checkout's config, with its ssh origin: the repo-config check still refuses first; accepted, the App fetch succeeds and the tripwire helper and ssh command record zero calls"
+
+# d. The canary token is in no output and no file (only the stub helper and the fake's config hold it).
+hit33="$(find "$WORK" -type f -print0 | xargs -0 grep -lF -- "$GHT33" 2>/dev/null | grep -vx -e "$SB33/bin/fleet-gh-token.sh" -e "$T33/fake.json" || true)"
+[[ -z "$hit33" ]] || fail "33d: the token is written in: $hit33"
+for f in "$O33"/*; do ! grep -qF -- "$GHT33" "$f" || fail "33d: the token is in $f"; done
+ok "33d: the stub helper's token appears in no close-out output and no file under the self-test's work tree (ledger, archive, repositories, temp dirs, recordings)"
+
+# e. Outside lystening: unchanged, plus one line. The ssh origin is tried
+# (the tripwire records it), the note follows and the stale ref refuses; the
+# helper and the App fetch are never used.
+reset33; task33 e33
+sed -i.bak "s|github.com/lystening/repo33/pull|github.com/selftest/repo33/pull|" "$GH33/pr-agent_selftest-e33.json"; rm -f "$GH33/pr-agent_selftest-e33.json.bak"
+rc=0; co33 FLEET_GH_REPO=selftest/repo33 -- e33 > "$O33/out" 2> "$O33/err" || rc=$?
+{ [[ $rc -eq 4 ]] && grep -qx "fetch: selftest/repo33 is outside lystening: fetching origin main with the checkout's own git config" "$O33/out" \
+    && grep -qx "note: git fetch origin main failed; checking against the local origin/main" "$O33/out" \
+    && grep -q "^REFUSED: .*merge commit $M33 is not in the local repository" "$O33/err" && kept33 e33; } \
+    || fail "33e: outside lystening -> exit $rc: $(cat "$O33/out" "$O33/err")"
+[[ "$(calls33 trip-ssh)" -ge 1 && "$(calls33 helper-calls)" == 0 && "$(calls33 fetch-argv)" == 0 ]] \
+    || fail "33e: ssh $(calls33 trip-ssh), helper $(calls33 helper-calls), App fetches $(calls33 fetch-argv)"
+notmp33 e
+# and the section-29 world (a reachable local origin, owner selftest): closes out as before.
+wt29 r33e; rec29 r33e in-review not-required internal; HK33="$(tip29 r33e)"
+g29 "$REPO29" merge -q --no-ff -m "merge r33e" "agent/selftest-r33e"; push29
+pr29 r33e MERGED false "$HK33" "$(git -C "$REPO29" rev-parse main)" zburns12
+rc=0; co29 -- r33e > "$O33/out" 2>&1 || rc=$?
+{ [[ $rc -eq 0 ]] && grep -qx "fetch: selftest/repo29 is outside lystening: fetching origin main with the checkout's own git config" "$O33/out" \
+    && ! grep -q '^note: \|fetched as the App' "$O33/out"; } || fail "33e: section-29 close-out -> exit $rc: $(cat "$O33/out")"
+ok "33e: outside lystening the fetch is git fetch origin with the checkout's own config, as before (the ssh origin is tried, the note line follows, the stale ref refuses; a reachable origin closes out with no note), one fetch: line says so, and the helper and the App fetch are never used"
+
+# g. The docs name the App fetch.
+for f in README.md orchestrator/AGENTS.md skills/dispatch/SKILL.md; do
+    [[ -f "$KIT_ROOT/$f" ]] || continue
+    tr -s ' \n' '  ' < "$KIT_ROOT/$f" > "$O33/doc"
+    { grep -q 'fleet-gh-token.sh --git-credential' "$O33/doc" && grep -qi 'outside .lystening' "$O33/doc"; } \
+        || fail "33g: $f does not describe close-out's App fetch"
+done
+ok "33g: README.md, orchestrator/AGENTS.md and the dispatch skill describe close-out's App fetch for lystening/* and the unchanged fetch outside it"
+
 section_time end
 echo "   time: total ${SECONDS}s" >&2
-echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection, task ledger, push restrictions, reconcile + host-verified close-out, completion watch, bounded retry, agent identities, gated intake) verified" >&2
+echo "SELFTEST PASS: $PASSES checks — fleet driver seam (mock, t3code stub, rex stub + hook pty, pi-orchestrator, route table, data-class gate, pi worker, rex-verify probe, audit log, orchestrator key selection, task ledger, push restrictions, reconcile + host-verified close-out, completion watch, bounded retry, agent identities, gated intake, close-out App fetch) verified" >&2

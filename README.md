@@ -121,7 +121,11 @@ restructure; the old `phase1-kit/` and `phase2-kit/` paths are gone.
   `gh`, reports the task's pull request merged with the branch's content;
   records the merge in the ledger; `--discard` for work Zach throws away;
   refuses on hooks or push / credential config added to the main checkout
-  unless `--accept-repo-config`; LYS-793),
+  unless `--accept-repo-config`; LYS-793; on `lystening/*` it fetches the
+  default branch as the fleet App only — `bin/fleet-gh-token.sh
+  --git-credential`, an explicit URL, a throwaway repository — and refuses
+  when that fetch fails, while outside `lystening` it fetches `origin` with
+  the checkout's own config, LYS-816),
   `announce-done.sh` (worker → orchestrator hand-off via marker file in
   `orchestrator/inbox/`), `codex-audit.sh` (cross-vendor review pass;
   verdict schema in `codex-audit.schema.json`), `dispatch.sh` (cmux
