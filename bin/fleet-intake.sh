@@ -381,6 +381,15 @@ def who(actor, bot):
     if isinstance(actor, dict) and actor.get("app") is True: return "agent " + (line1(actor.get("name"), 80) or "unknown")
     if isinstance(actor, dict): return line1(actor.get("name"), 80) or "unknown"
     return "automation unknown"
+def editors(x):
+    """descriptionUpdatedBy: null or a list of users ([User!]); anything else dies."""
+    if x is not None and not (isinstance(x, list) and all(isinstance(u, dict) for u in x)):
+        die("Linear returned an unreadable description editor")
+    ws = []
+    for u in x or []:
+        w = who(u, None)
+        if w not in ws: ws.append(w)
+    return line1(", ".join(ws), 300)
 
 cmd = scope = None
 p1, decs, issues, conns, trunc, order, again = {}, {}, {}, {}, set(), [], {}
@@ -453,8 +462,7 @@ def approval(ident):
     for e in hist:
         n = e["n"]
         if (e["c"] > at or e["u"] > at) and (n["updatedDescription"] is True or n["fromTitle"] is not None or n["toTitle"] is not None):
-            du = obj(n.get("descriptionUpdatedBy"), "description editor")
-            w = who(du, None) if du is not None else who(e["actor"], e["bot"])
+            w = editors(n.get("descriptionUpdatedBy")) or who(e["actor"], e["bot"])
             return "void", ["approval void: scope changed (%s, %s)" % (w, sec(max(e["c"], e["u"])))]
     if scope is not None and scope != h:
         return "void", ["approval void: scope changed (hash differs from the recorded one)"]
